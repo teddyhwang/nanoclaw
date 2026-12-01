@@ -24,6 +24,7 @@ import { findQueuedGeneratedImage } from '../generated-image-delivery.js';
 import { attachLocalFileLinks, outboxDirFor, sweepLocalFileLinks } from '../local-file-links.js';
 import { resolveDestinationThread } from '../db/session-routing.js';
 import { registerTools } from './server.js';
+import { recordChatReply } from '../recent-reply.js';
 import type { McpToolDefinition } from './types.js';
 
 /**
@@ -254,6 +255,7 @@ export const sendMessage: McpToolDefinition = {
       content: JSON.stringify(files.length > 0 ? { text: swept.text, files } : { text: swept.text }),
     });
 
+    recordChatReply({ id, channelType: routing.channel_type, platformId: routing.platform_id, text: swept.text });
     log(`send_message: #${seq} → ${routing.resolvedName}`);
     if (files.length > 0) {
       return ok(

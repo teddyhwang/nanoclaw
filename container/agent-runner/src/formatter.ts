@@ -6,6 +6,7 @@ import { isHostSyntheticContent, isInheritableReplyTarget } from './reply-target
 import { readLatestTaskFire } from './db/task-fires.js';
 import type { MessageInRow } from './db/messages-in.js';
 import { TIMEZONE, formatLocalTime, formatLocalStamp } from './timezone.js';
+import { formatRecentReplies } from './recent-reply.js';
 import './providers/index.js';
 import './provider-contracts/index.js';
 import { getProviderRuntimeContract } from './providers/provider-registry.js';
@@ -463,6 +464,10 @@ export function formatMessages(messages: MessageInRow[]): string {
   const parts: string[] = [];
 
   if (chatMessages.length > 0) {
+    // A reply sent seconds before these messages likely crossed with them;
+    // show its exact send time so the agent acknowledges, not repeats it.
+    const recent = formatRecentReplies(chatMessages);
+    if (recent) parts.push(recent);
     parts.push(formatChatMessages(chatMessages));
   }
   if (reactionMessages.length > 0) {
