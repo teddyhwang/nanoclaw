@@ -63,6 +63,7 @@ import {
 import { computeRotationDate } from './session-rotation.js';
 import { attachLocalFileLinks, outboxDirFor, sweepLocalFileLinks, type DetectedFileLink } from './local-file-links.js';
 import { TIMEZONE } from './timezone.js';
+import { recordChatReply } from './recent-reply.js';
 import { findQueuedGeneratedImage, recordQueuedGeneratedImage } from './generated-image-delivery.js';
 import fs from 'fs';
 import path from 'path';
@@ -3828,6 +3829,7 @@ async function sendToDestination(
     recordDeliveryFeedback(`Failed to queue message to ${dest.name}: ${reason}; no message posted.`);
     return { sent: false, reason };
   }
+  recordChatReply({ id, channelType, platformId, text: body });
   return { sent: true };
 }
 
