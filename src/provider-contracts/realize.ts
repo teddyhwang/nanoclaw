@@ -269,10 +269,28 @@ export function prepareSpawnFile(
     if (!dir) throw new Error(`Provider prepared file directory is missing: ${file.relativePath}`);
     try {
       dir.appendFile(leaf, '');
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code ?? '';
+      if (NOT_REGULAR_FILE_OPEN_ERRORS.has(code) || /not a regular file/.test((err as Error).message ?? '')) {
+        throw notRegularSpawnFile(filePath, err);
+      }
+      throw err;
     } finally {
       dir.close();
     }
   }
+}
+
+// What a non-blocking, no-follow open reports when the name is not a regular
+// file: a symlink (ELOOP), a FIFO with no reader or a socket (ENXIO; a socket
+// is EOPNOTSUPP on macOS), a directory (EISDIR).
+const NOT_REGULAR_FILE_OPEN_ERRORS = new Set(['ELOOP', 'ENXIO', 'EOPNOTSUPP', 'EISDIR']);
+
+function notRegularSpawnFile(filePath: string, cause?: unknown): Error {
+  return new Error(
+    `Provider file ${filePath} is not a regular file; remove it and the next start creates it again`,
+    cause === undefined ? undefined : { cause },
+  );
 }
 
 function providerSkillDirectory(

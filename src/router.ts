@@ -32,11 +32,13 @@ import {
 } from './db/messaging-groups.js';
 import { findMostRecentClosedSessionForAgent, findSessionByAgentGroup, findSessionForAgent } from './db/sessions.js';
 import { backfillSession, fanInboundMessage } from './modules/cross-session-context/index.js';
+import { gatherWakeContext, takeWriteTurn } from './wake-context.js';
 import { startTypingRefresh, stopTypingRefresh } from './modules/typing/index.js';
 import { log } from './log.js';
-import { resolveSession, writeSessionMessage, withExistingMailboxSession } from './session-manager.js';
+import { resolveSession, withExistingMailboxSession, writeSessionMessage } from './session-manager.js';
 import { requestWake } from './request-wake.js';
 import { getSession } from './db/sessions.js';
+import { commandText, slashCommandName } from './slash-command.js';
 import type { AgentGroup, MessagingGroup, MessagingGroupAgent, Session } from './types.js';
 import type { InboundEvent } from './channels/adapter.js';
 
@@ -697,13 +699,12 @@ async function deliverToAgent(
     effectiveSessionMode = 'per-thread';
   }
 
-  const { session, created } = await resolveSession(
-    agent.agent_group_id,
-    mg.id,
-    effectiveThreadId,
-    effectiveSessionMode,
-  );
-
+  // The inbound row's (channel_type, platform_id, thread_id) is the address
+  // the agent's reply will be delivered to. Normally it mirrors the source
+  // (stamped from the event, with the wiring's thread policy applied). When
+  // the caller supplied `replyTo` (CLI admin transport acting on operator
+  // intent), the reply is redirected there — replyTo is exempt from
+  // thread-policy stripping.
   const deliveryAddr = event.replyTo ?? {
     channelType: event.channelType,
     platformId: event.platformId,
@@ -713,7 +714,9 @@ async function deliverToAgent(
   // Command gate: classify slash commands before they reach the container.
   // Filtered commands are dropped silently. Denied admin commands get a
   // permission-denied reply sent straight to the chat: outbound.db belongs to
-  // the container, and a host write there can collide with its writes.
+  // the container, and a host write there can collide with its writes. It runs
+  // before resolveSession: a filtered or denied command creates no session,
+  // which mention-sticky would read as an active thread.
   if (event.message.kind === 'chat' || event.message.kind === 'chat-sdk') {
     const gate = await gateCommand(event.message.content, userId, agent.agent_group_id);
     if (gate.action === 'filter') {
@@ -749,61 +752,80 @@ async function deliverToAgent(
     }
   }
 
-  if (wake) {
-    // Cross-session context backfill: a just-born or long-idle session is
-    // seeded with its conversation's recent top-level timeline from the
-    // conversation's hot set BEFORE the triggering message is written, so
-    // replying to something said in another thread lands with that context
-    // in view. Bounded (K sources, read concurrently); a hot session is a
-    // one-query no-op. Never throws.
-    await backfillSession(agentGroup, session, mg, { created });
-  }
+  const { session, created } = await resolveSession(
+    agent.agent_group_id,
+    mg.id,
+    effectiveThreadId,
+    effectiveSessionMode,
+  );
 
   let content = stampReplyToBot(event.message.content, isReplyToOwnOutbound);
   if (wake) content = stampEngagement(content, agent.engage_mode);
 
   const messageId = messageIdForAgent(event.message.id, agent.agent_group_id);
-  // Both events fire from onWritten: the moment the row is durable and
-  // before the write yields, so protected provenance captured from
-  // principal.input is in place before a running runner's claim of this row
-  // can reach the host (see SessionMessageWriteOptions.onWritten).
-  await writeSessionMessage(
-    session.agent_group_id,
-    session.id,
-    {
-      id: messageId,
-      kind: event.message.kind,
-      timestamp: event.message.timestamp,
-      platformId: deliveryAddr.platformId,
-      channelType: deliveryAddr.channelType,
-      threadId: deliveryAddr.threadId,
-      content,
-      trigger: wake,
-    },
-    {
-      onWritten: ({ content: persistedContent }) => {
-        emitEngineEvent('inbound.written', {
-          sessionId: session.id,
-          agentGroupId: session.agent_group_id,
-          messageId,
-          trigger: wake,
-        });
-        if (wake)
-          emitEngineEvent('principal.input', {
+  // In arrival order: a message waiting for wake context is not overtaken. The
+  // finally releases the turn on every way out, so no exit holds the next message.
+  const turn = takeWriteTurn(session.id);
+  try {
+    if (wake) {
+      // Cross-session context backfill: a just-born or long-idle session is
+      // seeded with its conversation's recent top-level timeline from the
+      // conversation's hot set BEFORE the triggering message is written, so
+      // replying to something said in another thread lands with that context
+      // in view. Bounded (K sources, read concurrently); a hot session is a
+      // one-query no-op. Never throws.
+      await backfillSession(agentGroup, session, mg, { created });
+      // The runner runs a command only when nothing comes before it.
+      if (slashCommandName(commandText(event.message.content)) === null) {
+        await gatherWakeContext({ agentGroup, session, mg, wiring: agent, created, trigger: event.message });
+      }
+    }
+
+    await turn.previous;
+    // Both events fire from onWritten: the moment the row is durable and
+    // before the write yields, so protected provenance captured from
+    // principal.input is in place before a running runner's claim of this row
+    // can reach the host (see SessionMessageWriteOptions.onWritten).
+    await writeSessionMessage(
+      session.agent_group_id,
+      session.id,
+      {
+        id: messageId,
+        kind: event.message.kind,
+        timestamp: event.message.timestamp,
+        platformId: deliveryAddr.platformId,
+        channelType: deliveryAddr.channelType,
+        threadId: deliveryAddr.threadId,
+        content,
+        trigger: wake,
+      },
+      {
+        onWritten: ({ content: persistedContent }) => {
+          emitEngineEvent('inbound.written', {
             sessionId: session.id,
             agentGroupId: session.agent_group_id,
             messageId,
-            kind: 'human',
-            content: persistedContent,
-            channelType: event.channelType,
-            platformId: event.platformId,
-            threadId: event.threadId ?? null,
-            isBotMessage: event.message.isBotMessage,
-            sourceUserId: userId,
+            trigger: wake,
           });
+          if (wake)
+            emitEngineEvent('principal.input', {
+              sessionId: session.id,
+              agentGroupId: session.agent_group_id,
+              messageId,
+              kind: 'human',
+              content: persistedContent,
+              channelType: event.channelType,
+              platformId: event.platformId,
+              threadId: event.threadId ?? null,
+              isBotMessage: event.message.isBotMessage,
+              sourceUserId: userId,
+            });
+        },
       },
-    },
-  );
+    );
+  } finally {
+    turn.release();
+  }
   if (created) emitEngineEvent('session.created', { session, created });
 
   if (wake && created) {

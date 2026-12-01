@@ -100,7 +100,7 @@ it('the embedded boot owns a durable lease before adoption and releases it after
   expect(routed).toHaveBeenCalledWith(
     expect.objectContaining({ instance: 'bot-one', message: expect.objectContaining({ isBackfill: true }) }),
   );
-  setups[0].onAction('approval', 'approve', 'user', { messageId: 'card', platformId: 'room', threadId: 'thread' });
+  void setups[0].onAction('approval', 'approve', 'user', { messageId: 'card', platformId: 'room', threadId: 'thread' });
   await Promise.resolve();
   expect(responses).toHaveBeenCalledWith(
     expect.objectContaining({ instance: 'bot-one', messageId: 'card', platformId: 'room', threadId: 'thread' }),

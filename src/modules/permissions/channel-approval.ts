@@ -263,6 +263,21 @@ export function describeResolvedRule(
   }
 }
 
+// Receipt for the currently delivered card. Unknown IDs are never evidence that
+// a click belongs to a replacement request after an ambiguous failed delivery.
+const deliveredCards = new Map<string, { createdAt: string; messageId: string | undefined }>();
+export function recordChannelApprovalCard(groupId: string, createdAt: string, messageId: string | undefined): void {
+  deliveredCards.set(groupId, { createdAt, messageId });
+}
+export function isCurrentChannelApprovalCard(
+  groupId: string,
+  createdAt: string,
+  messageId: string | undefined,
+): boolean {
+  const card = deliveredCards.get(groupId);
+  return !!messageId && card?.createdAt === createdAt && card.messageId === messageId;
+}
+
 // ── Main flow ──
 
 export interface RequestChannelApprovalInput {
@@ -407,6 +422,7 @@ export async function requestChannelApproval(input: RequestChannelApprovalInput)
 
   // The row exists before each send so an immediate click finds it, and names
   // the approver that send targets, so only they can decide it.
+  const createdAt = new Date().toISOString();
   let rowCreated = false;
   let attempts = 0;
   for await (const delivery of approvalDeliveryCandidates(approvers, originChannelType, originMg?.instance)) {
@@ -417,7 +433,7 @@ export async function requestChannelApproval(input: RequestChannelApprovalInput)
         agent_group_id: referenceGroup.id,
         original_message: JSON.stringify(event),
         approver_user_id: delivery.userId,
-        created_at: new Date().toISOString(),
+        created_at: createdAt,
         title,
         question,
         options_json: JSON.stringify(options),
@@ -428,7 +444,7 @@ export async function requestChannelApproval(input: RequestChannelApprovalInput)
     }
     attempts++;
     try {
-      await adapter.deliver(
+      const messageId = await adapter.deliver(
         delivery.messagingGroup.channel_type,
         delivery.messagingGroup.platform_id,
         null,
@@ -447,6 +463,7 @@ export async function requestChannelApproval(input: RequestChannelApprovalInput)
         undefined,
         delivery.messagingGroup.instance,
       );
+      recordChannelApprovalCard(messagingGroupId, createdAt, messageId);
       log.info('Channel registration card delivered', {
         messagingGroupId,
         agentGroupCount: agentGroups.length,

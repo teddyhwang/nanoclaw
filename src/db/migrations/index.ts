@@ -33,6 +33,9 @@ import { migration023 } from './023-approvals-instance.js';
 import { migration024 } from './024-host-coordination.js';
 import { migration025 } from './025-container-config-speed.js';
 import { migration026 } from './026-pending-name-inputs.js';
+// Upstream's 026 collides with the fork's 026; the applied identity is the
+// migration name, so it runs after the fork's 027/028 under an alias.
+import { migration026 as upstreamMigration026PendingQuestionBody } from './026-pending-question-body.js';
 import { migration027 } from './027-consumed-inbound-messages.js';
 import { migration028 } from './028-pending-inbound-completions.js';
 
@@ -108,6 +111,7 @@ export const migrations: Migration[] = [
   migration026,
   migration027,
   migration028,
+  upstreamMigration026PendingQuestionBody,
 ];
 
 /**

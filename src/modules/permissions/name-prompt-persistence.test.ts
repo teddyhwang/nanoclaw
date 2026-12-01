@@ -12,7 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ChannelDefaults, InboundEvent } from '../../channels/adapter.js';
 import type { DbDriver } from '../../db/driver.js';
-import type { ResponsePayload } from '../../response-registry.js';
+import type { ResponseHandler } from '../../response-registry.js';
 
 vi.mock('../../container-runner.js', () => ({
   wakeContainer: vi.fn().mockResolvedValue(undefined),
@@ -60,7 +60,7 @@ interface Host {
   db: DbDriver;
   closeDb: () => Promise<void>;
   routeInbound: (event: InboundEvent) => Promise<void>;
-  getResponseHandlers: () => readonly ((payload: ResponsePayload) => Promise<boolean>)[];
+  getResponseHandlers: () => readonly ResponseHandler[];
   passedThrough: string[];
   count: (sql: string, ...params: unknown[]) => Promise<number>;
 }

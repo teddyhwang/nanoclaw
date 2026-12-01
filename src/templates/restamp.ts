@@ -18,6 +18,7 @@
 import fs from 'fs';
 import path from 'path';
 
+import { AnchoredDir } from '../anchored-dir.js';
 import { mcpServerPluginOwner, resolveGroupTimezone, type McpServerConfig } from '../container-config.js';
 import { getAgentGroup, getAllAgentGroups } from '../db/agent-groups.js';
 import { getContainerConfig, updateContainerConfigJson } from '../db/container-configs.js';
@@ -34,8 +35,7 @@ import { resolveLocalTemplate } from './local-dir.js';
 import { parsePluginManifest, PLUGIN_MANIFEST_FILE } from './manifest.js';
 import { pluginDataCwdSubpaths } from './mcp.js';
 import { parseTemplate, type Template } from './parse.js';
-import { copyPluginDir, copyPluginDirInto } from './plugin-dir.js';
-import { AnchoredDir } from '../anchored-dir.js';
+import { copyPluginDir, walkPluginDir } from './plugin-dir.js';
 import { prepareTemplateTasks } from './tasks.js';
 
 export interface RestampChange {
@@ -135,9 +135,7 @@ export async function restampAgentFromTemplate(
     });
     ops.push(() => {
       copyPluginDir(tpl.dir, oldPluginDir);
-      // plugin-data sits in the container-RW group mount (unlike plugins/,
-      // which is its own RO mountpoint) — same symlink rules as every write.
-      mkdirAnchored(groupDir, ['plugin-data', tpl.name]);
+      withWritableDir(groupDir, ['plugin-data', tpl.name], () => {});
     });
   }
 
@@ -145,10 +143,12 @@ export async function restampAgentFromTemplate(
   // when plugins/<name> is byte-identical. An engine upgrade changes what the
   // same template ref stamps (a cwd server the old engine skipped appears on
   // restamp with no plugin-file diff), and the dir may also have been deleted
-  // since the last stamp. Idempotent; mkdirAnchored creates parents.
+  // since the last stamp. Missing parents are created through pinned directories.
   ops.push(() => {
     for (const sub of pluginDataCwdSubpaths(tpl.mcpServers)) {
-      mkdirAnchored(groupDir, ['plugin-data', tpl.name, ...sub.split('/').filter((s) => s !== '' && s !== '.')]);
+      // The cwd validator accepts a trailing root slash and current-directory segments.
+      const segments = sub.split('/').filter((segment) => segment !== '' && segment !== '.');
+      withWritableDir(groupDir, ['plugin-data', tpl.name, ...segments], () => {});
     }
   });
 
@@ -156,7 +156,6 @@ export async function restampAgentFromTemplate(
   const livePersona = readGroupPersona(groupDir);
   const oldPersona = old.instructions?.trim() || undefined;
   const newPersona = tpl.instructions?.trim() || undefined;
-  const personaFile = path.join(groupDir, PERSONA_PREPEND_FILE);
   if (newPersona !== undefined) {
     if (livePersona === newPersona) {
       changes.push({ surface: 'persona', name: PERSONA_PREPEND_FILE, action: 'unchanged' });
@@ -168,11 +167,10 @@ export async function restampAgentFromTemplate(
         ...(livePersona !== null && livePersona !== oldPersona ? { customized: true } : {}),
       });
       ops.push(() => {
-        // rm-then-exclusive-write: the rm removes a planted symlink itself
-        // (never its target), and `wx` makes a link re-planted in the race
-        // window a loud failure instead of a write-through.
-        fs.rmSync(personaFile, { force: true });
-        fs.writeFileSync(personaFile, `${tpl.instructions!.trimEnd()}\n`, { flag: 'wx' });
+        withWritableDir(groupDir, [], (dir) => {
+          dir.remove(PERSONA_PREPEND_FILE);
+          dir.writeNewFile(PERSONA_PREPEND_FILE, Buffer.from(`${tpl.instructions!.trimEnd()}\n`));
+        });
       });
     }
   } else if (oldPersona !== undefined && livePersona !== null) {
@@ -182,7 +180,7 @@ export async function restampAgentFromTemplate(
       action: 'remove',
       ...(livePersona !== oldPersona ? { customized: true } : {}),
     });
-    ops.push(() => fs.rmSync(personaFile, { force: true }));
+    ops.push(() => withWritableDir(groupDir, [], (dir) => dir.remove(PERSONA_PREPEND_FILE)));
   }
 
   // --- context extras ------------------------------------------------------
@@ -190,6 +188,8 @@ export async function restampAgentFromTemplate(
   const newContext = new Map(tpl.contextExtras.map((e) => [e.name, e.content]));
   for (const name of new Set([...oldContext.keys(), ...newContext.keys()])) {
     const target = contextTarget(groupDir, name);
+    const segments = name.split('/');
+    const leaf = segments.pop()!;
     const live = fs.existsSync(target) && fs.statSync(target).isFile() ? fs.readFileSync(target, 'utf-8') : undefined;
     const wanted = newContext.get(name);
     if (wanted !== undefined) {
@@ -203,7 +203,12 @@ export async function restampAgentFromTemplate(
         action: live === undefined ? 'create' : 'update',
         ...(live !== undefined && live !== oldContext.get(name) ? { customized: true } : {}),
       });
-      ops.push(() => replaceContextFile(groupDir, target, wanted));
+      ops.push(() => {
+        withWritableDir(groupDir, segments, (dir) => {
+          dir.remove(leaf);
+          dir.writeNewFile(leaf, Buffer.from(wanted));
+        });
+      });
     } else if (live !== undefined) {
       changes.push({
         surface: 'context',
@@ -211,23 +216,28 @@ export async function restampAgentFromTemplate(
         action: 'remove',
         ...(live !== oldContext.get(name) ? { customized: true } : {}),
       });
-      ops.push(() => replaceContextFile(groupDir, target, undefined));
+      ops.push(() => withWritableDir(groupDir, segments, (dir) => dir.remove(leaf)));
     }
   }
 
   // --- skills overlay ------------------------------------------------------
   const overlayRoot = groupSkillsOverlayDir(group.id);
-  // The overlay's parent (.claude-shared) is host-provisioned, but the
-  // container can replace `skills` (or anything below it) with a symlink at
-  // any moment: pin `skills` by descriptor and do every apply-phase remove,
-  // mkdir and copy relative to it, never by path.
-  const withOverlayRoot = (apply: (skills: AnchoredDir) => void): void => {
-    const skills = AnchoredDir.open(path.dirname(overlayRoot), [path.basename(overlayRoot)], true);
-    if (!skills) throw new Error(`could not open the skills overlay for ${group.id}`);
+  // .claude-shared is host-owned; open the writable skills child through it.
+  const copySkill = (srcDir: string, name: string): void => {
+    const files = walkPluginDir(srcDir);
+    const source = AnchoredDir.open(srcDir, []);
+    if (!source) throw new Error(`Skill source disappeared: ${srcDir}`);
     try {
-      apply(skills);
+      withWritableDir(path.dirname(overlayRoot), ['skills'], (dir) => {
+        dir.remove(name, true);
+        dir.copyFiles(
+          source,
+          name,
+          files.map((file) => file.rel),
+        );
+      });
     } finally {
-      skills.close();
+      source.close();
     }
   };
   const oldSkills = new Map(old.skills.map((s) => [s.name, s.srcDir]));
@@ -242,7 +252,7 @@ export async function restampAgentFromTemplate(
         action: 'create',
         ...(oldSrc !== undefined ? { customized: true, note: 'was removed locally; recreated' } : {}),
       });
-      ops.push(() => withOverlayRoot((skills) => copyPluginDirInto(srcDir, skills, name)));
+      ops.push(() => copySkill(srcDir, name));
     } else if (dirsEqual(overlay, srcDir)) {
       changes.push({ surface: 'skill', name, action: 'unchanged' });
     } else {
@@ -252,7 +262,7 @@ export async function restampAgentFromTemplate(
         action: 'update',
         ...(oldSrc === undefined || !dirsEqual(overlay, oldSrc) ? { customized: true } : {}),
       });
-      ops.push(() => withOverlayRoot((skills) => copyPluginDirInto(srcDir, skills, name)));
+      ops.push(() => copySkill(srcDir, name));
     }
   }
   for (const [name, oldSrc] of oldSkills) {
@@ -265,7 +275,7 @@ export async function restampAgentFromTemplate(
       action: 'remove',
       ...(!dirsEqual(overlay, oldSrc) ? { customized: true } : {}),
     });
-    ops.push(() => withOverlayRoot((skills) => skills.removeTree(name)));
+    ops.push(() => withWritableDir(path.dirname(overlayRoot), ['skills'], (dir) => dir.remove(name, true)));
   }
 
   // --- MCP servers (by ownership marker) -----------------------------------
@@ -449,26 +459,6 @@ function templateGroupDir(group: AgentGroup): string {
 }
 
 /** Resolve a context-relative extra to its workspace path, contained in groupDir. */
-/**
- * Replace (or, with `data` undefined, remove) a context extra in the
- * container-writable group folder. The parent folders are opened by
- * descriptor refusing symlinks, the old leaf is unlinked (a planted link is
- * removed itself) and the new one created exclusively, so nothing is written
- * outside the group folder.
- */
-function replaceContextFile(groupDir: string, target: string, data: string | undefined): void {
-  const segments = path.relative(groupDir, target).split(path.sep);
-  const leaf = segments.pop()!;
-  const dir = AnchoredDir.open(groupDir, segments, data !== undefined);
-  if (!dir) return;
-  try {
-    if (dir.lstatExact(leaf)) dir.unlink(leaf);
-    if (data !== undefined) dir.writeNewFile(leaf, Buffer.from(data));
-  } finally {
-    dir.close();
-  }
-}
-
 function contextTarget(groupDir: string, name: string): string {
   const target = path.join(groupDir, ...name.split('/'));
   const rel = path.relative(groupDir, target);
@@ -490,17 +480,15 @@ function listFilesRecursive(root: string): Map<string, string> {
   return out;
 }
 
-/**
- * Create `base/segments...` for an apply-phase write. The group folder is
- * container-writable, so a running container can swap any name below it for
- * a symlink between a check and the host's next syscall. Each segment is
- * created and opened through its parent's descriptor, refusing a symlink or
- * non-directory (and `..`), so nothing is created outside `base`.
- */
-function mkdirAnchored(base: string, segments: readonly string[]): void {
-  const dir = AnchoredDir.open(base, segments, true);
-  if (!dir) throw new Error(`could not create ${segments.join('/')} in the agent's folder`);
-  dir.close();
+/** Pin writable descendants of a stable root for the entire operation. */
+function withWritableDir(root: string, segments: string[], action: (dir: AnchoredDir) => void): void {
+  const dir = AnchoredDir.open(root, segments, true);
+  if (!dir) throw new Error(`Restamp directory disappeared: ${path.join(root, ...segments)}`);
+  try {
+    action(dir);
+  } finally {
+    dir.close();
+  }
 }
 
 /**

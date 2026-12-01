@@ -32,13 +32,11 @@ vi.mock('../typing/index.js', () => ({
 // Fix B: the confirm handler now calls dashboard-server to replay the
 // held MCP call. Mock the client so the suite is hermetic (no real
 // localhost fetch) and so we can assert the engine-driven replay path.
-const replayConfirmedMcpCall = vi.fn(
-  async (..._args: unknown[]): Promise<unknown> => ({
-    status: 'ok',
-    content: [{ type: 'text', text: 'CALENDAR-RESULT' }],
-    isError: false,
-  }),
-);
+const replayConfirmedMcpCall = vi.fn(async (..._args: unknown[]): Promise<unknown> => ({
+  status: 'ok',
+  content: [{ type: 'text', text: 'CALENDAR-RESULT' }],
+  isError: false,
+}));
 vi.mock('./mcp-replay-client.js', () => ({
   replayConfirmedMcpCall: (...args: unknown[]) => replayConfirmedMcpCall(...args),
 }));
@@ -243,7 +241,7 @@ describe('handleApprovalsResponse — sensitive_mcp_confirm confirm/cancel/click
   it('bystander Confirm is ignored, row left pending, NO grant', async () => {
     const qid = await seedConfirmCard();
     const claimed = await handleApprovalsResponse(click(qid, 'confirm', BYSTANDER));
-    expect(claimed).toBe(true);
+    expect(claimed).toBe('refused');
     expect(await getPendingApproval(qid)).toBeDefined();
     expect(await getConfirmationGrant(SESSION, ACTOR)).toBeUndefined();
     expect(await getConfirmationGrant(SESSION, BYSTANDER)).toBeUndefined();
@@ -252,7 +250,7 @@ describe('handleApprovalsResponse — sensitive_mcp_confirm confirm/cancel/click
   it('actor Confirm creates the (session,actor) grant and consumes the row', async () => {
     const qid = await seedConfirmCard();
     const claimed = await handleApprovalsResponse(click(qid, 'confirm', ACTOR));
-    expect(claimed).toBe(true);
+    expect(claimed).toBe('accepted');
     expect(await getPendingApproval(qid)).toBeUndefined();
     expect(await getConfirmationGrant(SESSION, ACTOR)).toBeDefined();
   });
@@ -260,7 +258,7 @@ describe('handleApprovalsResponse — sensitive_mcp_confirm confirm/cancel/click
   it('actor Cancel consumes the row but creates NO grant', async () => {
     const qid = await seedConfirmCard();
     const claimed = await handleApprovalsResponse(click(qid, 'cancel', ACTOR));
-    expect(claimed).toBe(true);
+    expect(claimed).toBe('accepted');
     expect(await getPendingApproval(qid)).toBeUndefined();
     expect(await getConfirmationGrant(SESSION, ACTOR)).toBeUndefined();
   });

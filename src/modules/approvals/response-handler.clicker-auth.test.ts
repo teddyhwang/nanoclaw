@@ -121,10 +121,10 @@ describe('handleApprovalsResponse clicker authorization', () => {
   it('ignores an approve click from a non-approver and leaves the row pending', async () => {
     const claimed = await handleApprovalsResponse(click('approve', BYSTANDER));
 
-    // The handler still claims the response (returns true — it owns this
+    // The handler still claims the response ('refused' — it owns this
     // questionId), but the registered approval handler must NOT run and the
     // row must survive for a real approver.
-    expect(claimed).toBe(true);
+    expect(claimed).toBe('refused');
     expect(handlerCalls).toBe(0);
     expect(await getPendingApproval(APPROVAL)).toBeDefined();
     expect(wakeContainer).not.toHaveBeenCalled();
@@ -133,7 +133,7 @@ describe('handleApprovalsResponse clicker authorization', () => {
   it('ignores a reject click from a non-approver without consuming the row', async () => {
     const claimed = await handleApprovalsResponse(click('reject', BYSTANDER));
 
-    expect(claimed).toBe(true);
+    expect(claimed).toBe('refused');
     expect(handlerCalls).toBe(0);
     // Critical: an unauthorized Reject must not delete the row, or a
     // bystander could deny any legitimate pending request.
@@ -143,7 +143,7 @@ describe('handleApprovalsResponse clicker authorization', () => {
   it('ignores a click with no resolvable user id and leaves the row pending', async () => {
     const claimed = await handleApprovalsResponse(click('approve', null));
 
-    expect(claimed).toBe(true);
+    expect(claimed).toBe('refused');
     expect(handlerCalls).toBe(0);
     expect(await getPendingApproval(APPROVAL)).toBeDefined();
   });
@@ -151,7 +151,7 @@ describe('handleApprovalsResponse clicker authorization', () => {
   it('acts on an approve click from an eligible approver and consumes the row', async () => {
     const claimed = await handleApprovalsResponse(click('approve', OWNER));
 
-    expect(claimed).toBe(true);
+    expect(claimed).toBe('accepted');
     expect(handlerCalls).toBe(1);
     expect(await getPendingApproval(APPROVAL)).toBeUndefined();
   });
@@ -159,7 +159,7 @@ describe('handleApprovalsResponse clicker authorization', () => {
   it('acts on a reject click from an eligible approver and consumes the row', async () => {
     const claimed = await handleApprovalsResponse(click('reject', OWNER));
 
-    expect(claimed).toBe(true);
+    expect(claimed).toBe('accepted');
     // Reject does not invoke the registered handler, but it does consume
     // the row (the request was authoritatively denied by an approver).
     expect(handlerCalls).toBe(0);

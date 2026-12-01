@@ -52,7 +52,7 @@ import { normalizeOptions } from './channels/ask-question.js';
 import { clearOutbox, readOutboxFiles, withExistingMailboxSession } from './session-manager.js';
 import { pauseTypingRefreshAfterDelivery, setTypingAdapter } from './modules/typing/index.js';
 import type { OutboundFile } from './channels/adapter.js';
-import type { PendingApproval, Session } from './types.js';
+import type { AgentGroup, PendingApproval, Session } from './types.js';
 import type { OutboundMessage } from './mailbox/index.js';
 import { retryWhileBusy } from './mailbox/sqlite/busy.js';
 import { readUndelivered } from './mailbox/undelivered.js';
@@ -88,6 +88,24 @@ const MAX_UNAVAILABLE_HOLD_MS = 24 * 60 * 60 * 1000;
  * unchanged — drainSession still delivers its rows one by one.
  */
 const DELIVERY_CONCURRENCY = 8;
+
+/** How long a drain waits on one send. Past it the row is parked (overdueDeliveries) and the drain returns. */
+const DELIVERY_DEADLINE_MS = 60_000;
+/**
+ * How long a poll tick waits on one session's drain. A slower drain finishes in the background, still holding
+ * inflightDeliveries, so later ticks skip that session; backgroundDrains caps how many.
+ */
+const TICK_DRAIN_WAIT_MS = 5_000;
+/**
+ * How long a parked send may stay unsettled before its row is marked failed. One hour, a policy set well past the
+ * retry and timeout bounds channel SDKs already have; any send still pending then is given up on.
+ */
+const OVERDUE_GIVE_UP_MS = 60 * 60_000;
+/**
+ * Parked sends one session may have at once; past it the session sends nothing new. A given-up send frees its
+ * slot while it may still be out, so this bounds new sends per give-up window, not sends outstanding.
+ */
+const MAX_PARKED_PER_SESSION = 3;
 
 /**
  * Attempt counts live in the `delivery_attempts` table, so they survive a
@@ -273,6 +291,37 @@ export async function dropSuppressedOutbound(sessionId: string): Promise<string[
   return dropped;
 }
 
+/**
+ * Per session, ids of rows whose send passed its deadline and has not settled. Drains skip them, so a send that
+ * may still land is not repeated once its row is recorded: a late success marks the row delivered, a late failure
+ * counts an attempt and the next tick retries, and at OVERDUE_GIVE_UP_MS the row is marked failed (it stays failed
+ * if the send lands later). A row leaves only after that bookkeeping. Later rows keep going meanwhile, so a parked
+ * row can land after them, the same reordering a failed-then-retried row already has.
+ */
+const overdueDeliveries = new Map<string, Set<string>>();
+
+function unparkDelivery(sessionId: string, messageId: string): void {
+  const parked = overdueDeliveries.get(sessionId);
+  if (!parked) return;
+  parked.delete(messageId);
+  if (parked.size === 0) overdueDeliveries.delete(sessionId);
+}
+
+/**
+ * Drains a tick stopped waiting on (see TICK_DRAIN_WAIT_MS), shared by both
+ * polls. Capped at DELIVERY_CONCURRENCY, so drains in flight stay bounded:
+ * each poll's DELIVERY_CONCURRENCY plus this many. Past the cap a tick waits
+ * on its drains again, so with more hung sessions than the cap a tick slows
+ * by about one deadline per DELIVERY_CONCURRENCY of them.
+ */
+const backgroundDrains = new Set<Promise<void>>();
+
+export function _resetDeliveryStateForTesting(): void {
+  inflightDeliveries.clear();
+  overdueDeliveries.clear();
+  backgroundDrains.clear();
+}
+
 export interface ChannelDeliveryAdapter {
   deliver(
     channelType: string,
@@ -292,6 +341,8 @@ export interface ChannelDeliveryAdapter {
     /** Delivering adapter instance (defaults to channelType downstream).
      *  Host-internal only — containers never see instance. */
     instance?: string,
+    /** Session and outbound row id, unique host-wide and the same on every retry: lets a split reply resume. */
+    deliveryId?: string,
   ): Promise<string | undefined>;
   setTyping?(
     channelType: string,
@@ -405,12 +456,22 @@ function nextTickDelay(startedAt: number, intervalMs: number): number {
  * their turn this tick.
  */
 export async function deliverToSessions(sessions: readonly Session[]): Promise<void> {
-  const results = await mapConcurrent(sessions, DELIVERY_CONCURRENCY, (session) => deliverSessionMessages(session));
+  const results = await mapConcurrent(sessions, DELIVERY_CONCURRENCY, (session) => drainWithinTick(session));
   results.forEach((result, i) => {
     if (result.status === 'rejected') {
       log.error('Session delivery failed', { sessionId: sessions[i].id, err: result.reason });
     }
   });
+}
+
+/** Drain a session, but hand it to the background past TICK_DRAIN_WAIT_MS. */
+async function drainWithinTick(session: Session): Promise<void> {
+  const drain = deliverSessionMessages(session);
+  if ((await settlesWithin(drain, TICK_DRAIN_WAIT_MS)) || backgroundDrains.size >= DELIVERY_CONCURRENCY) return drain;
+  backgroundDrains.add(drain);
+  void drain
+    .catch((err) => log.error('Session delivery failed', { sessionId: session.id, err }))
+    .finally(() => backgroundDrains.delete(drain));
 }
 
 export async function deliverSessionMessages(session: Session): Promise<void> {
@@ -428,6 +489,12 @@ async function drainSession(session: Session): Promise<void> {
   const agentGroup = await getAgentGroup(session.agent_group_id);
   if (!agentGroup) return;
 
+  // Snapshot parked rows BEFORE reading the queue: a parked row is recorded
+  // before it leaves overdueDeliveries, so a row whose send may still land
+  // reads as parked or recorded, never as neither.
+  const parked = new Set(overdueDeliveries.get(session.id));
+  if (parked.size >= MAX_PARKED_PER_SESSION) return;
+
   // Read the queue in one short mailbox session, then deliver with NO
   // session held open: delivery handlers (agent-to-agent routing, approval
   // notifications, cli_request → dispatch) open their own sessions on this
@@ -442,8 +509,9 @@ async function drainSession(session: Session): Promise<void> {
       return {
         delivered,
         // Paged, so held rows at the head never hide later ones (system
-        // rows such as identity_turn_begin above all): readUndelivered.
-        pending: readUndelivered(mailbox, delivered),
+        // rows such as identity_turn_begin above all): readUndelivered. A
+        // parked row's send may still land, so it is never sent again.
+        pending: readUndelivered(mailbox, delivered).filter((candidate) => !parked.has(candidate.id)),
       };
     });
     if (!existing) return;
@@ -503,93 +571,204 @@ async function drainSession(session: Session): Promise<void> {
       continue;
     }
 
+    // Stop a concurrent typing tick before the channel HTTP request lands.
+    if (msg.kind !== 'system' && msg.channelType !== 'agent') {
+      pauseTypingRefreshAfterDelivery(session.id);
+    }
+    const firstDelivery = delivered.size === 0;
+    const send = sendMessage(agentGroup, session, msg);
+    if (!(await settlesWithin(send, DELIVERY_DEADLINE_MS))) {
+      parkOverdueDelivery(msg, session, agentGroup, send, firstDelivery, attemptRow);
+      // Later rows wait for the next tick, so a stuck channel costs this
+      // session one deadline per tick at most.
+      return;
+    }
     try {
-      // Stop a concurrent typing tick before the channel HTTP request lands.
-      if (msg.kind !== 'system' && msg.channelType !== 'agent') {
-        pauseTypingRefreshAfterDelivery(session.id);
-      }
-
-      const platformMsgId = await deliverMessage(await withPlatformReplyTarget(agentGroup.id, session, msg), session);
-      // The send already happened: a briefly container-locked inbound.db must
-      // not turn into a failed delivery and a duplicate re-send. markDelivered
-      // is idempotent, so retry a busy lock asynchronously (busy.ts).
-      const marked = await retryWhileBusy(() =>
-        withExistingMailboxSession(agentGroup.id, session.id, (mailbox) => {
-          mailbox.markDelivered(msg.id, platformMsgId ?? null);
-          return true;
-        }),
-      );
-      if (marked === undefined) throw new Error(`mailbox disappeared before marking ${msg.id} delivered`);
-
-      const firstDelivery = delivered.size === 0;
+      await completeDelivery(msg, session, agentGroup, await send, firstDelivery);
       delivered.add(msg.id);
-      await clearAttemptRow(msg.id);
-      emitEngineEvent('outbound.delivered', {
-        sessionId: session.id,
-        agentGroupId: session.agent_group_id,
-        channelType: msg.channelType ?? '',
-        platformId: msg.platformId ?? '',
-      });
-
-      if (msg.kind !== 'system' && msg.channelType !== 'agent') {
-        pauseTypingRefreshAfterDelivery(session.id);
-        if (msg.kind !== 'task_log') {
-          // Cross-session context: echo the delivered reply into the
-          // conversation's recently active sibling sessions. Unawaited — the
-          // next part of a multi-part reply must not wait on ambient writes.
-          void fanOutboundMessage(
-            {
-              id: msg.id,
-              kind: msg.kind,
-              platform_id: msg.platformId,
-              channel_type: msg.channelType,
-              content: msg.content,
-            },
-            session,
-            agentGroup,
-          );
-          for (const hook of postDeliveryHooks) {
-            try {
-              await hook(msg, session, { firstDelivery });
-            } catch (err) {
-              log.warn('Post-delivery hook failed', { messageId: msg.id, sessionId: session.id, err });
-            }
-          }
-        }
-      }
     } catch (err) {
       if (destination !== null) blockedDestinations.add(destination);
+      await failDelivery(msg, session, agentGroup, err, attemptRow);
+    }
+  }
+}
 
-      if (!attemptRow || (attemptRow.attempts === 0 && attemptRow.next_attempt_at === null)) {
-        await reportDeliveryFailure(agentGroup.id, session, msg, err, 'retrying');
-      }
+/** One row's channel send. A failure before the send starts rejects the same way. */
+async function sendMessage(
+  agentGroup: AgentGroup,
+  session: Session,
+  msg: OutboundMessage,
+): Promise<string | undefined> {
+  return deliverMessage(await withPlatformReplyTarget(agentGroup.id, session, msg), session);
+}
 
-      if (isChannelUnavailableError(err)) {
-        await holdForUnavailableChannel(agentGroup.id, session, msg, attemptRow, err);
-        continue;
-      }
+/** True when `promise` settles, either way, within `ms`. Never rejects. */
+async function settlesWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<false>((resolve) => {
+    timer = setTimeout(() => resolve(false), ms);
+  });
+  try {
+    return await Promise.race([
+      promise.then(
+        () => true,
+        () => true,
+      ),
+      deadline,
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
-      const attempts = await recordAttemptRow(msg.id, session.id, err, attemptRow?.attempts ?? 0);
-      if (attempts !== null && attempts >= MAX_DELIVERY_ATTEMPTS) {
-        log.error('Message delivery failed permanently, giving up', {
-          messageId: msg.id,
-          sessionId: session.id,
-          attempts,
-          err,
-        });
-        await failPermanently(agentGroup.id, session, msg, err);
-      } else {
-        log.warn('Message delivery failed, will retry', {
-          messageId: msg.id,
-          sessionId: session.id,
-          // null: the bookkeeping write itself failed; count unknown this tick.
-          attempt: attempts,
-          maxAttempts: MAX_DELIVERY_ATTEMPTS,
-          err,
-        });
+/** Throws only if marking fails. */
+async function completeDelivery(
+  msg: OutboundMessage,
+  session: Session,
+  agentGroup: AgentGroup,
+  platformMsgId: string | undefined,
+  firstDelivery: boolean,
+): Promise<void> {
+  // The send already happened: a briefly container-locked inbound.db must
+  // not turn into a failed delivery and a duplicate re-send. markDelivered
+  // is idempotent, so retry a busy lock asynchronously (busy.ts).
+  const marked = await retryWhileBusy(() =>
+    withExistingMailboxSession(agentGroup.id, session.id, (mailbox) => {
+      mailbox.markDelivered(msg.id, platformMsgId ?? null);
+      return true;
+    }),
+  );
+  if (marked === undefined) throw new Error(`mailbox disappeared before marking ${msg.id} delivered`);
+  await clearAttemptRow(msg.id);
+  emitEngineEvent('outbound.delivered', {
+    sessionId: session.id,
+    agentGroupId: session.agent_group_id,
+    channelType: msg.channelType ?? '',
+    platformId: msg.platformId ?? '',
+  });
+
+  if (msg.kind !== 'system' && msg.channelType !== 'agent') {
+    pauseTypingRefreshAfterDelivery(session.id);
+    if (msg.kind !== 'task_log') {
+      // Cross-session context: echo the delivered reply into the
+      // conversation's recently active sibling sessions. Unawaited — the
+      // next part of a multi-part reply must not wait on ambient writes.
+      void fanOutboundMessage(
+        {
+          id: msg.id,
+          kind: msg.kind,
+          platform_id: msg.platformId,
+          channel_type: msg.channelType,
+          content: msg.content,
+        },
+        session,
+        agentGroup,
+      );
+      for (const hook of postDeliveryHooks) {
+        try {
+          await hook(msg, session, { firstDelivery });
+        } catch (err) {
+          log.warn('Post-delivery hook failed', { messageId: msg.id, sessionId: session.id, err });
+        }
       }
     }
   }
+}
+
+/** Never throws. `attemptRow` is the row's attempt state as the drain read it. */
+async function failDelivery(
+  msg: OutboundMessage,
+  session: Session,
+  agentGroup: AgentGroup,
+  err: unknown,
+  attemptRow: DeliveryAttemptRow | undefined,
+): Promise<void> {
+  if (!attemptRow || (attemptRow.attempts === 0 && attemptRow.next_attempt_at === null)) {
+    await reportDeliveryFailure(agentGroup.id, session, msg, err, 'retrying');
+  }
+
+  if (isChannelUnavailableError(err)) {
+    await holdForUnavailableChannel(agentGroup.id, session, msg, attemptRow, err);
+    return;
+  }
+
+  const attempts = await recordAttemptRow(msg.id, session.id, err, attemptRow?.attempts ?? 0);
+  if (attempts !== null && attempts >= MAX_DELIVERY_ATTEMPTS) {
+    log.error('Message delivery failed permanently, giving up', {
+      messageId: msg.id,
+      sessionId: session.id,
+      attempts,
+      err,
+    });
+    await failPermanently(agentGroup.id, session, msg, err);
+  } else {
+    log.warn('Message delivery failed, will retry', {
+      messageId: msg.id,
+      sessionId: session.id,
+      // null: the bookkeeping write itself failed; count unknown this tick.
+      attempt: attempts,
+      maxAttempts: MAX_DELIVERY_ATTEMPTS,
+      err,
+    });
+  }
+}
+
+/** Park a send past its deadline; overdueDeliveries says what happens to the row next. */
+function parkOverdueDelivery(
+  msg: OutboundMessage,
+  session: Session,
+  agentGroup: AgentGroup,
+  send: Promise<string | undefined>,
+  firstDelivery: boolean,
+  attemptRow: DeliveryAttemptRow | undefined,
+): void {
+  overdueDeliveries.set(session.id, (overdueDeliveries.get(session.id) ?? new Set<string>()).add(msg.id));
+  const context = {
+    messageId: msg.id,
+    sessionId: session.id,
+    channelType: msg.channelType,
+    deadlineMs: DELIVERY_DEADLINE_MS,
+  };
+  // A system row is a host action (an agent's image rebuild runs for
+  // minutes), so a long one is expected, not a stuck channel.
+  if (msg.kind === 'system')
+    log.info('System action still running past the delivery deadline, parked until it settles', context);
+  else log.warn('Message delivery passed its deadline, parked until the send settles', context);
+
+  let gaveUp = false;
+  const giveUp = setTimeout(() => {
+    gaveUp = true;
+    log.error('Parked delivery never settled, marking it failed', {
+      messageId: msg.id,
+      sessionId: session.id,
+      giveUpMs: OVERDUE_GIVE_UP_MS,
+    });
+    const err = new Error(`send did not settle within ${OVERDUE_GIVE_UP_MS} ms`);
+    void failPermanently(agentGroup.id, session, msg, err).finally(() => unparkDelivery(session.id, msg.id));
+  }, OVERDUE_GIVE_UP_MS);
+  giveUp.unref();
+
+  // After the give-up the row is recorded and unparked there, so a settle changes nothing.
+  void send
+    .finally(() => clearTimeout(giveUp))
+    .then(async (platformMsgId) => {
+      if (gaveUp) {
+        log.warn('Parked send landed after the give-up, the row stays marked failed', {
+          messageId: msg.id,
+          sessionId: session.id,
+          platformMsgId,
+        });
+        return;
+      }
+      await completeDelivery(msg, session, agentGroup, platformMsgId, firstDelivery);
+      log.info('Overdue message delivery landed', { messageId: msg.id, sessionId: session.id });
+    })
+    .catch(async (err) => {
+      if (!gaveUp) await failDelivery(msg, session, agentGroup, err, attemptRow);
+    })
+    .finally(() => {
+      if (!gaveUp) unparkDelivery(session.id, msg.id);
+    });
 }
 
 /** A suppressed row is closed as failed (never sent, never retried), quietly. */
@@ -952,6 +1131,7 @@ async function deliverMessage(
         channel_type: msg.channelType,
         thread_id: msg.threadId,
         title,
+        question: typeof content.question === 'string' ? content.question : '',
         options: normalizeOptions(rawOptions as never),
         created_at: new Date().toISOString(),
       });
@@ -999,6 +1179,8 @@ async function deliverMessage(
     content.type === 'ask_question'
       ? JSON.stringify({ ...content, fromAgent: true })
       : withPlatformMessageId(content, msg.content, session.agent_group_id);
+  // A row id is unique only within its session's mailbox; the session id makes it unique host-wide.
+  const deliveryId = `${session.id}:${msg.id}`;
   const platformMsgId = await deliveryAdapter.deliver(
     msg.channelType,
     msg.platformId,
@@ -1011,6 +1193,7 @@ async function deliverMessage(
     assistantPrefixSeparator,
     suppressEmbeds,
     deliverInstance,
+    deliveryId,
   );
   log.info('Message delivered', {
     id: msg.id,
@@ -1041,9 +1224,11 @@ async function deliverMessage(
 export interface PostDeliveryInfo {
   /**
    * True when this is the first message ever marked delivered in this
-   * session — exactly one row per session carries it. Every delivered row
-   * counts toward the flag (including system rows the hook itself never
-   * fires for); the hook only ever observes user-facing rows.
+   * session. One row carries it, except while rows sent before any landed
+   * are parked past their delivery deadline: each of those, and the next
+   * row that goes out, can carry it too. Every delivered row counts toward
+   * the flag (including system rows the hook itself never fires for); the
+   * hook only ever observes user-facing rows.
    */
   firstDelivery: boolean;
 }
@@ -1095,8 +1280,7 @@ export type DeliveryActionHandler = (
 ) => Promise<void>;
 
 type DeliveryEntry =
-  | { guard: Unguarded; handler: DeliveryActionHandler }
-  | { guard: DeliveryGuardSpec; handler: GuardedDeliveryHandler };
+  { guard: Unguarded; handler: DeliveryActionHandler } | { guard: DeliveryGuardSpec; handler: GuardedDeliveryHandler };
 
 // Lazy because module barrels register actions while delivery.ts is still
 // evaluating through circular imports. A hoisted var avoids a TDZ.

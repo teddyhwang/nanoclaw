@@ -80,8 +80,7 @@ function insertOutbound(sessionId: string, msgId: string, text: string, deliverA
 function deliveredStatus(sessionId: string, msgId: string): string | undefined {
   const db = new Database(inboundDbPath('ag-1', sessionId), { readonly: true });
   const row = db.prepare('SELECT status FROM delivered WHERE message_out_id = ?').get(msgId) as
-    | { status: string }
-    | undefined;
+    { status: string } | undefined;
   db.close();
   return row?.status;
 }
