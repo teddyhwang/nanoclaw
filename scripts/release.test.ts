@@ -640,7 +640,9 @@ describe('release workflow target check', () => {
     spawnSync('bash', ['-c', guard(step)], {
       cwd: checkout,
       encoding: 'utf8',
-      env: { ...process.env, TARGET_SHA: targetSha },
+      // A runner has no user git config. The machine's could change the step: with
+      // fetch.prune, its explicit-refspec fetch deletes origin/main instead of updating it.
+      env: { ...process.env, TARGET_SHA: targetSha, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
     });
 
   it.each(steps)('%s: refuses a target that is not the checked-out commit', { timeout: 30_000 }, (step) => {
