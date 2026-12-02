@@ -1,5 +1,13 @@
 import { expect, it } from 'vitest';
+import { VISIT_CARD } from './card-parts-fixture.js';
 import { outboundHistory, outboundHistoryText } from './outbound-history.js';
+
+// Nicole's Telegram DM, 2026-12-01: history kept only the title of an itinerary card, so search showed a bare title.
+it('records card parts, not only the title', () => {
+  const text = outboundHistoryText({ type: 'card', fallbackText: '', card: VISIT_CARD });
+  expect(text).toContain('- Fri, Dec. 4: Morning / Afternoon: 9:30 a.m. padel · Lunch open');
+  expect(text?.split('\n').filter((line) => line.startsWith('- '))).toHaveLength(6);
+});
 
 it('keeps ordinary message text unchanged', () => {
   expect(outboundHistoryText({ text: ' hello\n' })).toBe(' hello\n');

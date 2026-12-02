@@ -1,4 +1,5 @@
 import { normalizeOptions } from './ask-question.js';
+import { cardAsText } from './card-parts.js';
 
 function text(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
@@ -76,21 +77,8 @@ function renderHistoryText(content: Record<string, unknown>, plain: unknown): st
     );
   }
   if (content.type === 'card') {
-    const card = record(content.card);
-    const children = Array.isArray(card.children)
-      ? card.children.map((child) => text(typeof child === 'string' ? child : record(child).text))
-      : [];
-    const actions = Array.isArray(card.actions)
-      ? card.actions.map((action) => {
-          const a = record(action);
-          return text(a.label) && text(a.url) ? `${text(a.label)}: ${text(a.url)}` : '';
-        })
-      : [];
-    return (
-      [text(card.title), text(card.description), ...children, ...actions].filter(Boolean).join('\n\n') ||
-      text(content.fallbackText) ||
-      null
-    );
+    // Parts too (Text, Fields, Table rows, Chart points): history is what the user saw, not just the title.
+    return cardAsText(record(content.card)) || text(content.fallbackText) || null;
   }
   return text(content.fallbackText) || (typeof plain === 'string' ? plain : null);
 }
