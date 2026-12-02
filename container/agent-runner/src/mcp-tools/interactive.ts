@@ -329,7 +329,7 @@ export const sendCard: McpToolDefinition = {
     const id = generateId();
     const r = routing();
     const { card: renderable, dropped } = partitionActions(card);
-    const problems = cardProblems(renderable);
+    const problems = cardProblems(renderable, r.channel_type ?? undefined);
     if (problems.length > 0) return err(`Card not sent. Fix these and send it again: ${problems.join('; ')}`);
 
     await writeMessageOut({

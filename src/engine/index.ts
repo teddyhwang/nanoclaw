@@ -130,6 +130,7 @@ export { emitEngineEvent } from './events.js';
 export { readEnvFile } from '../env.js';
 export { isSafeAttachmentName } from '../attachment-safety.js';
 export { normalizeOptions, type NormalizedOption } from '../channels/ask-question.js';
+export { cardAsText } from '../channels/card-parts.js';
 
 export {
   registerPluginMigrations,

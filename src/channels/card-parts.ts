@@ -49,7 +49,7 @@ export function isCardPart(child: unknown): child is CardPart {
  * Why the card can't be sent, each naming what to fix; empty when it can. Parts
  * are allowed by name, so none can carry a callback button.
  */
-export function cardProblems(card: Record<string, unknown>): string[] {
+export function cardProblems(card: Record<string, unknown>, channelType?: string): string[] {
   const children: unknown[] = Array.isArray(card.children) ? card.children : [];
   const actions: unknown[] = Array.isArray(card.actions) ? card.actions : [];
   const problems: string[] = [];
@@ -198,5 +198,116 @@ export function cardProblems(card: Record<string, unknown>): string[] {
       `the card holds ${count.text} characters of text, with quote marks, backslashes, line breaks and control characters counting extra; at most ${CARD_LIMITS.cardText} per card`,
     );
   }
+  const channelLimit = channelType ? TEXT_CARD_LIMITS[channelType] : undefined;
+  if (problems.length === 0 && channelLimit !== undefined) {
+    const shown = cardAsText(card, { markdown: true }).length;
+    if (shown > channelLimit) {
+      problems.push(
+        `the card is ${shown} characters as ${channelType} shows it (its table and charts become one line per row); at most ${channelLimit} there. Shorten it, split it over two cards or send the detail as a file`,
+      );
+    }
+  }
   return problems;
+}
+
+/**
+ * Channels that show a card as one message of text, with its message cap.
+ * Telegram truncates past 4,096 characters; Discord refuses an embed past 4,096.
+ */
+const TEXT_CARD_LIMITS: Record<string, number> = { telegram: 4096, discord: 4000 };
+
+/** Channels whose card text can't show a grid: a Table or Chart part goes out as bullets. */
+export const TEXT_CARD_CHANNELS = Object.keys(TEXT_CARD_LIMITS);
+
+interface CardTextOptions {
+  /** Bold row labels and escape cell text for Markdown; otherwise plain text. */
+  markdown?: boolean;
+}
+
+const cellText = (cell: unknown, markdown: boolean): string => {
+  const text = String(cell ?? '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return markdown ? text.replace(/[\\`*_~[\]|]/g, '\\$&') : text;
+};
+
+/** One row as a bullet: `- **first cell**: Header: value; …`, skipping empty cells. */
+function rowBullet(headers: string[], row: string[], markdown: boolean): string {
+  if (headers.length <= 1) return row[0] ? `- ${row[0]}` : '';
+  const parts = row.slice(1).flatMap((value, i) => {
+    if (!value) return [];
+    const header = headers[i + 1];
+    return [header ? `${header}: ${value}` : value];
+  });
+  const label = row[0] && markdown ? `**${row[0]}**` : row[0];
+  if (!label) return parts.length ? `- ${parts.join('; ')}` : '';
+  return parts.length ? `- ${label}: ${parts.join('; ')}` : `- ${label}`;
+}
+
+/**
+ * A card part as text: a Table becomes one bullet per row, a Chart its title
+ * and one bullet per category or segment. For channels whose cards are text
+ * (a monospace grid wraps into noise on a phone) and for message history.
+ */
+export function cardPartText(part: CardPart, options: CardTextOptions = {}): string {
+  const markdown = options.markdown === true;
+  const cell = (value: unknown) => cellText(value, markdown);
+  const props = isRecord(part.props) ? part.props : {};
+  switch (part.type) {
+    case 'Text':
+      return typeof props.content === 'string' ? props.content.trim() : '';
+    case 'Fields':
+      return (Array.isArray(part.children) ? part.children : [])
+        .map((field) => (isRecord(field) && isRecord(field.props) ? field.props : {}))
+        .map((field) => `${cell(field.label)}: ${cell(field.value)}`)
+        .join('\n');
+    case 'Table': {
+      const headers = Array.isArray(props.headers) ? props.headers.map(cell) : [];
+      const rows = Array.isArray(props.rows) ? props.rows.filter(Array.isArray) : [];
+      const lines = rows.map((row) => rowBullet(headers, (row as unknown[]).map(cell), markdown)).filter(Boolean);
+      if (typeof props.caption === 'string' && props.caption.trim()) lines.unshift(cell(props.caption));
+      return lines.join('\n');
+    }
+    case 'Chart': {
+      const chart = isRecord(props.chart) ? props.chart : {};
+      const title = typeof props.title === 'string' && props.title.trim() ? cell(props.title) : '';
+      const lines = [markdown && title ? `**${title}**` : title];
+      if (chart.type === 'pie') {
+        for (const segment of Array.isArray(chart.segments) ? chart.segments : []) {
+          if (isRecord(segment)) lines.push(rowBullet(['', ''], [cell(segment.label), cell(segment.value)], markdown));
+        }
+      } else {
+        const categories = Array.isArray(chart.categories) ? chart.categories.map(cell) : [];
+        const series = (Array.isArray(chart.series) ? chart.series : []).filter(isRecord);
+        const headers = [cell(chart.xLabel), ...series.map((s) => cell(s.name))];
+        categories.forEach((category, i) => {
+          const values = series.map((s) => (Array.isArray(s.values) ? cell(s.values[i]) : ''));
+          lines.push(rowBullet(headers, [category, ...values], markdown));
+        });
+      }
+      return lines.filter(Boolean).join('\n');
+    }
+    default:
+      return '';
+  }
+}
+
+/** The whole card as text, title first, blocks separated by a blank line; link actions as `label: url`. */
+export function cardAsText(card: Record<string, unknown>, options: CardTextOptions = {}): string {
+  const str = (value: unknown) => (typeof value === 'string' ? value.trim() : '');
+  const children: unknown[] = Array.isArray(card.children) ? card.children : [];
+  const actions: unknown[] = Array.isArray(card.actions) ? card.actions : [];
+  const title = str(card.title);
+  return [
+    options.markdown && title ? `**${title}**` : title,
+    str(card.description),
+    ...children.map((child) =>
+      isCardPart(child) ? cardPartText(child, options) : str(isRecord(child) ? child.text : child),
+    ),
+    ...actions.map((action) =>
+      isRecord(action) && str(action.label) && str(action.url) ? `${str(action.label)}: ${str(action.url)}` : '',
+    ),
+  ]
+    .filter(Boolean)
+    .join('\n\n');
 }

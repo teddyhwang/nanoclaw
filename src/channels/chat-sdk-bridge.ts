@@ -37,7 +37,7 @@ import { logId } from '../log-id.js';
 import { emitEngineEvent } from '../engine/events.js';
 import { SqliteStateAdapter } from '../state-sqlite.js';
 import { registerWebhookAdapter } from '../webhook-server.js';
-import { cardProblems, isCardPart, isRecord, type CardPart } from './card-parts.js';
+import { TEXT_CARD_CHANNELS, cardPartText, cardProblems, isCardPart, isRecord, type CardPart } from './card-parts.js';
 import { CardTooLongError, cardQuestionTooLong, normalizeOptions, type NormalizedOption } from './ask-question.js';
 import type { ChannelAdapter, ChannelDefaults, ChannelSetup, HistoryLine, InboundMessage } from './adapter.js';
 import { INSTANCE_KEY_RE } from './channel-registry.js';
@@ -690,6 +690,13 @@ export interface ChatSdkBridgeConfig {
    * in several text blocks, each under CARD_TEXT_BLOCK_LENGTH.
    */
   maxCardTextLength?: number;
+  /**
+   * Post send_card Table and Chart parts as bullet text (one bullet per row or
+   * category) instead of the adapter's own rendering. Defaults on for Telegram
+   * and Discord, whose adapters draw them as a monospace grid that wraps into
+   * noise on a phone.
+   */
+  cardPartsAsText?: boolean;
   /**
    * Maximum text length the underlying adapter accepts in a single message.
    * When set, the bridge splits outbound text longer than this on paragraph
@@ -2218,8 +2225,9 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
         const fallbackText = (content.fallbackText as string) || (cardSpec.description as string) || title || '';
 
         // Checked again here: anything in the container can write this row, not only send_card.
-        const problems = cardProblems(cardSpec);
+        const problems = cardProblems(cardSpec, adapter.name);
         if (problems.length > 0) throw new Error(`send_card card refused: ${problems.join('; ')}`);
+        const partsAsText = config.cardPartsAsText ?? TEXT_CARD_CHANNELS.includes(adapter.name);
 
         const cardChildren: CardChild[] = [];
         if (typeof cardSpec.description === 'string' && cardSpec.description) {
@@ -2228,7 +2236,8 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
         if (Array.isArray(cardSpec.children)) {
           for (const child of cardSpec.children) {
             if (isCardPart(child)) {
-              cardChildren.push(buildCardPart(child));
+              const asText = partsAsText && (child.type === 'Table' || child.type === 'Chart');
+              cardChildren.push(asText ? CardText(cardPartText(child, { markdown: true })) : buildCardPart(child));
             } else if (typeof child === 'string' && child) {
               cardChildren.push(CardText(child));
             } else if (

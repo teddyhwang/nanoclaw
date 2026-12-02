@@ -23,6 +23,7 @@ import { gatewayApprovalPresentation } from '../gateway-approval-presentation.js
 import type { GatewayApprovalRequest } from '../gateway-providers/gateway-provider-registry.js';
 import { log } from '../log.js';
 import { CardTooLongError } from './ask-question.js';
+import { VISIT_CARD } from './card-parts-fixture.js';
 import {
   attachmentBytesToBase64,
   CARD_EDIT_SETTLE_MS,
@@ -1480,6 +1481,47 @@ describe('createPollVoteDebouncer', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('createChatSdkBridge.deliver — send_card parts on text-card channels', () => {
+  const deliverOn = async (name: string, card: Record<string, unknown>) => {
+    const { calls, postMessage } = makePostCapture();
+    const bridge = createChatSdkBridge({
+      adapter: stubAdapter({ name, postMessage } as never),
+      supportsThreads: false,
+    });
+    await bridge.deliver(`${name}:1`, null, { kind: 'chat-sdk', content: { type: 'card', card } });
+    return calls.map((call) => (call.message as { card: { title: string; children: unknown[] } }).card);
+  };
+
+  // Nicole's Telegram DM, 2026-12-01: the itinerary card's table went out as a 120-column monospace grid.
+  it('posts the visit table on Telegram as one bullet per day', async () => {
+    const [card] = await deliverOn('telegram', VISIT_CARD);
+    expect(card.children).toHaveLength(1);
+    const [text] = card.children as Array<{ type: string; content: string }>;
+    expect(text.type).toBe('text');
+    expect(text.content.split('\n')).toHaveLength(6);
+    expect(text.content).toContain('- **Sat, Dec. 5**: Morning / Afternoon: Lunch by Ted’s mom');
+  });
+
+  it('keeps native tables where the platform draws them', async () => {
+    const [card] = await deliverOn('slack', VISIT_CARD);
+    expect((card.children[0] as { type: string }).type).toBe('table');
+  });
+
+  it('refuses a card too long for one Telegram message instead of posting it cut', async () => {
+    const { calls, postMessage } = makePostCapture();
+    const bridge = createChatSdkBridge({
+      adapter: stubAdapter({ name: 'telegram', postMessage } as never),
+      supportsThreads: false,
+    });
+    const rows = Array.from({ length: 30 }, (_, i) => [`row ${i}`, 'x'.repeat(200)]);
+    const card = { title: 'Long', children: [{ type: 'Table', props: { headers: ['a', 'b'], rows } }] };
+    await expect(
+      bridge.deliver('telegram:1', null, { kind: 'chat-sdk', content: { type: 'card', card } }),
+    ).rejects.toThrow(/at most 4096 there/);
+    expect(calls).toHaveLength(0);
   });
 });
 
