@@ -41,7 +41,7 @@ import {
 } from '../channels/channel-registry.js';
 import type { ChannelAdapter, ChannelSetup } from '../channels/adapter.js';
 import { handleChatMigrated } from '../channels/chat-migration.js';
-import { getResponseHandlers, type ResponsePayload } from '../response-registry.js';
+import { dispatchResponse } from '../response-registry.js';
 import { startHostModules, stopHostModules } from '../host-lifecycle.js';
 import { startHostInstanceLease, stopHostInstanceLease } from '../host-instance.js';
 import '../cli/commands/index.js';
@@ -57,20 +57,6 @@ let booted = false;
 let signalsInstalled = false;
 let stopGatewayMonitor: (() => void) | undefined;
 const hostAbortController = new AbortController();
-
-async function dispatchResponse(payload: ResponsePayload): Promise<void> {
-  for (const handler of getResponseHandlers()) {
-    try {
-      const claimed = await handler(payload);
-      if (claimed) return;
-      // Per-handler isolation: one plugin must not block later responders.
-      // eslint-disable-next-line no-catch-all/no-catch-all
-    } catch (err) {
-      log.error('Response handler threw', { questionId: payload.questionId, err });
-    }
-  }
-  log.warn('Unclaimed response', { questionId: payload.questionId, value: payload.value });
-}
 
 /**
  * Run the engine boot sequence. Idempotent — calling twice is a no-op.
@@ -163,7 +149,9 @@ export async function _bootForHost(opts: { managedSignals: boolean }): Promise<v
         });
       },
       onAction(questionId, selectedOption, userId, address) {
-        dispatchResponse({
+        // Resolves with the click's outcome (never rejects): the bridge shows
+        // only what the host did. Handlers are isolated inside dispatchResponse.
+        return dispatchResponse({
           questionId,
           value: selectedOption,
           userId,
@@ -172,8 +160,6 @@ export async function _bootForHost(opts: { managedSignals: boolean }): Promise<v
           messageId: address?.messageId,
           platformId: address?.platformId ?? '',
           threadId: address?.threadId ?? null,
-        }).catch((err) => {
-          log.error('Failed to handle question response', { questionId, err });
         });
       },
       onChatMigrated: handleChatMigrated,

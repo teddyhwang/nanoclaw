@@ -1,12 +1,13 @@
 import { expect, it, vi } from 'vitest';
 import type { ChannelAdapter, ChannelSetup } from '../channels/adapter.js';
+import type { ResponseOutcome } from '../response-registry.js';
 
 const { order, routed, responses, setups, delivery, channelAdapter } = vi.hoisted(() => ({
   delivery: { current: undefined as unknown },
   channelAdapter: { deliver: vi.fn(async () => 'sent-card') },
   order: [] as string[],
   routed: vi.fn(),
-  responses: vi.fn(async () => true),
+  responses: vi.fn(async (): Promise<ResponseOutcome> => 'ignored'),
   setups: [] as ChannelSetup[],
 }));
 vi.mock('../circuit-breaker.js', () => ({ enforceStartupBackoff: async () => {}, resetCircuitBreaker: () => {} }));
@@ -71,7 +72,7 @@ vi.mock('../cli/socket-server.js', () => ({
   startCliServer: async () => order.push('cli-start'),
   stopCliServer: async () => order.push('cli-stop'),
 }));
-vi.mock('../response-registry.js', () => ({ getResponseHandlers: () => [responses] }));
+vi.mock('../response-registry.js', () => ({ dispatchResponse: responses }));
 vi.mock('../host-lifecycle.js', () => ({
   startHostModules: async ({ signal }: { signal: AbortSignal }) => {
     expect(signal.aborted).toBe(false);
@@ -100,8 +101,11 @@ it('the embedded boot owns a durable lease before adoption and releases it after
   expect(routed).toHaveBeenCalledWith(
     expect.objectContaining({ instance: 'bot-one', message: expect.objectContaining({ isBackfill: true }) }),
   );
-  void setups[0].onAction('approval', 'approve', 'user', { messageId: 'card', platformId: 'room', threadId: 'thread' });
-  await Promise.resolve();
+  // The click's outcome reaches the bridge, so it can show what the host did.
+  responses.mockResolvedValueOnce('accepted');
+  await expect(
+    setups[0].onAction('approval', 'approve', 'user', { messageId: 'card', platformId: 'room', threadId: 'thread' }),
+  ).resolves.toBe('accepted');
   expect(responses).toHaveBeenCalledWith(
     expect.objectContaining({ instance: 'bot-one', messageId: 'card', platformId: 'room', threadId: 'thread' }),
   );
