@@ -10,3 +10,8 @@ onlyBuiltDependencies:
 # a no-op. New package versions must exist on the registry this many minutes
 # (4320 = 3 days) before pnpm will resolve them.
 minimumReleaseAge: 4320
+
+overrides:
+  # CVE-2026-140009 / GHSA-37g9-w4hg-h9qr (Dec 2): ws 8.x fixed in 8.23.0.
+  # ws arrives as openai's optional peer, so pin the floor here.
+  'ws@>=8.0.0 <8.23.0': '>=8.23.0'

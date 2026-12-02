@@ -4,6 +4,9 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+overrides:
+  ws@>=8.0.0 <8.23.0: '>=8.23.0'
+
 importers:
 
   .:
@@ -34,7 +37,7 @@ importers:
         version: 4.1.5
       openai:
         specifier: ^7.59.0
-        version: 7.59.0(google-auth-library@10.9.1)(ws@8.22.0)
+        version: 7.59.0(google-auth-library@10.9.1)(ws@8.23.1)
       sharp:
         specifier: ^0.35.5
         version: 0.35.5(@types/node@22.20.7)
@@ -1395,7 +1398,7 @@ packages:
       '@smithy/signature-v4': '>=5.4.0 <6'
       google-auth-library: '>=9.15.1 <12'
       undici: '>=5 <9'
-      ws: ^8.21.0
+      ws: '>=8.23.0'
       zod: ^3.25 || ^4.0
     peerDependenciesMeta:
       '@aws-sdk/credential-provider-node':
@@ -1712,8 +1715,8 @@ packages:
     resolution: {integrity: sha512-BN22B5eaMMI9UMtjrGd5g5eCYPpCPDUy0FJXbYsaT5zYxjFOckS53SQDE3pWkVoWpHXVb3BrYcEN4Twa55B5cA==}
     engines: {node: '>=0.10.0'}
 
-  ws@8.22.0:
-    resolution: {integrity: sha512-Ydggc987+RO0AnWtZ/7Wq9FtNvcrL1b/RO0ud9mWjUPgDrsAAwQSF51sm2hm1XofbU/4jkpGEsLFsZZxU+1DOg==}
+  ws@8.23.1:
+    resolution: {integrity: sha512-1rzWDSN0NOi3tpwgHsQExjWRoKUGtjCkJ2gZRaaRtzhYLboMytOI9pj9PU7yCgY37auqdd4OyLofZDbkeuZmPA==}
     engines: {node: '>=10.0.0'}
     peerDependencies:
       bufferutil: ^4.0.1
@@ -1887,7 +1890,7 @@ snapshots:
       google-auth-library: 10.9.1
       p-retry: 4.6.2
       protobufjs: 7.6.6
-      ws: 8.22.0
+      ws: 8.23.1
     transitivePeerDependencies:
       - bufferutil
       - supports-color
@@ -3018,10 +3021,10 @@ snapshots:
 
   obug@3.0.0: {}
 
-  openai@7.59.0(google-auth-library@10.9.1)(ws@8.22.0):
+  openai@7.59.0(google-auth-library@10.9.1)(ws@8.23.1):
     optionalDependencies:
       google-auth-library: 10.9.1
-      ws: 8.22.0
+      ws: 8.23.1
 
   optionator@0.9.4:
     dependencies:
@@ -3325,7 +3328,7 @@ snapshots:
 
   word-wrap@1.2.5: {}
 
-  ws@8.22.0: {}
+  ws@8.23.1: {}
 
   yaml@2.9.1: {}
 
