@@ -57,6 +57,19 @@ describe('native reply delivery', () => {
     expect(f.postMessage.mock.calls[0]?.[2]).toBe('123:456');
   });
 
+  it('drops a reply reference from another chat and still posts (DM agent sending to a group)', async () => {
+    const f = fixture();
+    await f.deliver('8669837947:3726:ag-one', 'recap', 'telegram:-5588587578');
+    expect(f.postMessage).toHaveBeenCalledTimes(1);
+    expect(f.postMessage.mock.calls[0]).toEqual(['telegram:-5588587578', { markdown: 'recap' }]);
+  });
+
+  it('keeps a same-chat reply reference in a forum topic thread', async () => {
+    const f = fixture();
+    await f.deliver('-100123:456:ag-one', 'answer', 'telegram:-100123:77');
+    expect(f.postMessage.mock.calls[0]?.[2]).toBe('-100123:456');
+  });
+
   it('preserves Discord replyTo semantics', async () => {
     const f = fixture('discord');
     await f.deliver('456:ag-one');

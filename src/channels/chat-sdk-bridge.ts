@@ -1386,6 +1386,23 @@ function buildCardPart(part: CardPart): CardChild {
   }
 }
 
+/**
+ * A Telegram reply target is `<chatId>:<messageId>`, and the adapter rejects
+ * one from another chat ("Message ID chat mismatch"), failing the whole post.
+ * A cross-chat send (a DM agent posting to a shared group) can inherit the DM
+ * message it is answering: drop that foreign reference and post unthreaded.
+ * Same-chat references and bare message ids pass unchanged.
+ */
+export function telegramReplyInChat(replyTo: string | null, threadId: string): string | null {
+  if (!replyTo) return null;
+  const [replyChat, messageId] = replyTo.split(':');
+  if (messageId === undefined) return replyTo;
+  const targetChat = threadId.split(':')[1];
+  if (!targetChat || replyChat === targetChat) return replyTo;
+  log.warn('Dropping cross-chat Telegram reply reference; posting unthreaded', { threadId, replyTo });
+  return null;
+}
+
 export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter {
   const { adapter } = config;
   // The instance name becomes a webhook route segment (the route regex is
@@ -2100,12 +2117,13 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
       const replyToRaw = message.inReplyTo ?? null;
       // Telegram's platform id is itself composite (<chatId>:<messageId>).
       // Other adapters (including Discord) use a single segment.
-      const replyTo = replyToRaw
+      const replyTarget = replyToRaw
         ? replyToRaw
             .split(':')
             .slice(0, adapter.name === 'telegram' ? 2 : 1)
             .join(':') || null
         : null;
+      const replyTo = adapter.name === 'telegram' ? telegramReplyInChat(replyTarget, tid) : replyTarget;
       const postReply = (post: AdapterPostableMessage, target: string | null) => {
         if (adapter.name === 'telegram' && target) {
           // Telegram 4.41+ accepts the native reply target as argument three,

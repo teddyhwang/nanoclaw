@@ -158,6 +158,46 @@ describe('send_message MCP tool — in_reply_to plumbing', () => {
   });
 });
 
+describe('send_message / send_file — a reply reference stays in its own chat', () => {
+  let fsSpies: Array<{ mockRestore(): void }> = [];
+  const dmMessage = '8669837947:3726:ag-nicole';
+
+  beforeEach(() => {
+    seedChannelDestination('nicole-dm', 'telegram', 'telegram:8669837947');
+    seedChannelDestination('tico', 'telegram', 'telegram:-5588587578');
+    seedInbound(dmMessage, 'telegram', 'telegram:8669837947', null);
+    publishReplyRoute({ inReplyTo: dmMessage, channelType: 'telegram', platformId: 'telegram:8669837947' });
+    setCurrentBatchReplyTarget(dmMessage);
+    fsSpies = [
+      spyOn(fs, 'existsSync').mockReturnValue(true),
+      spyOn(fs, 'mkdirSync').mockReturnValue(undefined),
+      spyOn(fs, 'copyFileSync').mockReturnValue(undefined),
+    ];
+  });
+
+  afterEach(() => {
+    for (const spy of fsSpies) spy.mockRestore();
+  });
+
+  it('drops the answered DM message when sending to another chat, and keeps it for the DM itself', async () => {
+    await sendMessage.handler({ to: 'tico', text: 'recap' });
+    const file = (await sendFile.handler({ to: 'tico', path: '/tmp/route.txt' })) as { isError?: boolean };
+    expect(file.isError).toBeUndefined();
+    await sendMessage.handler({ to: 'nicole-dm', text: 'shared it' });
+
+    expect(getUndeliveredMessages().map((m) => [m.platform_id, m.in_reply_to])).toEqual([
+      ['telegram:-5588587578', null],
+      ['telegram:-5588587578', null],
+      ['telegram:8669837947', dmMessage],
+    ]);
+  });
+
+  it('keeps the id for an agent destination (a2a return path)', async () => {
+    await sendMessage.handler({ to: 'peer', text: 'hello' });
+    expect(getUndeliveredMessages()[0].in_reply_to).toBe(dmMessage);
+  });
+});
+
 describe('send_message / send_file — thread for a channel destination', () => {
   // send_file stages the file under /workspace/outbox, which only exists in a
   // container. Routing is what's under test, so stub the copy.

@@ -66,9 +66,25 @@ function isTaskOnlyTurn(): boolean {
   }
 }
 
+/**
+ * The batch's reply target names a message in the chat being answered. Sent to
+ * a different chat it would point across chats: Telegram rejects the whole post
+ * ("Message ID chat mismatch") and others fail or thread wrongly. Drop it for a
+ * channel destination other than the answered chat; same-chat replies keep it,
+ * and agent destinations keep it for the a2a return path.
+ */
+function inAnsweredChat(target: string | null, channelType: string, platformId: string): string | null {
+  if (!target || channelType === 'agent') return target;
+  const route = getCurrentReplyRoute();
+  if (!route?.channelType || !route.platformId) return target;
+  if (route.channelType === channelType && route.platformId === platformId) return target;
+  log(`dropping cross-chat reply reference ${target}: answering ${route.platformId}, sending to ${platformId}`);
+  return null;
+}
+
 function resolveInReplyTo(channelType: string, platformId: string): string | null {
   const fromBatch = getCurrentInReplyTo();
-  if (fromBatch) return fromBatch;
+  if (fromBatch) return inAnsweredChat(fromBatch, channelType, platformId);
 
   // Authoritative path. poll-loop publishes the batch's resolved reply
   // target into session_state (outbound.db) precisely because this MCP
@@ -85,7 +101,7 @@ function resolveInReplyTo(channelType: string, platformId: string): string | nul
   // When the key is present we TRUST it absolutely and never reconstruct —
   // the reconstruction is exactly what kept regressing.
   const published = getCurrentBatchReplyTarget();
-  if (published !== undefined) return published; // string → reply; null → no pill
+  if (published !== undefined) return inAnsweredChat(published, channelType, platformId); // string → reply; null → no pill
 
   // ---- Legacy fallback (key absent only) -------------------------------
   // Reached on a container that predates the session_state transport.
