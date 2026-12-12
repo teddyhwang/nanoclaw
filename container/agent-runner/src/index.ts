@@ -43,7 +43,7 @@ import './providers/index.js';
 import './provider-contracts/index.js';
 import { createProvider } from './providers/factory.js';
 import { getProviderRuntimeContract } from './providers/provider-registry.js';
-import { resolvePluginServer } from './plugin-mcp.js';
+import { resolvePluginServer, scopeHttpAuth } from './plugin-mcp.js';
 import type { AgentProvider, McpServerConfig, ProviderOptions } from './providers/types.js';
 import { resolveUsageLimitFallback, UsageLimitFallbackProvider } from './providers/usage-limit-fallback.js';
 import { emitProviderAuthFailureAlert } from './provider-auth-failure.js';
@@ -134,37 +134,13 @@ async function main(): Promise<void> {
       },
     };
 
-    // Optional bearer token for HTTP MCP servers. The host injects
-    // `CYBERTRON_MCP_TOKEN` at spawn for hosts that gate dashboard /mcp/*
-    // routes per-group. When present, attach `Authorization: Bearer
-    // <token>` to every HTTP entry so the dashboard's verifyMcpToken
-    // can match it against `<dataDir>/ipc/<slug>/<folder>/mcp-token`.
-    // Stdio entries are unaffected (auth is local to the spawned
-    // process). Standalone NanoClaw doesn't set the env var → no
-    // header injected → unchanged behavior.
-    //
-    // `OPTIMUS_MCP_TOKEN` is the pre-S409c name; kept as a fallback so a
-    // host that hasn't restarted past the rename (or a rollback) still
-    // authenticates instead of silently 401ing every HTTP MCP call.
+    // The host supplies the exact session audience separately from the
+    // editable server list. Plugin configuration cannot opt itself in.
     const mcpBearer = process.env.CYBERTRON_MCP_TOKEN ?? process.env.OPTIMUS_MCP_TOKEN;
     for (const [name, serverConfig] of Object.entries(config.mcpServers)) {
-      // Plugin-shipped servers get ${PLUGIN_ROOT}/${PLUGIN_DATA} expansion and
-      // the two injected env vars; everything else passes through untouched.
-      // Runs BEFORE the bearer-header injection below so a plugin-shipped HTTP
-      // server still gets the Authorization header layered on its resolved form.
       const resolved = resolvePluginServer(serverConfig);
-      if (resolved.type === 'http' && mcpBearer) {
-        mcpServers[name] = {
-          ...resolved,
-          headers: {
-            ...(resolved.headers ?? {}),
-            Authorization: `Bearer ${mcpBearer}`,
-          },
-        };
-      } else {
-        mcpServers[name] = resolved;
-      }
-      const detail = resolved.type === 'http' ? `http ${resolved.url}` : `stdio ${resolved.command}`;
+      mcpServers[name] = scopeHttpAuth(name, resolved, mcpBearer, process.env.CYBERTRON_MCP_ENDPOINTS);
+      const detail = resolved.type === 'http' ? 'http' : `stdio ${resolved.command}`;
       log(`Additional MCP server: ${name} (${detail})`);
     }
 

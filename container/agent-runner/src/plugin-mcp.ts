@@ -18,6 +18,37 @@ import path from 'path';
 
 import type { McpServerConfig } from './providers/types.js';
 
+/** Only host-declared (name, exact URL) pairs receive the session credential.
+ * No URL normalization, path prefixes, or trust flags from the server config. */
+export function scopeHttpAuth(
+  name: string,
+  server: McpServerConfig,
+  token: string | undefined,
+  endpoints: string | undefined,
+): McpServerConfig {
+  if (!token || server.type !== 'http') return server;
+  let audience: unknown;
+  try {
+    audience = JSON.parse(endpoints || '{}');
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return server;
+  }
+  if (
+    !audience ||
+    typeof audience !== 'object' ||
+    Array.isArray(audience) ||
+    !Object.hasOwn(audience, name) ||
+    typeof server.url !== 'string' ||
+    (audience as Record<string, unknown>)[name] !== server.url
+  )
+    return server;
+  const headers = Object.fromEntries(
+    Object.entries(server.headers ?? {}).filter(([key]) => key.toLowerCase() !== 'authorization'),
+  );
+  return { ...server, headers: { ...headers, Authorization: `Bearer ${token}` } };
+}
+
 /** plugins/<name> and plugin-data/<name> are siblings under the group mount. */
 function pluginDataDir(pluginRoot: string): string {
   const groupDir = path.posix.dirname(path.posix.dirname(pluginRoot));

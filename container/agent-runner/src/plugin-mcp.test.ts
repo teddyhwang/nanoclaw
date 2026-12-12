@@ -1,6 +1,31 @@
 import { describe, expect, it } from 'bun:test';
 
-import { resolvePluginServer } from './plugin-mcp.js';
+import { resolvePluginServer, scopeHttpAuth } from './plugin-mcp.js';
+
+describe('session HTTP authentication', () => {
+  const url = 'http://dashboard.test/mcp/calendar/group';
+  const audience = JSON.stringify({ calendar: url });
+  const server = { type: 'http' as const, url, headers: { authorization: 'Bearer per-server', Other: 'value' } };
+  it('only authenticates an exact host-provided name and endpoint, without changing the input', () => {
+    expect(scopeHttpAuth('calendar', server, 'fixture', audience)).toEqual({
+      ...server,
+      headers: { Authorization: 'Bearer fixture', Other: 'value' },
+    });
+    expect(server.headers.authorization).toBe('Bearer per-server');
+    for (const other of ['https://remote.test/mcp/calendar/group', url + '/extra', url + '?query', url + '#fragment']) {
+      const remote = { ...server, url: other };
+      expect(scopeHttpAuth('calendar', remote, 'fixture', audience)).toBe(remote);
+    }
+    expect(scopeHttpAuth('other', server, 'fixture', audience)).toBe(server);
+  });
+  it('fails closed for missing or malformed audiences, leaving standalone servers untouched', () => {
+    for (const raw of [undefined, '', '{', 'null', 'true', '[]', '{}'])
+      expect(scopeHttpAuth('calendar', server, 'fixture', raw)).toBe(server);
+    expect(scopeHttpAuth('calendar', server, undefined, audience)).toBe(server);
+    const local = { command: 'bun', args: ['local'] };
+    expect(scopeHttpAuth('calendar', local, 'fixture', audience)).toBe(local);
+  });
+});
 
 const ROOT = '/workspace/agent/plugins/sdr';
 const DATA = '/workspace/agent/plugin-data/sdr';
