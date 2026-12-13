@@ -11,9 +11,17 @@
  * keep today's UNPREFIXED keys byte-identically, or live installs orphan
  * every existing subscription/lock/kv row on upgrade.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import Database from 'better-sqlite3';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+
+import * as connection from './db/connection.js';
 
 import { initTestDb, closeDb, getDb } from './db/connection.js';
+import { SqliteDriver } from './db/drivers/sqlite.js';
 import { runMigrations } from './db/migrations/index.js';
 import { SqliteStateAdapter } from './state-sqlite.js';
 
@@ -90,6 +98,65 @@ describe('namespaced instance — round-trips and raw-key shape', () => {
     expect(await state.getList('history')).toEqual(['a', 'b']);
     const raw = await getDb().all<{ key: string }>('SELECT DISTINCT key FROM chat_sdk_lists');
     expect(raw.map((r) => r.key)).toEqual(['slack-tester:history']);
+  });
+});
+
+describe('KV expiry across independent SQLite connections', () => {
+  let dir: string;
+  let first: SqliteDriver;
+  let second: SqliteDriver;
+  let a: SqliteStateAdapter;
+  let b: SqliteStateAdapter;
+
+  beforeEach(async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'state-expiry-'));
+    const file = path.join(dir, 'state.db');
+    first = new SqliteDriver(new Database(file));
+    second = new SqliteDriver(new Database(file));
+    await runMigrations(first);
+    vi.spyOn(connection, 'getDb').mockReturnValueOnce(first).mockReturnValueOnce(second);
+    a = await makeAdapter('shared');
+    b = await makeAdapter('shared');
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await first.close();
+    await second.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('allows one writer to replace an expired value in a single statement', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);
+    await a.set('key', 'old', 1);
+    clock.mockReturnValue(1001);
+    expect(await b.setIfNotExists('key', 'too early')).toBe(false);
+    clock.mockReturnValue(1002);
+    const read = vi.spyOn(first, 'get');
+    const write = vi.spyOn(first, 'run');
+    const wins = await Promise.all([a.setIfNotExists('key', 'a', 10), b.setIfNotExists('key', 'b', 10)]);
+    expect(read).not.toHaveBeenCalled();
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(wins.filter(Boolean)).toHaveLength(1);
+    expect(await b.get('key')).toBe(wins[0] ? 'a' : 'b');
+    clock.mockReturnValue(1013);
+    expect(await a.setIfNotExists('key', 'permanent', 0)).toBe(true);
+    expect(await b.setIfNotExists('key', 'other')).toBe(false);
+    expect(await b.get('key')).toBe('permanent');
+  });
+
+  it('keeps a replacement written after a reader fetched the old value', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);
+    await a.set('key', 'old', 1);
+    const get = first.get.bind(first);
+    vi.spyOn(first, 'get').mockImplementationOnce(async (sql, ...params) => {
+      const row = await get(sql, ...params);
+      clock.mockReturnValue(1002);
+      await b.set('key', 'replacement');
+      return row;
+    });
+    expect(await a.get('key')).toBeNull();
+    expect(await b.get('key')).toBe('replacement');
   });
 });
 

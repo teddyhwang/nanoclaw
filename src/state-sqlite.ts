@@ -60,10 +60,8 @@ export class SqliteStateAdapter implements StateAdapter {
       k,
     );
     if (!row) return null;
-    if (row.expires_at && row.expires_at < Date.now()) {
-      await this.db.run('DELETE FROM chat_sdk_kv WHERE key = ?', k);
-      return null;
-    }
+    // Leave expiry after the sweep to the next cleanup; this read may already be stale.
+    if (row.expires_at && row.expires_at < Date.now()) return null;
     return JSON.parse(row.value) as T;
   }
 
@@ -79,20 +77,15 @@ export class SqliteStateAdapter implements StateAdapter {
   }
 
   async setIfNotExists(key: string, value: unknown, ttlMs?: number): Promise<boolean> {
-    const k = this.k(key);
-    const existing = await this.db.get<{ expires_at: number | null }>(
-      'SELECT expires_at FROM chat_sdk_kv WHERE key = ?',
-      k,
-    );
-    if (existing?.expires_at && existing.expires_at < Date.now()) {
-      await this.db.run('DELETE FROM chat_sdk_kv WHERE key = ?', k);
-    }
-    const expiresAt = ttlMs ? Date.now() + ttlMs : null;
+    const now = Date.now();
     const result = await this.db.run(
-      'INSERT INTO chat_sdk_kv (key, value, expires_at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING',
-      k,
+      `INSERT INTO chat_sdk_kv (key, value, expires_at) VALUES (?, ?, ?)
+       ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at
+       WHERE chat_sdk_kv.expires_at IS NOT NULL AND chat_sdk_kv.expires_at < ?`,
+      this.k(key),
       JSON.stringify(value),
-      expiresAt,
+      ttlMs ? now + ttlMs : null,
+      now,
     );
     return result.changes > 0;
   }
