@@ -157,6 +157,54 @@ describe('deliverSessionMessages — delivery privacy', () => {
 });
 
 describe('deliverSessionMessages — concurrent invocations', () => {
+  it('acknowledges an already committed peer delivery without inserting a second inbound on a later poll', async () => {
+    await seedAgentAndChannel();
+    const { session: source } = await resolveSession('ag-1', 'mg-1', null, 'shared');
+    await createAgentGroup({
+      id: 'ag-receiver',
+      name: 'Receiver',
+      folder: 'receiver',
+      agent_provider: null,
+      created_at: now(),
+    });
+    await createDestination({
+      agent_group_id: source.agent_group_id,
+      local_name: 'receiver',
+      target_type: 'agent',
+      target_id: 'ag-receiver',
+      created_at: now(),
+    });
+    const { session: target } = await resolveSession('ag-receiver', null, null, 'agent-shared');
+    const content = JSON.stringify({ text: 'same synthetic request' });
+    const id = 'out-peer-retry';
+    const outgoing = new Database(outboundDbPath(source.agent_group_id, source.id));
+    try {
+      outgoing
+        .prepare(
+          "INSERT INTO messages_out (id,timestamp,kind,platform_id,channel_type,content) VALUES (?,datetime('now'),'chat',?,'agent',?)",
+        )
+        .run(id, target.agent_group_id, content);
+    } finally {
+      outgoing.close();
+    }
+    // Simulate losing the first poll between target commit and source ack.
+    const { routeAgentMessage } = await import('./modules/agent-to-agent/agent-route.js');
+    await routeAgentMessage({ id, platform_id: target.agent_group_id, content, in_reply_to: null }, source);
+    const deliver = vi.fn(async () => 'unused');
+    setDeliveryAdapter({ deliver });
+    await deliverSessionMessages(source);
+    expect(deliver).not.toHaveBeenCalled();
+    const sender = openInboundDb(source.agent_group_id, source.id);
+    const receiver = openInboundDb(target.agent_group_id, target.id);
+    try {
+      expect(getDeliveredIds(sender).has(id)).toBe(true);
+      expect(receiver.prepare("SELECT count(*) FROM messages_in WHERE channel_type='agent'").pluck().get()).toBe(1);
+      expect(receiver.prepare('SELECT count(*) FROM peer_delivery_receipts').pluck().get()).toBe(1);
+    } finally {
+      sender.close();
+      receiver.close();
+    }
+  });
   it('logs mailbox failures with session context and retries on the next poll', async () => {
     await seedAgentAndChannel();
     const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');

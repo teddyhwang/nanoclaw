@@ -41,6 +41,7 @@ import { migration028 } from './028-pending-inbound-completions.js';
 import { migration029 } from './029-session-scope.js';
 import { migration030 } from './030-peer-wake-reservations.js';
 import { migration031 } from './031-messaging-group-origins.js';
+import { migration032 } from './032-peer-file-wakes.js';
 
 interface MigrationBase {
   version: number;
@@ -118,6 +119,7 @@ export const migrations: Migration[] = [
   migration029,
   migration030,
   migration031,
+  migration032,
 ];
 
 /**

@@ -18,7 +18,8 @@
  * `channel_type === 'agent'` check. When the module is absent the check in
  * core throws with a "module not installed" message so retry → mark failed.
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { peerDeliveryKey, peerDeliveryDigest, serializePeerDelivery } from './peer-delivery.js';
 import { getDb } from '../../db/connection.js';
 import { reservePeerWake } from './peer-wake-store.js';
 import { getMessagePolicy } from './db/agent-message-policies.js';
@@ -29,7 +30,7 @@ import { fenceForCard, quoteForCard } from '../../card-text.js';
 import { MAX_CARD_QUESTION_LENGTH } from '../../channels/ask-question.js';
 import { inboxFolderName, isSafeAttachmentName } from '../../attachment-safety.js';
 import { getAgentGroup } from '../../db/agent-groups.js';
-import { getSession } from '../../db/sessions.js';
+import { findSessionByAgentGroup, getSession } from '../../db/sessions.js';
 import { requestWake } from '../../request-wake.js';
 import { GuardDenyError, guard } from '../../guard/index.js';
 import { log } from '../../log.js';
@@ -136,7 +137,7 @@ export interface RoutableAgentMessage {
    * For replies, the id of the inbound message being replied to. The
    * container's formatter sets this from the first inbound in the batch
    * (`container/agent-runner/src/formatter.ts`). Used here to route the
-   * reply back to the originating session — see `resolveTargetSession`.
+   * reply back to the originating session — see `findReplySession`.
    * This is a container-selected routing hint, even on approval replay.
    * Neither it nor peer affinity binds this send to a triggering turn.
    * Causal depth requires that binding from the host; missing is not depth zero.
@@ -167,11 +168,11 @@ export interface RoutableAgentMessage {
  *    has been recorded with `source_session_id` (e.g. fresh installs,
  *    pre-migration data).
  */
-async function resolveTargetSession(
+async function findReplySession(
   msg: RoutableAgentMessage,
   sourceSession: Session,
   targetAgentGroupId: string,
-): Promise<Session> {
+): Promise<Session | undefined> {
   const originSessionId = await withExistingMailboxSession(sourceSession.agent_group_id, sourceSession.id, (srcDb) => {
     let origin: string | null = null;
     if (msg.in_reply_to) {
@@ -191,13 +192,59 @@ async function resolveTargetSession(
       return candidate;
     }
   }
-  return (await resolveSession(targetAgentGroupId, null, null, 'agent-shared')).session;
+  return undefined;
+}
+
+type DeliveryReceipt = { key: string; digest: string };
+
+async function alreadyDelivered(
+  source: Session,
+  target: Session,
+  receipt: DeliveryReceipt,
+  legacyId?: string,
+): Promise<boolean> {
+  const prior = await withExistingMailboxSession(target.agent_group_id, target.id, (mailbox) => {
+    const existing = mailbox.getPeerReceipt(receipt.key);
+    if (existing) {
+      if (
+        existing.sourceGroupId !== source.agent_group_id ||
+        existing.sourceSessionId !== source.id ||
+        existing.digest !== receipt.digest
+      )
+        throw new GuardDenyError('Peer delivery changed since acceptance');
+      return true;
+    }
+    // Only the old approved-text format had a deterministic inbound id.
+    return !!legacyId && mailbox.getInboundSourceSessionId(legacyId) === source.id;
+  });
+  return prior === true;
 }
 
 export async function routeAgentMessage(
   msg: RoutableAgentMessage,
   session: Session,
   opts: { grant?: PendingApproval } = {},
+): Promise<void> {
+  // Snapshot claims once. Live approval validation still happens inside
+  // the per-operation queue, including for an exact duplicate.
+  const request = { id: msg.id, platform_id: msg.platform_id, content: msg.content, in_reply_to: msg.in_reply_to };
+  const source = { ...session };
+  const grant = opts.grant ? { ...opts.grant } : undefined;
+  const key = peerDeliveryKey(
+    source.agent_group_id,
+    source.id,
+    request.platform_id ?? '',
+    request.id,
+    grant?.approval_id,
+  );
+  return serializePeerDelivery(key, () => routeOne(request, source, key, { grant }));
+}
+
+async function routeOne(
+  msg: RoutableAgentMessage,
+  session: Session,
+  key: string,
+  opts: { grant?: PendingApproval },
 ): Promise<void> {
   const sourceAgentGroupId = session.agent_group_id;
   const targetAgentGroupId = msg.platform_id;
@@ -243,10 +290,17 @@ export async function routeAgentMessage(
   const fileDigest = snapshot.length ? snapshotDigest(snapshot) : null;
   if (opts.grant && (JSON.parse(opts.grant.payload).fileDigest ?? null) !== fileDigest)
     throw new GuardDenyError('Attachments changed since approval');
+  const receipt = { key, digest: peerDeliveryDigest(key, msg.id, msg.content, msg.in_reply_to, fileDigest) };
   // Gated edge: hold the message and return (not throw) so the delivery loop
   // consumes the outbound row; `applyA2aMessageGate` re-enters here with the
   // grant on approve.
   if (decision.effect === 'hold') {
+    // An already committed direct send may have lost its source ack just
+    // before a policy change. Don't issue a second operation for it. Only
+    // inspect an existing target; a pending card must not create a session.
+    const priorTarget =
+      (await findReplySession(msg, session, targetAgentGroupId)) ?? (await findSessionByAgentGroup(targetAgentGroupId));
+    if (priorTarget && (await alreadyDelivered(session, priorTarget, receipt))) return;
     const sourceName = (await getAgentGroup(sourceAgentGroupId))?.name ?? sourceAgentGroupId;
     const targetName = (await getAgentGroup(targetAgentGroupId))?.name ?? targetAgentGroupId;
     const policy = await getMessagePolicy(sourceAgentGroupId, targetAgentGroupId);
@@ -276,10 +330,8 @@ export async function routeAgentMessage(
     return;
   }
 
-  // Only the live, guard-validated approval identifies a host operation.
-  // Scope deduplication to a target mailbox, not a guessed conversation.
-  // File transfers need fresh directories: reusing a partially populated
-  // directory after an interrupted copy could drop approved attachments.
+  // Keep the prior deterministic text id so pre-upgrade approvals remain
+  // idempotent. Files always use a fresh folder, even after a crash.
   const replayId =
     opts.grant && !envelope.files.length
       ? 'a2a-' +
@@ -287,7 +339,7 @@ export async function routeAgentMessage(
           .update(JSON.stringify([session.id, opts.grant.approval_id]))
           .digest('hex')
       : undefined;
-  await performAgentRoute(msg, session, targetAgentGroupId, snapshot, replayId);
+  await performAgentRoute(msg, session, targetAgentGroupId, snapshot, receipt, !!opts.grant, replayId);
 }
 
 const GATE_CARD_TITLE = 'Message approval';
@@ -353,21 +405,18 @@ async function performAgentRoute(
   session: Session,
   targetAgentGroupId: string,
   snapshot: Snapshot,
+  receipt: DeliveryReceipt,
+  approved: boolean,
   replayId?: string,
 ): Promise<void> {
   // A chat delete can remove the target session while the write is landing, which
   // leaves the message in an inbox nothing reads; route it once more if so.
   for (let attempt = 1; attempt <= 2; attempt++) {
-    const targetSession = await resolveTargetSession(msg, session, targetAgentGroupId);
-    const a2aMsgId = replayId ?? `a2a-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    if (replayId) {
-      // Avoid charging another peer wake for a committed delivery. Concurrent
-      // callbacks can both miss here; the mailbox insert below is authoritative.
-      const origin = await withExistingMailboxSession(targetAgentGroupId, targetSession.id, (mailbox) =>
-        mailbox.getInboundSourceSessionId(replayId),
-      );
-      if (origin === session.id) return;
-    }
+    const targetSession =
+      (await findReplySession(msg, session, targetAgentGroupId)) ??
+      (await resolveSession(targetAgentGroupId, null, null, 'agent-shared')).session;
+    if (await alreadyDelivered(session, targetSession, receipt, replayId)) return;
+    const a2aMsgId = replayId ?? `a2a-${randomUUID()}`;
 
     // If the source message references files (via `send_file`), forward the
     // bytes from the source's outbox into the target's inbox so the target
@@ -378,22 +427,29 @@ async function performAgentRoute(
       throw new GuardDenyError('Agent message retry budget exhausted');
     // Holds don't wake peers. Reserve on actual routing (including approved
     // replays and retries), before even a running target can poll the copy.
-    if (!(await reservePeerWake(getDb(), session.agent_group_id, targetAgentGroupId)))
+    if (!(await reservePeerWake(getDb(), session.agent_group_id, targetAgentGroupId, snapshot.length > 0)))
       throw new GuardDenyError('Agent peer wake circuit open');
     const forwardedContent = forwardFileAttachments(msg, a2aMsgId, snapshot, targetAgentGroupId, targetSession.id);
+    if (approved && countForwardedFiles(forwardedContent) !== snapshot.length)
+      throw new GuardDenyError('Could not stage all approved attachments');
 
-    const { inserted } = await writeSessionMessageOnce(targetAgentGroupId, targetSession.id, {
-      id: a2aMsgId,
-      kind: 'chat',
-      timestamp: new Date().toISOString(),
-      platformId: session.agent_group_id,
-      channelType: 'agent',
-      threadId: null,
-      content: forwardedContent,
-      sourceSessionId: session.id,
-    });
+    const { inserted } = await writeSessionMessageOnce(
+      targetAgentGroupId,
+      targetSession.id,
+      {
+        id: a2aMsgId,
+        kind: 'chat',
+        timestamp: new Date().toISOString(),
+        platformId: session.agent_group_id,
+        channelType: 'agent',
+        threadId: null,
+        content: forwardedContent,
+        sourceSessionId: session.id,
+      },
+      { peerReceipt: receipt },
+    );
     // Pending rows are reconciled independently, including after a failed wake.
-    if (replayId && !inserted) return;
+    if (!inserted) return;
     log.info('Agent message routed', {
       from: session.agent_group_id,
       to: targetAgentGroupId,

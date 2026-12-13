@@ -219,6 +219,57 @@ describe('routeAgentMessage return-path', () => {
     if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
   });
 
+  it('keeps one inbound and wake per source emission across replays, including concurrent retries', async () => {
+    vi.mocked(requestWake).mockClear();
+    const msg = { id: 'first', platform_id: B, content: 'same text', in_reply_to: null };
+    await Promise.all([routeAgentMessage(msg, S1), routeAgentMessage(msg, S1)]);
+    sendBudget.clear();
+    await routeAgentMessage(msg, S1);
+    expect(readInbound(B, SB.id)).toHaveLength(1);
+    expect(requestWake).toHaveBeenCalledOnce();
+    expect(await getDb().all('SELECT seq FROM peer_wake_reservations')).toHaveLength(1);
+    for (const change of [{ content: 'changed body' }, { in_reply_to: 'changed reply' }])
+      await expect(routeAgentMessage({ ...msg, ...change }, S1)).rejects.toThrow(/changed since acceptance/);
+    expect(requestWake).toHaveBeenCalledOnce();
+    await routeAgentMessage({ ...msg, id: 'second' }, S1);
+    await routeAgentMessage(msg, S2);
+    expect(readInbound(B, SB.id).map((r) => r.source_session_id)).toEqual([S1.id, S1.id, S2.id]);
+    expect(requestWake).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not duplicate a committed handoff when wake failed after insertion', async () => {
+    const msg = { id: 'wake-failure', platform_id: B, content: 'work', in_reply_to: null };
+    vi.mocked(requestWake).mockClear().mockRejectedValueOnce(new Error('synthetic wake failure'));
+    await expect(routeAgentMessage(msg, S1)).rejects.toThrow('synthetic wake failure');
+    await routeAgentMessage(msg, S1);
+    expect(requestWake).toHaveBeenCalledOnce();
+    expect(readInbound(B, SB.id)).toHaveLength(1);
+    expect(inboundStatus(B, SB.id)[0].status).toBe('pending');
+  });
+
+  it('keeps one fresh folder for a file delivery retry and refuses changed bytes', async () => {
+    const msg = {
+      id: 'file-row',
+      platform_id: B,
+      content: JSON.stringify({ text: 'packet', files: ['doc.txt'] }),
+      in_reply_to: null,
+    };
+    const dir = path.join(sessionDir(A, S1.id), 'outbox', msg.id);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'doc.txt'), 'original');
+    const inbox = path.join(sessionDir(B, SB.id), 'inbox');
+    await Promise.all([routeAgentMessage(msg, S1), routeAgentMessage(msg, S1)]);
+    const rows = readInbound(B, SB.id);
+    expect(rows).toHaveLength(1);
+    const dest = path.join(inbox, rows[0].id, 'doc.txt');
+    expect(fs.readdirSync(inbox)).toEqual([rows[0].id]);
+    expect(fs.readFileSync(dest, 'utf8')).toBe('original');
+    fs.writeFileSync(path.join(dir, 'doc.txt'), 'other');
+    await expect(routeAgentMessage(msg, S1)).rejects.toThrow(/changed since acceptance/);
+    expect(fs.readdirSync(inbox)).toEqual([rows[0].id]);
+    expect(fs.readFileSync(dest, 'utf8')).toBe('original');
+  });
+
   it('forward direction: stamps source_session_id on the target inbound row', async () => {
     // A.S1 emits an outbound a2a to B.
     await routeAgentMessage(

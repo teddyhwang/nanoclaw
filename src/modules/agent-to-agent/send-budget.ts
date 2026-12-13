@@ -6,6 +6,7 @@ export const MAX_FILES = 8;
 export const MAX_FILE_BYTES = 8 * 1024 * 1024;
 export const MAX_MESSAGE_FILE_BYTES = 2 * MAX_FILE_BYTES;
 export const MAX_EDGE_SENDS = 8;
+export const MAX_FILE_SENDS = 4;
 export const MAX_GROUP_SENDS = 24;
 
 export class SendBudget {
@@ -30,7 +31,7 @@ export class SendBudget {
       windows[2].length >= MAX_GROUP_SENDS
     )
       return false;
-    if (files && windows[0].filter((item) => item.files).length >= 4) return false;
+    if (files && windows[0].filter((item) => item.files).length >= MAX_FILE_SENDS) return false;
     keys.forEach((key, i) => this.events.set(key, [...windows[i], { at: now, files }]));
     return true;
   }

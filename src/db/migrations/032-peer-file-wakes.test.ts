@@ -1,0 +1,20 @@
+import { afterEach, it, expect } from 'vitest';
+import { closeDb, initSqliteTestDb } from '../connection.js';
+import { migrations, runMigrations } from './index.js';
+import { migration032, rollbackMigration032 } from './032-peer-file-wakes.js';
+afterEach(closeDb);
+it('retains prior wake reservations without guessing transfer history on upgrade and rollback', async () => {
+  const db = await initSqliteTestDb();
+  const position = migrations.indexOf(migration032);
+  expect(position).toBeGreaterThan(0);
+  await runMigrations(db, migrations.slice(0, position));
+  await db.run("INSERT INTO peer_wake_reservations VALUES (1,'a','b','2026-01-01T00:00:00.000Z')");
+  const before = await db.all('SELECT * FROM peer_wake_reservations');
+  await runMigrations(db, [migration032]);
+  await runMigrations(db, [migration032]);
+  expect(await db.all('SELECT has_files FROM peer_wake_reservations')).toEqual([{ has_files: null }]);
+  await rollbackMigration032(db);
+  expect(await db.all('SELECT * FROM peer_wake_reservations')).toEqual(before);
+  await runMigrations(db, [migration032]);
+  expect(await db.all('SELECT has_files FROM peer_wake_reservations')).toEqual([{ has_files: null }]);
+});

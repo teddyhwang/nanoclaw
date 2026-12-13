@@ -456,6 +456,8 @@ export async function writeSessionMessage(
 }
 
 export interface SessionMessageWriteOptions {
+  /** Host-only idempotence receipt, never parsed from the message body. */
+  peerReceipt?: { key: string; digest: string };
   /** Current routed human user id. Synthetic writes get file-only handling. */
   mediaPrincipal?: string;
   /**
@@ -513,20 +515,23 @@ async function writeLocked(
   let inserted = false;
   let hookError: { err: unknown } | undefined;
   await withMailboxSession(agentGroupId, sessionId, async (mailbox) => {
-    inserted = await mailbox.insertMessage({
-      id: message.id,
-      kind: message.kind,
-      timestamp: message.timestamp,
-      platformId: message.platformId ?? null,
-      channelType: message.channelType ?? null,
-      threadId: message.threadId ?? null,
-      content,
-      processAfter: message.processAfter ?? null,
-      recurrence: message.recurrence ?? null,
-      trigger: message.trigger ?? true,
-      sourceSessionId: message.sourceSessionId ?? null,
-      onWake: message.onWake ?? false,
-    });
+    inserted = await mailbox.insertMessage(
+      {
+        id: message.id,
+        kind: message.kind,
+        timestamp: message.timestamp,
+        platformId: message.platformId ?? null,
+        channelType: message.channelType ?? null,
+        threadId: message.threadId ?? null,
+        content,
+        processAfter: message.processAfter ?? null,
+        recurrence: message.recurrence ?? null,
+        trigger: message.trigger ?? true,
+        sourceSessionId: message.sourceSessionId ?? null,
+        onWake: message.onWake ?? false,
+      },
+      options.peerReceipt,
+    );
     // No macrotask has run since the insert committed (only microtasks).
     if (options.onWritten) {
       try {

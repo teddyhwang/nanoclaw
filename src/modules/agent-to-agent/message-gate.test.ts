@@ -164,6 +164,46 @@ describe('agent message policies', () => {
     expect(requestApproval).not.toHaveBeenCalled();
   });
 
+  it('does not ask again for an already delivered direct emission after a policy change', async () => {
+    const msg = { id: 'lost-ack', platform_id: B, content: 'original', in_reply_to: null };
+    await routeAgentMessage(msg, SA);
+    await setMessagePolicy(A, B, 'telegram:dana', now());
+    await routeAgentMessage(msg, SA);
+    expect(readInbound(B, SB.id)).toHaveLength(1);
+    expect(requestApproval).not.toHaveBeenCalled();
+    await expect(routeAgentMessage({ ...msg, content: 'changed' }, SA)).rejects.toThrow(/changed since acceptance/);
+    await routeAgentMessage({ ...msg, id: 'independent' }, SA);
+    expect(requestApproval).toHaveBeenCalledOnce();
+  });
+
+  it('never acknowledges an incomplete approved transfer; retries stage in a fresh folder', async () => {
+    await setMessagePolicy(A, B, 'telegram:dana', now());
+    const dir = sessionDir(A, SA.id) + '/outbox/transfer';
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(dir + '/one.txt', 'one');
+    fs.writeFileSync(dir + '/two.txt', 'two');
+    const msg = {
+      id: 'transfer',
+      platform_id: B,
+      content: JSON.stringify({ text: 'both', files: ['one.txt', 'two.txt'] }),
+      in_reply_to: null,
+    };
+    await routeAgentMessage(msg, SA);
+    const approval = await seedA2aHold('approve-transfer', vi.mocked(requestApproval).mock.calls[0][0].payload);
+    const inbox = sessionDir(B, SB.id) + '/inbox';
+    fs.mkdirSync(inbox, { recursive: true });
+    fs.renameSync(inbox, inbox + '-held');
+    fs.writeFileSync(inbox, 'blocked');
+    await expect(routeAgentMessage(msg, SA, { grant: approval })).rejects.toThrow(/stage all approved/);
+    expect(readInbound(B, SB.id)).toHaveLength(0);
+    fs.unlinkSync(inbox);
+    fs.renameSync(inbox + '-held', inbox);
+    await routeAgentMessage(msg, SA, { grant: approval });
+    const [row] = readInbound(B, SB.id);
+    expect(JSON.parse(row.content).attachments).toHaveLength(2);
+    expect(fs.readFileSync(inbox + '/' + row.id + '/two.txt', 'utf8')).toBe('two');
+  });
+
   it('policy present → holds the message and requests approval from the policy approver', async () => {
     await setMessagePolicy(A, B, 'telegram:dana', now());
 
@@ -351,6 +391,41 @@ describe('agent message policies', () => {
     await applyA2aMessageGate({ session: SA, userId: 'telegram:dana', notify, payload, approval });
     expect(notify).toHaveBeenCalledOnce();
     expect(readInbound(B, SB.id)).toHaveLength(0);
+  });
+
+  it('deduplicates approved file callbacks after validation and keeps distinct approvals independent', async () => {
+    await setMessagePolicy(A, B, 'telegram:dana', now());
+    const dir = sessionDir(A, SA.id) + '/outbox/file-send';
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(dir + '/doc.txt', 'one');
+    const msg = {
+      id: 'file-send',
+      platform_id: B,
+      content: JSON.stringify({ text: 'report', files: ['doc.txt'] }),
+      in_reply_to: null,
+    };
+    await routeAgentMessage(msg, SA);
+    const payload = vi.mocked(requestApproval).mock.calls[0][0].payload;
+    const first = await seedA2aHold('first-file', payload);
+    const second = await seedA2aHold('second-file', payload);
+    const replay = (grant: PendingApproval) => routeAgentMessage(msg, SA, { grant });
+    vi.mocked(wakeContainer).mockClear();
+    sendBudget.clear();
+    await Promise.all([replay(first), replay(first)]);
+    sendBudget.clear();
+    await replay(first);
+    await replay(second);
+    const rows = readInbound(B, SB.id);
+    expect(rows).toHaveLength(2);
+    expect(wakeContainer).toHaveBeenCalledTimes(2);
+    const inbox = sessionDir(B, SB.id) + '/inbox';
+    expect(fs.readdirSync(inbox).sort()).toEqual(rows.map((r) => r.id).sort());
+    for (const row of rows) expect(fs.readFileSync(inbox + '/' + row.id + '/doc.txt', 'utf8')).toBe('one');
+    fs.writeFileSync(dir + '/doc.txt', 'two');
+    await expect(replay(first)).rejects.toThrow(/changed since approval/);
+    await deleteDestination(A, 'b');
+    await expect(replay(first)).rejects.toThrow(/unauthorized agent-to-agent/);
+    expect(wakeContainer).toHaveBeenCalledTimes(2);
   });
 
   it.each([true, false])('binds the exact held bytes to the card (changed=%s)', async (changed) => {
