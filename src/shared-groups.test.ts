@@ -20,6 +20,11 @@ describe('shared-groups resolver seam', () => {
     expect(resolveSharedGroups(fakeGroup)).toEqual([]);
   });
 
+  it('allows an explicit empty resolver to disable sibling requests', () => {
+    setSharedGroupsResolver(() => []);
+    expect(resolveSharedGroups(fakeGroup)).toEqual([]);
+  });
+
   it('passes the agent group to the resolver and returns its result', () => {
     let received: AgentGroup | null = null;
     const resolver: SharedGroupsResolver = (g) => {

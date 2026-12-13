@@ -63,7 +63,6 @@ import {
 import { releaseGatewaySession, type GatewaySessionControl } from './gateway-session-lifecycle.js';
 import { initGroupFilesystem } from './group-init.js';
 import { getAgentMailbox } from './mailbox/index.js';
-import { AnchoredDir } from './anchored-dir.js';
 import { stopTypingRefresh } from './modules/typing/index.js';
 import { log } from './log.js';
 import { parseStoredPackages } from './package-policy.js';
@@ -654,8 +653,6 @@ async function spawnContainer(session: Session): Promise<void> {
       void finishAndResolve(session.id, runtime, failure);
     },
     afterStart: async () => {
-      // After the bind: a shared-state source swapped since buildMounts fails
-      // the start, and onFailure stops the container.
       verifySharedStateSources(mounts);
       await markContainerRunning(session.id);
       emitEngineEvent('container.spawn', { sessionId: session.id, agentGroupId: agentGroup.id });
@@ -1355,6 +1352,12 @@ export async function buildMounts(
   // so dropping a declared provider's legacy mounts cannot drop host mounts too.
   hostMounts: readonly VolumeMount[] = [],
 ): Promise<VolumeMount[]> {
+  // A read-only bind still resolves a live, sibling-writable name at startup.
+  // Reject the whole request before resolving paths or creating mountpoints.
+  if (resolveSharedGroups(agentGroup).length > 0) {
+    throw specInvalid('Shared-group mounts require trusted snapshots; disable the resolver or return []');
+  }
+
   const paths = getEnginePaths();
   const projectRoot = path.resolve(process.env.NANOCLAW_PROJECT_ROOT || paths.projectRoot);
   const containerSourceDir = path.resolve(
@@ -1622,36 +1625,6 @@ export async function buildMounts(
     });
   }
 
-  // Workspace-public group state is an explicit read-only class admitted only
-  // against the exact roots carried on SessionSpec.sharedStateRoots.
-  const sharedGroups = resolveSharedGroups(agentGroup);
-  // The session folder is container-writable: create the mountpoints through
-  // descriptors so a planted `shared-groups` (or `<folder>`) symlink is
-  // refused instead of making the host create directories elsewhere.
-  for (const shared of sharedGroups) {
-    AnchoredDir.open(sessDir, ['shared-groups', ...shared.folder.split('/')], true)?.close();
-  }
-  for (const shared of sharedGroups) {
-    const unresolved = resolveGroupDir({ id: shared.id ?? '', folder: shared.folder });
-    const sharedDir = fs.existsSync(unresolved) ? fs.realpathSync(unresolved) : path.resolve(unresolved);
-    for (const [name, target] of [
-      ['memory', 'memory'],
-      ['instructions.prepend.md', 'instructions.prepend.md'],
-      ['CLAUDE.md', 'CLAUDE.md'],
-    ] as const) {
-      const source = openSharedStateSource(sharedDir, name, name === 'memory' ? 'directory' : 'file');
-      if (!source) continue;
-      mounts.push({
-        hostPath: source.hostPath,
-        containerPath: `/workspace/shared-groups/${shared.folder}/${target}`,
-        readonly: true,
-        mountClass: 'shared-group-state',
-        scope,
-        sourceIdentity: source.identity,
-      });
-    }
-  }
-
   // Exclude host-only state from session, custom and ancestor mounts:
   // protected requester provenance, and owed Stop completions' fallback
   // file layer (db/pending-completions.ts), which a container must never be
@@ -1677,23 +1650,16 @@ export async function buildMounts(
 }
 
 /**
- * The host path of one shared group's state entry, or null when it is absent
- * or unsafe to mount. The shared group's own containers can write its folder,
- * so any of these names may be a symlink they planted; Docker resolves a
- * symlinked bind source on the host, which would hand this container a
- * read-only view of whatever the link points at (the mount policy only checks
- * the path lexically). Only a real entry of the expected type is mounted.
+ * Inspect a state entry at a point in time. The returned path is not pinned
+ * and must not be used to bind live sibling state.
  */
 export function sharedStateSource(sharedDir: string, name: string, kind: 'directory' | 'file'): string | null {
   return openSharedStateSource(sharedDir, name, kind)?.hostPath ?? null;
 }
 
 /**
- * {@link sharedStateSource} plus the verified entry's identity. The entry is
- * opened with O_NOFOLLOW and typed with fstat on that descriptor, so there is
- * no lstat-then-use gap on the host side. The bind itself happens later in the
- * runtime by path, so the identity rides on the mount and
- * {@link verifySharedStateSources} re-checks it after the container starts.
+ * {@link sharedStateSource} plus the observed entry's identity. The descriptor
+ * is closed before returning; this is not a snapshot capability.
  */
 export function openSharedStateSource(
   sharedDir: string,
@@ -1729,10 +1695,8 @@ export function openSharedStateSource(
 }
 
 /**
- * Re-verify, after the runtime has bound them, that every shared-group state
- * source is still the exact real entry checked in buildMounts. A swap to a
- * symlink (or any other entry) between the check and the bind throws, and the
- * caller tears the just-started container down.
+ * Check contributed source identities for changes visible after startup.
+ * This cannot establish which entry the runtime actually bound.
  */
 export function verifySharedStateSources(mounts: readonly VolumeMount[]): void {
   for (const mount of mounts) {
@@ -1823,13 +1787,11 @@ export function composeSessionSpec(input: ComposeSessionSpecInput): SessionSpec 
     mailboxEnvironment,
   } = input;
 
-  const sharedGroups = resolveSharedGroups(agentGroup);
   const env: Record<string, string> = {
     TZ: containerConfig.timezone ?? TIMEZONE,
     ...mailboxEnvironment,
     NO_PROXY: 'host.docker.internal,localhost,127.0.0.1',
     no_proxy: 'host.docker.internal,localhost,127.0.0.1',
-    ...(sharedGroups.length > 0 ? { NANOCLAW_SHARED_GROUPS_JSON: JSON.stringify(sharedGroups) } : {}),
   };
   // The contributed lane (ContainerSpec.contributedEnv): registry-sourced env,
   // exempt from the credential-NAME check and still refused credential VALUES.

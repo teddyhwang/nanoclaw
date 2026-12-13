@@ -1,35 +1,11 @@
-/**
- * Shared-groups resolver seam.
- *
- * v1 had a hardcoded query (apps/nanoclaw/src/custom-db/shared-groups.ts) that
- * joined messages.db tables to find which workspace-public groups a DM
- * container's user was a member of, then mounted their memory + identity
- * RO into /workspace/shared-groups/<folder>/.
- *
- * v2's submodule has no cybertron/messages-db access. This module exposes a
- * setter so the embedding host (apps/optimus) can register a resolver that
- * does the cross-DB query and returns the refs. container-runner calls the
- * resolver during buildMounts; null resolver → no shared-groups mounts.
- *
- * Same shape as setEnginePaths — call once at host boot, before first spawn.
- */
 import type { AgentGroup } from './types.js';
 
+/** Legacy sibling request metadata, retained for resolver compatibility. */
 export interface SharedGroupRef {
-  /**
-   * Agent group ID — used by workspace-aware GroupDirResolver hooks to
-   * resolve `<groupsDir>/<workspace>/<folder>` instead of flat
-   * `<groupsDir>/<folder>`. Optional for back-compat: standalone
-   * NanoClaw never registers a resolver and only needs `folder`.
-   */
   id?: string;
-  /** Group folder under <projectRoot>/groups/. */
   folder: string;
-  /** Display name, surfaced in NANOCLAW_SHARED_GROUPS_JSON. */
   name: string;
-  /** Channel type (discord/telegram/whatsapp/etc). */
   channel: string;
-  /** Optional QMD collection name; surfaced via env, not mounted. */
   qmdCollection?: string;
 }
 
@@ -37,10 +13,20 @@ export type SharedGroupsResolver = (agentGroup: AgentGroup) => SharedGroupRef[];
 
 let _resolver: SharedGroupsResolver | null = null;
 
+/**
+ * Register at host boot. Null or an empty result allows normal startup without
+ * sibling mounts. Resolver exceptions still count as an empty result.
+ *
+ * Until trusted snapshots are supported, any nonempty result makes buildMounts
+ * reject that session before container startup, even for read-only requests.
+ * The engine neither mounts sibling paths nor emits NANOCLAW_SHARED_GROUPS_JSON.
+ * Explicit opt-in callers must unregister or return [] to allow those sessions.
+ */
 export function setSharedGroupsResolver(fn: SharedGroupsResolver | null): void {
   _resolver = fn;
 }
 
+/** Resolve request metadata only; mount admission belongs to buildMounts. */
 export function resolveSharedGroups(agentGroup: AgentGroup): SharedGroupRef[] {
   if (!_resolver) return [];
   try {

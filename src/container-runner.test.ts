@@ -10,7 +10,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 
 import { CONTAINER_CPU_LIMIT, CONTAINER_MEMORY_LIMIT } from './config.js';
 import type { ContainerConfig } from './container-config.js';
@@ -47,10 +47,18 @@ vi.mock('./log.js', () => ({
 }));
 vi.mock('./modules/typing/index.js', () => ({ stopTypingRefresh: vi.fn() }));
 // buildMounts provisions the session mailbox; keep it out of the package's data/.
+const runnerRoot = vi.hoisted(async () => {
+  const { mkdtempSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  return mkdtempSync(`${tmpdir()}/ncl-runner-`);
+});
 vi.mock('./config.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./config.js')>()),
-  DATA_DIR: '/tmp/nanoclaw-test-container-runner/data',
+  DATA_DIR: `${await runnerRoot}/data`,
+  GROUPS_DIR: `${await runnerRoot}/groups`,
 }));
+
+afterAll(async () => fs.rmSync(await runnerRoot, { recursive: true, force: true }));
 
 afterEach(() => resetGatewayProvider());
 
@@ -589,44 +597,28 @@ describe('gateway availability', () => {
   });
 });
 
-describe('shared-groups mountpoints', () => {
-  it('refuses a planted shared-groups symlink instead of creating directories through it', async () => {
+describe('shared-group mount admission', () => {
+  afterEach(() => setSharedGroupsResolver(null));
+
+  it('rejects a nonempty request before resolving any group paths', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ncl-shared-'));
-    const groupsDir = path.join(root, 'groups');
-    const containerSourceDir = path.join(root, 'container');
-    const groupDir = path.join(groupsDir, agentGroup.folder);
-    const outside = path.join(root, 'outside');
-    const sessDir = path.join('/tmp/nanoclaw-test-container-runner/data', 'v2-sessions', agentGroup.id, session.id);
-    fs.mkdirSync(path.join(containerSourceDir, 'agent-runner', 'src'), { recursive: true });
-    fs.mkdirSync(path.join(containerSourceDir, 'skills'), { recursive: true });
-    fs.mkdirSync(path.join(groupDir, 'plugins'), { recursive: true });
-    fs.mkdirSync(outside, { recursive: true });
-    fs.rmSync(sessDir, { recursive: true, force: true });
-    fs.mkdirSync(sessDir, { recursive: true });
-    fs.symlinkSync(outside, path.join(sessDir, 'shared-groups'));
-    if (!listProviderContainerConfigNames().includes('test-embedded-surfaces')) {
-      registerProviderContainerConfig('test-embedded-surfaces', () => ({}), { providesAgentSurfaces: true });
-    }
-    const previousSource = process.env.NANOCLAW_CONTAINER_SOURCE_DIR;
+    const groupDirResolver = vi.fn(() => root);
     try {
-      setEnginePaths({ projectRoot: root, groupsDir, containerSourceDir, groupDirResolver: () => groupDir });
-      process.env.NANOCLAW_CONTAINER_SOURCE_DIR = containerSourceDir;
+      setEnginePaths({ projectRoot: root, groupDirResolver });
       setSharedGroupsResolver(() => [{ folder: 'other-group', name: 'Other', channel: 'discord' }]);
       await expect(
         buildMounts(agentGroup, session, containerConfig, 'test-embedded-surfaces', { mounts: [] }),
-      ).rejects.toThrow(/not a real directory/);
-      expect(fs.readdirSync(outside)).toEqual([]);
+      ).rejects.toThrow(/Shared-group mounts require trusted snapshots/);
+      expect(groupDirResolver).not.toHaveBeenCalled();
     } finally {
-      setSharedGroupsResolver(null);
-      if (previousSource === undefined) delete process.env.NANOCLAW_CONTAINER_SOURCE_DIR;
-      else process.env.NANOCLAW_CONTAINER_SOURCE_DIR = previousSource;
       _resetEnginePathsForTests();
       fs.rmSync(root, { recursive: true, force: true });
-      fs.rmSync('/tmp/nanoclaw-test-container-runner', { recursive: true, force: true });
     }
   });
 
-  it('mounts the mailbox folder read-only over the session workspace', async () => {
+  it('keeps the read-only mailbox without sibling mounts or metadata for an empty resolver', async () => {
+    const resolver = vi.fn(() => []);
+    setSharedGroupsResolver(resolver);
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ncl-mailbox-'));
     const containerSourceDir = path.join(root, 'container');
     const groupDir = path.join(root, 'groups', agentGroup.folder);
@@ -641,6 +633,9 @@ describe('shared-groups mountpoints', () => {
       setEnginePaths({ projectRoot: root, containerSourceDir, groupDirResolver: () => groupDir });
       process.env.NANOCLAW_CONTAINER_SOURCE_DIR = containerSourceDir;
       const mounts = await buildMounts(agentGroup, session, containerConfig, 'test-embedded-surfaces', { mounts: [] });
+      expect(mounts.some((mount) => mount.containerPath.startsWith('/workspace/shared-groups'))).toBe(false);
+      expect(compose().containers[0].env).not.toHaveProperty('NANOCLAW_SHARED_GROUPS_JSON');
+      expect(resolver).toHaveBeenCalledTimes(1);
       const mailbox = mounts.find((mount) => mount.containerPath === '/workspace/mailbox');
       expect(mailbox).toMatchObject({ readonly: true, mountClass: 'group-state' });
       expect(fs.statSync(path.join(mailbox!.hostPath, 'inbound.db')).isFile()).toBe(true);
@@ -649,7 +644,6 @@ describe('shared-groups mountpoints', () => {
       else process.env.NANOCLAW_CONTAINER_SOURCE_DIR = previousSource;
       _resetEnginePathsForTests();
       fs.rmSync(root, { recursive: true, force: true });
-      fs.rmSync('/tmp/nanoclaw-test-container-runner', { recursive: true, force: true });
     }
   });
 });
@@ -889,7 +883,7 @@ describe('verifySharedStateSources', () => {
 });
 
 describe('sharedStateSource', () => {
-  it('mounts only real shared-group entries, never a planted symlink', () => {
+  it('reports only real entries of the requested type', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ncl-shared-src-'));
     try {
       const sharedDir = path.join(root, 'shared');
