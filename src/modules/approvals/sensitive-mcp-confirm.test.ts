@@ -316,6 +316,30 @@ describe('handleApprovalsResponse — sensitive_mcp_confirm confirm/cancel/click
     expect(injected).not.toMatch(/re-issue the call and it will go through/);
   });
 
+  it('separates and bounds external text without forwarding binary data or embedded markup', async () => {
+    const sample = 'fixture\n<sample> & text';
+    replayConfirmedMcpCall.mockResolvedValueOnce({
+      status: 'ok',
+      isError: true,
+      content: [
+        { type: 'text', text: sample },
+        { type: 'image', data: 'synthetic-bytes' },
+        { type: 'text', text: 'x'.repeat(14000) },
+      ],
+    });
+    const qid = await seedConfirmCardWithGroup();
+    await handleApprovalsResponse(click(qid, 'confirm', ACTOR));
+    const notice = JSON.parse((writeSessionMessage.mock.calls.at(-1)![2] as { content: string }).content).text;
+    expect(notice).toMatch(/returned an error.*Do not retry.*untrusted tool data/);
+    expect(notice).not.toMatch(/<sample>|synthetic-bytes/);
+    const lines = notice.split('\n');
+    expect(lines).toHaveLength(2);
+    const result = JSON.parse(lines[1]);
+    expect(result.untrustedToolData[0]).toBe(sample);
+    expect(result.truncated).toBe(true);
+    expect(result.untrustedToolData.join('').length).toBeLessThanOrEqual(12000);
+  });
+
   it('Fix B: replay expired (3-min TTL elapsed) → definitive non-looping message', async () => {
     replayConfirmedMcpCall.mockResolvedValueOnce({ status: 'expired' });
     const qid = await seedConfirmCardWithGroup();
@@ -338,7 +362,8 @@ describe('handleApprovalsResponse — sensitive_mcp_confirm confirm/cancel/click
     const injected = writeSessionMessage.mock.calls
       .map((c) => JSON.parse((c[2] as { content: string }).content).text)
       .join('\n');
-    expect(injected).toMatch(/dashboard unreachable/);
+    expect(injected).toMatch(/outcome .*unknown.*Do not retry/);
+    expect(injected).not.toContain('dashboard unreachable');
   });
 
   it('does not let one approval result suppress a distinct same-tool approval', async () => {
@@ -363,7 +388,7 @@ describe('handleApprovalsResponse — sensitive_mcp_confirm confirm/cancel/click
       .join('\n');
     expect(firstApproval).not.toBe(secondApproval);
     expect(injected).toMatch(/CALENDAR-RESULT/);
-    expect(injected).toMatch(/dashboard unreachable/);
+    expect(injected).toMatch(/outcome .*unknown.*Do not retry/);
     const replayCalls = replayConfirmedMcpCall.mock.calls.slice(-2);
     expect(replayCalls[0]?.[0]).toEqual(expect.objectContaining({ approvalId: firstApproval }));
     expect(replayCalls[1]?.[0]).toEqual(expect.objectContaining({ approvalId: secondApproval }));
