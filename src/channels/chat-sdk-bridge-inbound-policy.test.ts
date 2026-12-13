@@ -148,7 +148,7 @@ describe('registerBridgeInboundPolicy', () => {
     const { adapter, chat } = makeStubAdapter('slack');
     const { hostConfig, calls } = makeHostConfig();
     const fetchData = vi.fn(async () => Buffer.from('ok'));
-    const media = { type: 'file' as const, fetchData };
+    const media = { type: 'file' as const, size: 2, fetchData };
     const extractReplyContext = vi.fn(() => ({ sender: 'parent', text: 'quote', attachments: [media, media] }));
     const bridge = createChatSdkBridge({ adapter, supportsThreads: true, extractReplyContext });
     await bridge.setup(hostConfig);
