@@ -352,7 +352,9 @@ export class AnchoredDir {
 
       // Finish a bounded listing before mutating it. Never decode a child name
       // or fall back to the original path if the descriptor alias fails.
-      const listing = fs.opendirSync(dir.alias, { encoding: 'buffer', bufferSize: 1 });
+      // Node accepts 'buffer' for raw names; the Node 22 declarations only
+      // list text encodings. Verify Buffer at runtime before consuming a name.
+      const listing = fs.opendirSync(dir.alias, { encoding: 'buffer' as BufferEncoding, bufferSize: 1 });
       try {
         for (;;) {
           if (remaining-- === 0) throw new Error('directory removal work limit exceeded');
