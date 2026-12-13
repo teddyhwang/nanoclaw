@@ -106,7 +106,7 @@ export function isAbortReply(text: string): boolean {
 // Keyed by messaging group, in memory alongside the delivery receipts.
 const agentCards = new Map<string, { retired: Set<string>; sending: boolean; blocked?: string }>();
 
-async function extractAndUpsertUser(event: InboundEvent): Promise<string | null> {
+function extractUser(event: InboundEvent): { userId: string; senderName: string | undefined } | null {
   let content: Record<string, unknown>;
   try {
     content = JSON.parse(event.message.content) as Record<string, unknown>;
@@ -136,6 +136,13 @@ async function extractAndUpsertUser(event: InboundEvent): Promise<string | null>
   if (!rawHandle) return null;
 
   const userId = rawHandle.includes(':') ? rawHandle : `${event.channelType}:${rawHandle}`;
+  return { userId, senderName };
+}
+
+async function extractAndUpsertUser(event: InboundEvent): Promise<string | null> {
+  const sender = extractUser(event);
+  if (!sender) return null;
+  const { userId, senderName } = sender;
   if (!(await getUser(userId))) {
     await upsertUser({
       id: userId,
@@ -809,7 +816,9 @@ registerResponseHandler(handleChannelApprovalResponse);
 // composes via the engine, so all callers stack cleanly.
 
 addMessageInterceptor(async (event: InboundEvent): Promise<boolean> => {
-  const userId = await extractAndUpsertUser(event);
+  // This interceptor runs before routing. Look up the durable prompt without
+  // creating a user for unrelated chatter in an unwired channel.
+  const userId = extractUser(event)?.userId;
   if (!userId) return false;
 
   const prompt = await getPendingNameInput(userId);
