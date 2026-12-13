@@ -158,7 +158,7 @@ describe('writes that wait out a brief runner lock', () => {
     db.prepare("UPDATE messages_in SET status = 'pending' WHERE id = 'chat-1'").run();
     db.close();
     const lock = holdInbound(source.id);
-    await _carryForwardRecentPendingChatRowsForTesting('ag-1', 'mg-1', null, target.id);
+    await _carryForwardRecentPendingChatRowsForTesting('ag-1', 'mg-1', null, target.id, 'shared');
     expect(lock.held()).toBe(false);
     expect(inbound(source.id, "SELECT status FROM messages_in WHERE id = 'chat-1'")).toEqual({
       status: 'completed',

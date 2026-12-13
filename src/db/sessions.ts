@@ -7,9 +7,9 @@ export const TASKS_SYSTEM_THREAD_ID = 'system:tasks';
 
 export async function createSession(session: Session): Promise<void> {
   await getDb().run(
-    `INSERT INTO sessions (id, agent_group_id, messaging_group_id, thread_id, agent_provider, status, container_status, last_active, created_at)
-       VALUES (@id, @agent_group_id, @messaging_group_id, @thread_id, @agent_provider, @status, @container_status, @last_active, @created_at)`,
-    session,
+    `INSERT INTO sessions (id, agent_group_id, messaging_group_id, thread_id, session_mode, agent_provider, status, container_status, last_active, created_at)
+       VALUES (@id, @agent_group_id, @messaging_group_id, @thread_id, @session_mode, @agent_provider, @status, @container_status, @last_active, @created_at)`,
+    { ...session, session_mode: session.session_mode ?? null },
   );
 }
 
@@ -17,20 +17,34 @@ export async function getSession(id: string): Promise<Session | undefined> {
   return getDb().get<Session>('SELECT * FROM sessions WHERE id = ?', id);
 }
 
-export async function findSession(messagingGroupId: string, threadId: string | null): Promise<Session | undefined> {
-  if (threadId) {
-    return getDb().get<Session>(
-      'SELECT * FROM sessions WHERE messaging_group_id = ? AND thread_id = ? AND status = ?',
-      messagingGroupId,
-      threadId,
-      'active',
-    );
-  }
+type SessionMode = NonNullable<Session['session_mode']>;
+
+function findChatSession(
+  agentGroupId: string | undefined,
+  messagingGroupId: string,
+  threadId: string | null,
+  mode: SessionMode,
+  status: 'active' | 'closed',
+): Promise<Session | undefined> {
   return getDb().get<Session>(
-    'SELECT * FROM sessions WHERE messaging_group_id = ? AND thread_id IS NULL AND status = ?',
+    `SELECT * FROM sessions WHERE messaging_group_id = ? AND session_mode = ? AND status = ?
+       ${agentGroupId === undefined ? '' : 'AND agent_group_id = ?'}
+       AND thread_id ${threadId === null ? 'IS NULL' : '= ?'}
+       ORDER BY created_at DESC LIMIT 1`,
     messagingGroupId,
-    'active',
+    mode,
+    status,
+    ...(agentGroupId === undefined ? [] : [agentGroupId]),
+    ...(threadId === null ? [] : [threadId]),
   );
+}
+
+export async function findSession(
+  messagingGroupId: string,
+  threadId: string | null,
+  mode: SessionMode = threadId === null ? 'shared' : 'per-thread',
+): Promise<Session | undefined> {
+  return findChatSession(undefined, messagingGroupId, threadId, mode, 'active');
 }
 
 /**
@@ -43,20 +57,9 @@ export async function findSessionForAgent(
   agentGroupId: string,
   messagingGroupId: string,
   threadId: string | null,
+  mode: SessionMode = threadId === null ? 'shared' : 'per-thread',
 ): Promise<Session | undefined> {
-  if (threadId) {
-    return getDb().get<Session>(
-      "SELECT * FROM sessions WHERE agent_group_id = ? AND messaging_group_id = ? AND thread_id = ? AND status = 'active'",
-      agentGroupId,
-      messagingGroupId,
-      threadId,
-    );
-  }
-  return getDb().get<Session>(
-    "SELECT * FROM sessions WHERE agent_group_id = ? AND messaging_group_id = ? AND thread_id IS NULL AND status = 'active'",
-    agentGroupId,
-    messagingGroupId,
-  );
+  return findChatSession(agentGroupId, messagingGroupId, threadId, mode, 'active');
 }
 
 /**
@@ -73,20 +76,9 @@ export async function findMostRecentClosedSessionForAgent(
   agentGroupId: string,
   messagingGroupId: string,
   threadId: string | null,
+  mode: SessionMode = threadId === null ? 'shared' : 'per-thread',
 ): Promise<Session | undefined> {
-  if (threadId) {
-    return getDb().get<Session>(
-      "SELECT * FROM sessions WHERE agent_group_id = ? AND messaging_group_id = ? AND thread_id = ? AND status = 'closed' ORDER BY created_at DESC LIMIT 1",
-      agentGroupId,
-      messagingGroupId,
-      threadId,
-    );
-  }
-  return getDb().get<Session>(
-    "SELECT * FROM sessions WHERE agent_group_id = ? AND messaging_group_id = ? AND thread_id IS NULL AND status = 'closed' ORDER BY created_at DESC LIMIT 1",
-    agentGroupId,
-    messagingGroupId,
-  );
+  return findChatSession(agentGroupId, messagingGroupId, threadId, mode, 'closed');
 }
 
 /** Find an active session scoped to an agent group (ignoring messaging group). */
@@ -95,7 +87,7 @@ export async function findSessionByAgentGroup(agentGroupId: string): Promise<Ses
     `SELECT * FROM sessions
        WHERE agent_group_id = ?
          AND status = 'active'
-         AND NOT (messaging_group_id IS NULL AND thread_id IS NOT NULL AND thread_id LIKE 'system:%')
+         AND session_mode = 'agent-shared' AND thread_id IS NULL
        ORDER BY created_at DESC
        LIMIT 1`,
     agentGroupId,
@@ -107,7 +99,7 @@ export async function getSessionsByAgentGroup(agentGroupId: string): Promise<Ses
 }
 
 /**
- * A conversation's most recently active sessions: active rows of one agent
+ * A conversation's most recently active per-thread sessions: active rows of one agent
  * group × messaging group whose `last_active` is at or after `activeSinceIso`
  * (ISO-8601 UTC), newest first, at most `limit`. Bounded on purpose: callers
  * on the message path must never need the whole session list of a busy
@@ -123,6 +115,7 @@ export async function getRecentConversationSessions(
   return getDb().all<Session>(
     `SELECT * FROM sessions
        WHERE agent_group_id = ? AND messaging_group_id = ? AND status = 'active'
+         AND session_mode = 'per-thread'
          AND last_active IS NOT NULL AND last_active >= ?
        ORDER BY last_active DESC
        LIMIT ?`,
@@ -201,7 +194,8 @@ export async function updateSession(
 /** Give a session with no chat a chat; false when it already has one. */
 export async function bindUnboundSession(id: string, messagingGroupId: string): Promise<boolean> {
   const result = await getDb().run(
-    'UPDATE sessions SET messaging_group_id = ? WHERE id = ? AND messaging_group_id IS NULL',
+    `UPDATE sessions SET messaging_group_id = ? WHERE id = ? AND messaging_group_id IS NULL
+       AND session_mode = 'agent-shared' AND status = 'active' AND thread_id IS NULL`,
     messagingGroupId,
     id,
   );
@@ -211,7 +205,7 @@ export async function bindUnboundSession(id: string, messagingGroupId: string): 
 /** Undo bindUnboundSession, only while the session still has that chat. */
 export async function unbindSession(id: string, messagingGroupId: string): Promise<void> {
   await getDb().run(
-    'UPDATE sessions SET messaging_group_id = NULL WHERE id = ? AND messaging_group_id = ?',
+    `UPDATE sessions SET messaging_group_id = NULL WHERE id = ? AND messaging_group_id = ? AND session_mode = 'agent-shared'`,
     id,
     messagingGroupId,
   );

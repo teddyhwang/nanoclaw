@@ -182,7 +182,7 @@ export async function loadHotCandidates(
   const sinceIso = new Date(nowMs - ECHO_MAX_AGE_MS).toISOString();
   const [recent, topLevel] = await Promise.all([
     getRecentConversationSessions(agentGroupId, messagingGroupId, sinceIso, HOT_SESSION_LIMIT + 1),
-    findSessionForAgent(agentGroupId, messagingGroupId, null),
+    findSessionForAgent(agentGroupId, messagingGroupId, null, 'per-thread'),
   ]);
   return topLevel ? [...recent, topLevel] : recent;
 }
@@ -339,7 +339,7 @@ async function fanInbound(args: Parameters<typeof fanInboundMessage>[0]): Promis
     // Only real chat surfaces fan: a2a rows and echo rows never re-fan.
     if (args.channelType === 'agent' || args.channelType === ECHO_CHANNEL_TYPE) return 0;
     // Task sessions are never a SOURCE (their traffic is series-internal).
-    if (isTaskThread(session.thread_id)) return 0;
+    if (session.session_mode !== 'per-thread' || isTaskThread(session.thread_id)) return 0;
     const parsed = parseContent(args.content);
     if (!parsed.text) return 0;
     // Targets are always sibling threads of the conversation the message
@@ -397,7 +397,8 @@ async function fanOutbound(
     if (msg.kind === 'system' || msg.kind === 'task_log') return 0;
     if (!msg.channel_type || !msg.platform_id) return 0;
     if (msg.channel_type === 'agent' || msg.channel_type === ECHO_CHANNEL_TYPE) return 0;
-    const isTaskSource = isTaskThread(session.thread_id);
+    const isTaskSource = session.messaging_group_id === null && isTaskThread(session.thread_id);
+    if (!isTaskSource && session.session_mode !== 'per-thread') return 0;
 
     const originMg = session.messaging_group_id ? await getMessagingGroup(session.messaging_group_id) : undefined;
     const mg =

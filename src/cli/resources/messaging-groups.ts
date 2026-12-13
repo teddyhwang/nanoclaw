@@ -4,7 +4,6 @@ import { resolveUnknownSenderPolicy } from '../../channels/channel-defaults.js';
 import { hasDeclaredChannelDefaults } from '../../channels/channel-registry.js';
 import { getDb, hasTable } from '../../db/connection.js';
 import { getMessagingGroupByPlatform } from '../../db/messaging-groups.js';
-import { findSessionByAgentGroup } from '../../db/sessions.js';
 import { log } from '../../log.js';
 import { routeInbound } from '../../router.js';
 import { withExistingMailboxSession, writeSessionRouting } from '../../session-manager.js';
@@ -133,7 +132,7 @@ registerResource({
         const peerUsed: Array<{ id: string; agent_group_id: string }> = [];
         const scanStart = new Date().toISOString();
         const scanned = await db.all<{ id: string; agent_group_id: string; last_active: string | null }>(
-          'SELECT id, agent_group_id, last_active FROM sessions WHERE messaging_group_id = ?',
+          'SELECT id, agent_group_id, last_active FROM sessions WHERE messaging_group_id = ? AND session_mode IS NOT NULL',
           id,
         );
         for (const session of scanned) {
@@ -169,12 +168,19 @@ registerResource({
           // all other queries anyway); the keep check below relies on that.
           await db.run('UPDATE sessions SET messaging_group_id = messaging_group_id WHERE messaging_group_id = ?', id);
 
+          // The chat FK cannot be removed without deleting or rebinding these rows.
+          if (
+            await db.get('SELECT id FROM sessions WHERE messaging_group_id = ? AND session_mode IS NULL LIMIT 1', id)
+          ) {
+            throw new Error('Cannot delete a messaging group with sessions of unknown scope');
+          }
+
           // Move a kept session off this chat before the session-scoped deletes, so it
           // and its rows stay. Its open question cards sit in this chat, though, and
           // answers from there must not reach it.
           const keep = async (sessionId: string, agentGroupId: string, chat: string | null) => {
             const moved = await db.run(
-              'UPDATE sessions SET messaging_group_id = ?, thread_id = NULL WHERE id = ? AND messaging_group_id = ?',
+              'UPDATE sessions SET messaging_group_id = ?, thread_id = NULL WHERE id = ? AND messaging_group_id = ? AND session_mode IS NOT NULL',
               chat,
               sessionId,
               id,
@@ -191,17 +197,14 @@ registerResource({
             kept.push({ id: sessionId, agent_group_id: agentGroupId, messaging_group_id: chat });
           };
 
-          // Agent-shared chats and agent-to-agent reuse whichever session
-          // findSessionByAgentGroup picks, wherever it started. Cards follow the
-          // bound chat, so move that one to another agent-shared chat when there is one.
-          const sharedAgents = await db.all<{ agent_group_id: string }>(
-            `SELECT DISTINCT agent_group_id FROM messaging_group_agents WHERE session_mode = 'agent-shared'
-               AND agent_group_id IN (SELECT agent_group_id FROM sessions WHERE messaging_group_id = ?)`,
+          // Only creation provenance determines reuse. Current wiring determines
+          // where cards can go, not which session survives a wiring change.
+          const sharedSessions = await db.all<{ id: string; agent_group_id: string }>(
+            `SELECT id, agent_group_id FROM sessions WHERE messaging_group_id = ?
+               AND session_mode = 'agent-shared' AND status = 'active' AND thread_id IS NULL`,
             id,
           );
-          for (const { agent_group_id } of sharedAgents) {
-            const reused = await findSessionByAgentGroup(agent_group_id);
-            if (reused?.messaging_group_id !== id) continue;
+          for (const { id: sessionId, agent_group_id } of sharedSessions) {
             // Prefer a chat the bot is still in; a detached one only comes back on rejoin.
             const next = await db.get<{ messaging_group_id: string }>(
               `SELECT mga.messaging_group_id FROM messaging_group_agents mga
@@ -211,9 +214,9 @@ registerResource({
               agent_group_id,
               id,
             );
-            await keep(reused.id, agent_group_id, next?.messaging_group_id ?? null);
+            await keep(sessionId, agent_group_id, next?.messaging_group_id ?? null);
           }
-          // The rest keep no chat; resolveSession binds one when an agent-shared chat resumes them.
+          // Other peer conversations remain addressable by id only.
           for (const session of peerUsed) await keep(session.id, session.agent_group_id, null);
           // Every inbox write bumps last_active once it lands, so a session whose last_active
           // moved since the scan read it (or that appeared since) may hold a peer message the
@@ -249,7 +252,9 @@ registerResource({
           counts.wake_signals = (
             await db.run(`DELETE FROM wake_signals WHERE session_id IN (${sessionIds})`, id)
           ).changes;
-          counts.sessions = (await db.run('DELETE FROM sessions WHERE messaging_group_id = ?', id)).changes;
+          counts.sessions = (
+            await db.run('DELETE FROM sessions WHERE messaging_group_id = ? AND session_mode IS NOT NULL', id)
+          ).changes;
           if (hasAgentDestinations) {
             destinationOwners = (
               await db.all<{ agent_group_id: string }>(

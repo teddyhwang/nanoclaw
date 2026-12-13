@@ -192,6 +192,8 @@ export interface MessagingGroupAgent {
 
 export interface Session {
   id: string;
+  /** Recorded at creation. Absent/NULL is not evidence of any chat scope. */
+  session_mode?: MessagingGroupAgent['session_mode'] | null;
   agent_group_id: string;
   messaging_group_id: string | null;
   thread_id: string | null;

@@ -120,9 +120,10 @@ async function carryForwardRecentPendingChatRows(
   messagingGroupId: string | null,
   threadId: string | null,
   targetSessionId: string,
+  sessionMode: NonNullable<Session['session_mode']>,
 ): Promise<void> {
   if (!messagingGroupId) return;
-  const source = await findMostRecentClosedSessionForAgent(agentGroupId, messagingGroupId, threadId);
+  const source = await findMostRecentClosedSessionForAgent(agentGroupId, messagingGroupId, threadId, sessionMode);
   if (!source) return;
 
   const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
@@ -186,43 +187,37 @@ export async function resolveSession(
 ): Promise<{ session: Session; created: boolean }> {
   const key = sessionCreationKey(agentGroupId, messagingGroupId, threadId, sessionMode);
   return withSessionCreationLock(key, async () => {
-    // agent-shared: single session per agent group, regardless of messaging group
-    if (sessionMode === 'agent-shared') {
+    const lookupThreadId = sessionMode === 'per-thread' ? threadId : null;
+    // A concurrent creator can win with an unbound agent-shared session.
+    // Use the same lookup and routing projection on both resolution paths.
+    const findExisting = async () => {
+      if (sessionMode !== 'agent-shared') {
+        return messagingGroupId
+          ? findSessionForAgent(agentGroupId, messagingGroupId, lookupThreadId, sessionMode)
+          : undefined;
+      }
       const existing = await findSessionByAgentGroup(agentGroupId);
-      if (existing) {
-        // A session kept without a chat (its chat was deleted) takes the chat that
-        // resumes it; cards and questions route only to the bound chat.
-        if (messagingGroupId && !existing.messaging_group_id) {
-          if (await bindUnboundSession(existing.id, messagingGroupId)) {
-            try {
-              await writeSessionRouting(agentGroupId, existing.id);
-            } catch (err) {
-              // Unbound again, so the next message that resumes it retries the routing.
-              await unbindSession(existing.id, messagingGroupId);
-              throw err;
-            }
-            existing.messaging_group_id = messagingGroupId;
-          }
-        }
-        return { session: existing, created: false };
+      if (!existing || !messagingGroupId || existing.messaging_group_id) return existing;
+      if (!(await bindUnboundSession(existing.id, messagingGroupId))) return findSessionByAgentGroup(agentGroupId);
+      try {
+        await writeSessionRouting(agentGroupId, existing.id);
+      } catch (err) {
+        // Let the next resume retry the projection.
+        await unbindSession(existing.id, messagingGroupId);
+        throw err;
       }
-    } else if (messagingGroupId) {
-      const lookupThreadId = sessionMode === 'shared' ? null : threadId;
-      // Scope lookup by agent_group_id so fan-out to multiple agents in the
-      // same chat doesn't accidentally deliver to the wrong agent's session.
-      const existing = await findSessionForAgent(agentGroupId, messagingGroupId, lookupThreadId);
-      if (existing) {
-        return { session: existing, created: false };
-      }
-    }
+      return { ...existing, messaging_group_id: messagingGroupId };
+    };
+    const existing = await findExisting();
+    if (existing) return { session: existing, created: false };
 
     const id = generateId();
-    const lookupThreadId = sessionMode === 'per-thread' ? threadId : null;
     const session: Session = {
       id,
       agent_group_id: agentGroupId,
       messaging_group_id: messagingGroupId,
       thread_id: lookupThreadId,
+      session_mode: sessionMode,
       agent_provider: null,
       status: 'active',
       container_status: 'stopped',
@@ -234,17 +229,12 @@ export async function resolveSession(
       await createSession(session);
     } catch (error) {
       if (!isUniqueViolation(error)) throw error;
-      const existing =
-        sessionMode === 'agent-shared'
-          ? await findSessionByAgentGroup(agentGroupId)
-          : messagingGroupId
-            ? await findSessionForAgent(agentGroupId, messagingGroupId, lookupThreadId)
-            : undefined;
-      if (!existing) throw error;
-      return { session: existing, created: false };
+      const raced = await findExisting();
+      if (!raced) throw error;
+      return { session: raced, created: false };
     }
     initSessionFolder(agentGroupId, id);
-    await carryForwardRecentPendingChatRows(agentGroupId, messagingGroupId, lookupThreadId, id);
+    await carryForwardRecentPendingChatRows(agentGroupId, messagingGroupId, lookupThreadId, id, sessionMode);
     log.info('Session created', { id, agentGroupId, messagingGroupId, threadId: lookupThreadId, sessionMode });
 
     return { session, created: true };
@@ -268,6 +258,7 @@ export async function resolveTaskSession(
       agent_group_id: agentGroupId,
       messaging_group_id: null,
       thread_id: threadId,
+      session_mode: null,
       agent_provider: null,
       status: 'active',
       container_status: 'stopped',

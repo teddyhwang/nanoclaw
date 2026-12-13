@@ -74,6 +74,7 @@ function session(
     id,
     agent_group_id: agentGroupId,
     messaging_group_id: mgId,
+    session_mode: mgId !== null ? 'per-thread' : threadId === null ? 'agent-shared' : null,
     thread_id: threadId,
     agent_provider: null,
     status,
@@ -287,6 +288,27 @@ describe('selectHotSessions (bounded audience)', () => {
 describe('fanInboundMessage', () => {
   beforeEach(setupFanFixtures);
   afterEach(teardownFanFixtures);
+
+  it('does not echo to or from another mode or an unmarked session in the same chat', async () => {
+    const send = (source: Session) =>
+      fanInboundMessage({
+        session: source,
+        mg: DM_MG,
+        messageId: source.id,
+        kind: 'chat',
+        channelType: 'slack',
+        content: chatContent('note'),
+        timestamp: NOW,
+      });
+    await updateSession('s-a2a', { status: 'closed' });
+    for (const mode of ['shared', 'agent-shared', null] as const) {
+      const other = { ...SRC_DM, id: `other-${mode}`, session_mode: mode };
+      await addSession(other);
+      expect(await send(other)).toBe(0);
+    }
+    expect(await send(SRC_DM)).toBe(1);
+    expect(readEchoRows(DM_SIBLING.id)).toHaveLength(1);
+  });
 
   it('fans a DM trigger into same-mg sibling threads ONLY — never rooms, other DMs, or task sessions', async () => {
     const written = await fanInboundMessage({

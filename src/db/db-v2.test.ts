@@ -394,6 +394,7 @@ describe('sessions', () => {
   });
 
   const sess = () => ({
+    session_mode: 'shared' as const,
     id: 'sess-1',
     agent_group_id: 'ag-1',
     messaging_group_id: 'mg-1',
@@ -420,7 +421,7 @@ describe('sessions', () => {
   });
 
   it('should find by messaging group + thread', async () => {
-    await createSession({ ...sess(), thread_id: 'thread-1' });
+    await createSession({ ...sess(), session_mode: 'per-thread', thread_id: 'thread-1' });
     expect(await findSession('mg-1', 'thread-1')).toBeDefined();
     expect(await findSession('mg-1', 'thread-2')).toBeUndefined();
     expect(await findSession('mg-1', null)).toBeUndefined();
@@ -433,13 +434,19 @@ describe('sessions', () => {
 
   it('should list by agent group', async () => {
     await createSession(sess());
-    await createSession({ ...sess(), id: 'sess-2', thread_id: 'thread-1' });
+    await createSession({ ...sess(), id: 'sess-2', session_mode: 'per-thread', thread_id: 'thread-1' });
     expect(await getSessionsByAgentGroup('ag-1')).toHaveLength(2);
   });
 
   it('should list active sessions', async () => {
     await createSession(sess());
-    await createSession({ ...sess(), id: 'sess-closed', status: 'closed', thread_id: 'thread-x' });
+    await createSession({
+      ...sess(),
+      id: 'sess-closed',
+      status: 'closed',
+      session_mode: 'per-thread',
+      thread_id: 'thread-x',
+    });
     expect(await getActiveSessions()).toHaveLength(1);
   });
 
@@ -457,8 +464,20 @@ describe('sessions', () => {
   });
 
   it('closed-session lookup respects thread scoping', async () => {
-    await createSession({ ...sess(), id: 'sess-thread-a', status: 'closed', thread_id: 'thread-a' });
-    await createSession({ ...sess(), id: 'sess-thread-b', status: 'closed', thread_id: 'thread-b' });
+    await createSession({
+      ...sess(),
+      id: 'sess-thread-a',
+      status: 'closed',
+      session_mode: 'per-thread',
+      thread_id: 'thread-a',
+    });
+    await createSession({
+      ...sess(),
+      id: 'sess-thread-b',
+      status: 'closed',
+      session_mode: 'per-thread',
+      thread_id: 'thread-b',
+    });
     expect((await findMostRecentClosedSessionForAgent('ag-1', 'mg-1', 'thread-a'))!.id).toBe('sess-thread-a');
     expect((await findMostRecentClosedSessionForAgent('ag-1', 'mg-1', 'thread-b'))!.id).toBe('sess-thread-b');
     expect(await findMostRecentClosedSessionForAgent('ag-1', 'mg-1', null)).toBeUndefined();

@@ -477,10 +477,12 @@ export async function routeInbound(event: InboundEvent): Promise<void> {
       supportsThreads,
     );
     const effectiveThreadId = threadsEnabled ? event.threadId : null;
+    const effectiveSessionMode =
+      threadsEnabled && agent.session_mode !== 'agent-shared' && mg.is_group !== 0 ? 'per-thread' : agent.session_mode;
 
     const isReplyToBotOutbound =
       !isBotLoopback && replyToMessageId
-        ? await isReplyToOurBot(agent.agent_group_id, mg.id, effectiveThreadId, replyToMessageId)
+        ? await isReplyToOurBot(agent.agent_group_id, mg.id, effectiveThreadId, effectiveSessionMode, replyToMessageId)
         : false;
     const isReplyToBot = !isBotLoopback && (isReplyToBotOutbound || replyBotInChain);
     const isReaction = event.message.kind === 'reaction';
@@ -524,7 +526,7 @@ export async function routeInbound(event: InboundEvent): Promise<void> {
         mg,
         event,
         userId,
-        threadsEnabled,
+        effectiveSessionMode,
         effectiveThreadId,
         true,
         isReplyToBotOutbound,
@@ -571,7 +573,7 @@ export async function routeInbound(event: InboundEvent): Promise<void> {
         mg,
         event,
         userId,
-        threadsEnabled,
+        effectiveSessionMode,
         effectiveThreadId,
         false,
         isReplyToBotOutbound,
@@ -631,21 +633,18 @@ async function isReplyToOurBot(
   agentGroupId: string,
   messagingGroupId: string,
   threadId: string | null,
+  mode: MessagingGroupAgent['session_mode'],
   platformMessageId: string,
 ): Promise<boolean> {
-  const sessions: Array<{ id: string }> = [];
-  const active = await findSessionForAgent(agentGroupId, messagingGroupId, threadId);
-  if (active) sessions.push(active);
+  const lookupThread = mode === 'per-thread' ? threadId : null;
+  const active =
+    mode === 'agent-shared'
+      ? await findSessionByAgentGroup(agentGroupId)
+      : await findSessionForAgent(agentGroupId, messagingGroupId, lookupThread, mode);
+  const closed = await findMostRecentClosedSessionForAgent(agentGroupId, messagingGroupId, lookupThread, mode);
 
-  const activeAgentShared = await findSessionByAgentGroup(agentGroupId);
-  if (activeAgentShared && !sessions.some((session) => session.id === activeAgentShared.id)) {
-    sessions.push(activeAgentShared);
-  }
-
-  const closed = await findMostRecentClosedSessionForAgent(agentGroupId, messagingGroupId, threadId);
-  if (closed && !sessions.some((session) => session.id === closed.id)) sessions.push(closed);
-
-  for (const session of sessions) {
+  for (const session of [active, closed]) {
+    if (!session) continue;
     try {
       const delivered = await withExistingMailboxSession(agentGroupId, session.id, (mailbox) =>
         mailbox.wasDeliveredByBot(platformMessageId),
@@ -686,16 +685,11 @@ async function deliverToAgent(
   mg: MessagingGroup,
   event: InboundEvent,
   userId: string | null,
-  threadsEnabled: boolean,
+  effectiveSessionMode: MessagingGroupAgent['session_mode'],
   effectiveThreadId: string | null,
   wake: boolean,
   isReplyToOwnOutbound: boolean,
 ): Promise<void> {
-  let effectiveSessionMode = agent.session_mode;
-  if (threadsEnabled && effectiveSessionMode !== 'agent-shared' && mg.is_group !== 0) {
-    effectiveSessionMode = 'per-thread';
-  }
-
   // The inbound row's (channel_type, platform_id, thread_id) is the address
   // the agent's reply will be delivered to. Normally it mirrors the source
   // (stamped from the event, with the wiring's thread policy applied). When

@@ -220,6 +220,7 @@ describe('writeSessionMessage re-provisions a deleted session folder', () => {
       id: SESS,
       agent_group_id: AG,
       messaging_group_id: null,
+      session_mode: 'agent-shared',
       thread_id: null,
       agent_provider: null,
       status: 'active',

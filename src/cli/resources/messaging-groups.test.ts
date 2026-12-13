@@ -139,6 +139,7 @@ describe('messaging-groups CLI delete cascades dependent rows', () => {
       agent_group_id: AG,
       messaging_group_id: mgId,
       thread_id: null,
+      session_mode: 'shared',
       agent_provider: null,
       status: 'active',
       container_status: 'stopped',
@@ -332,12 +333,13 @@ describe('messaging-groups CLI delete cascades dependent rows', () => {
       );
     }
 
-    async function session(id: string, threadId: string | null, createdAt: string): Promise<void> {
+    async function session(id: string, mode: 'shared' | 'agent-shared' | null, createdAt: string): Promise<void> {
       await createSession({
         id,
         agent_group_id: SHARED_AG,
         messaging_group_id: MG,
-        thread_id: threadId,
+        thread_id: null,
+        session_mode: mode,
         agent_provider: null,
         status: 'active',
         container_status: 'stopped',
@@ -377,7 +379,7 @@ describe('messaging-groups CLI delete cascades dependent rows', () => {
       await wire(MG, 'agent-shared');
       await wire(OTHER, 'agent-shared');
       // Started in MG, so it carries MG's id while serving OTHER too.
-      await session(SHARED, null, now());
+      await session(SHARED, 'agent-shared', now());
       for (const [questionId, channelType, mgId] of [
         ['q-in-mg', 'telegram', MG],
         ['q-in-other', 'discord', OTHER],
@@ -424,7 +426,7 @@ describe('messaging-groups CLI delete cascades dependent rows', () => {
 
     it('keeps it with no chat when this was the only agent-shared chat; agent-to-agent still reuses it', async () => {
       await wire(MG, 'agent-shared');
-      await session(SHARED, null, now());
+      await session(SHARED, 'agent-shared', now());
 
       const data = await deleteMg();
 
@@ -438,8 +440,8 @@ describe('messaging-groups CLI delete cascades dependent rows', () => {
     it("keeps the session reuse picks even when this chat's own wiring is not agent-shared", async () => {
       await wire(MG, 'shared');
       await wire(OTHER, 'agent-shared');
-      await session('sess-older', null, '2026-01-01T00:00:00.000Z');
-      await session(SHARED, 'thread-1', '2026-01-02T00:00:00.000Z');
+      await session('sess-dedicated', 'shared', '2026-01-02T00:00:00.000Z');
+      await session(SHARED, 'agent-shared', '2026-01-01T00:00:00.000Z');
       expect((await resolveSession(SHARED_AG, OTHER, null, 'agent-shared')).session.id).toBe(SHARED);
 
       const data = await deleteMg();
@@ -449,7 +451,7 @@ describe('messaging-groups CLI delete cascades dependent rows', () => {
         messaging_group_id: OTHER,
         thread_id: null,
       });
-      expect(await count("SELECT COUNT(*) AS c FROM sessions WHERE id = 'sess-older'")).toBe(0);
+      expect(await count("SELECT COUNT(*) AS c FROM sessions WHERE id = 'sess-dedicated'")).toBe(0);
     });
 
     it('moves it to a chat the bot is still in before an older detached one', async () => {
@@ -462,7 +464,7 @@ describe('messaging-groups CLI delete cascades dependent rows', () => {
       await wire(MG, 'agent-shared');
       await wire(OTHER, 'agent-shared');
       await wire('mg-third', 'agent-shared');
-      await session(SHARED, null, now());
+      await session(SHARED, 'agent-shared', now());
 
       const data = await deleteMg();
 
@@ -504,7 +506,7 @@ describe('messaging-groups CLI delete cascades dependent rows', () => {
 
     it('keeps a session a peer agent still replies to, without its chat, under an ordinary wiring', async () => {
       await wire(MG, 'shared');
-      await session(SHARED, null, now());
+      await session(SHARED, 'shared', now());
       sendToPeer(SHARED);
 
       const data = await deleteMg();
@@ -548,7 +550,7 @@ describe('messaging-groups CLI delete cascades dependent rows', () => {
 
     it('keeps a session that receives a peer message after the peer scan read it', async () => {
       await wire(MG, 'shared');
-      await session(SHARED, null, now());
+      await session(SHARED, 'shared', now());
       initSessionFolder(SHARED_AG, SHARED);
       const probe = afterScanOfShared(deliverPeerMessage);
 
@@ -561,7 +563,7 @@ describe('messaging-groups CLI delete cascades dependent rows', () => {
 
     it('keeps it when that write is stamped by a host whose clock runs behind', async () => {
       await wire(MG, 'shared');
-      await session(SHARED, null, now());
+      await session(SHARED, 'shared', now());
       initSessionFolder(SHARED_AG, SHARED);
       const probe = afterScanOfShared(async () => {
         receiveFromPeer(SHARED);
@@ -578,7 +580,7 @@ describe('messaging-groups CLI delete cascades dependent rows', () => {
       vi.useFakeTimers({ toFake: ['Date'] });
       vi.setSystemTime(new Date('2026-10-20T12:00:00.000Z'));
       await wire(MG, 'shared');
-      await session(SHARED, null, now());
+      await session(SHARED, 'shared', now());
       initSessionFolder(SHARED_AG, SHARED);
       await getDb().run('UPDATE sessions SET last_active = ? WHERE id = ?', now(), SHARED);
       const probe = afterScanOfShared(deliverPeerMessage);
@@ -591,7 +593,7 @@ describe('messaging-groups CLI delete cascades dependent rows', () => {
 
     it('keeps a session holding a peer assignment it has not answered yet', async () => {
       await wire(MG, 'shared');
-      await session(SHARED, null, now());
+      await session(SHARED, 'shared', now());
       receiveFromPeer(SHARED);
 
       const data = await deleteMg();
@@ -602,7 +604,7 @@ describe('messaging-groups CLI delete cascades dependent rows', () => {
 
     it('does not keep a session whose only agent message went to its own agent', async () => {
       await wire(MG, 'shared');
-      await session(SHARED, null, now());
+      await session(SHARED, 'shared', now());
       sendToPeer(SHARED, SHARED_AG);
 
       const data = await deleteMg();
@@ -614,8 +616,8 @@ describe('messaging-groups CLI delete cascades dependent rows', () => {
     it('keeps an older session with a peer conversation next to the one agent-shared chats reuse', async () => {
       await wire(MG, 'agent-shared');
       await wire(OTHER, 'agent-shared');
-      await session('sess-peer', null, '2026-01-01T00:00:00.000Z');
-      await session(SHARED, null, '2026-01-02T00:00:00.000Z');
+      await session('sess-peer', 'shared', '2026-01-01T00:00:00.000Z');
+      await session(SHARED, 'agent-shared', '2026-01-02T00:00:00.000Z');
       sendToPeer('sess-peer');
 
       const data = await deleteMg();
@@ -631,7 +633,7 @@ describe('messaging-groups CLI delete cascades dependent rows', () => {
 
     it('binds a kept session with no chat to the next agent-shared chat that resumes it', async () => {
       await wire(MG, 'agent-shared');
-      await session(SHARED, null, now());
+      await session(SHARED, 'agent-shared', now());
       initSessionFolder(SHARED_AG, SHARED);
       await deleteMg();
       await getDb().run(
@@ -653,7 +655,7 @@ describe('messaging-groups CLI delete cascades dependent rows', () => {
 
     it('leaves the session unbound when its routing cannot be written, so the next resume retries', async () => {
       await wire(MG, 'agent-shared');
-      await session(SHARED, null, now());
+      await session(SHARED, 'agent-shared', now());
       initSessionFolder(SHARED_AG, SHARED);
       await deleteMg();
       await getDb().run(
@@ -677,8 +679,24 @@ describe('messaging-groups CLI delete cascades dependent rows', () => {
       expect(routingOf(SHARED)).toEqual({ channel_type: 'slack', platform_id: 'mg-new-platform' });
     });
 
+    it('refuses to delete or move a session of unknown scope', async () => {
+      await wire(MG, 'agent-shared');
+      await session(SHARED, null, now());
+      const resp = await dispatch(
+        { id: 'delete-legacy', command: 'messaging-groups-delete', args: { id: MG } },
+        { caller: 'host' },
+      );
+      expect(resp.ok).toBe(false);
+      expect(await getDb().get('SELECT messaging_group_id, session_mode FROM sessions WHERE id = ?', SHARED)).toEqual({
+        messaging_group_id: MG,
+        session_mode: null,
+      });
+    });
+
     it('undoes a bind only while the session still has that chat', async () => {
-      await getDb().run("UPDATE sessions SET messaging_group_id = NULL WHERE id = 'sess-target'");
+      await getDb().run(
+        "UPDATE sessions SET messaging_group_id = NULL, session_mode = 'agent-shared' WHERE id = 'sess-target'",
+      );
       expect(await bindUnboundSession('sess-target', MG)).toBe(true);
       expect(await bindUnboundSession('sess-target', OTHER)).toBe(false);
       await getDb().run("UPDATE sessions SET messaging_group_id = ? WHERE id = 'sess-target'", OTHER);

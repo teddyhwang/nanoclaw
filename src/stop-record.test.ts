@@ -165,7 +165,7 @@ describe('2. no replay even when recording the stop fails', () => {
     // Carry-forward into a new session never copies it.
     await updateSession(session.id, { status: 'closed' });
     const next = (await resolveSession('ag-1', 'mg-1', null, 'shared')).session;
-    await _carryForwardRecentPendingChatRowsForTesting('ag-1', 'mg-1', null, next.id);
+    await _carryForwardRecentPendingChatRowsForTesting('ag-1', 'mg-1', null, next.id, 'shared');
     expect(statusOf(next.id, 'stopped')).toBeUndefined();
     // Before any runner starts, the settle completes it; nothing is owed.
     expect(await settlePendingCompletions('ag-1', session.id)).toBe(true);
