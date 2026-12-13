@@ -1,4 +1,4 @@
-import { bindIdentityTurn, extendIdentityTurn } from './turn-identity.js';
+import { bindIdentityTurn, extendIdentityTurn, hasCommandReceipt } from './turn-identity.js';
 import {
   confirmationGatePaused,
   isAwaitingSensitiveConfirmation,
@@ -815,14 +815,23 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       }
       const addressed = isAddressedTurn(batch, assistantName);
 
-      // Command handling: the host router gates filtered and unauthorized
-      // admin commands before they reach the container. The only command
-      // the runner handles directly is /clear (session reset).
+      // Host-bound deployments also require an exact, current receipt for
+      // both runner commands and native provider admin commands.
       const normalMessages: MessageInRow[] = [];
       const commandIds: string[] = [];
 
       for (const msg of batch) {
-        if ((msg.kind === 'chat' || msg.kind === 'chat-sdk') && isClearCommand(msg)) {
+        const chat = msg.kind === 'chat' || msg.kind === 'chat-sdk';
+        const command = chat ? categorizeMessage(msg, config.providerName) : undefined;
+        if (
+          command?.category === 'admin' &&
+          !hasCommandReceipt(msg, command.senderId, () => getConfig().agentGroupId)
+        ) {
+          log('Ignoring admin command without a matching host receipt');
+          commandIds.push(msg.id);
+          continue;
+        }
+        if (command?.category === 'admin' && isClearCommand(msg)) {
           log('Clearing session (resetting continuation)');
           continuation = undefined;
           clearContinuation(config.providerName);
@@ -841,7 +850,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         }
         // isSessionEcho guard: a copied "/upload-trace" from another session is
         // ambient context, never a runner command (isClearCommand self-guards).
-        if ((msg.kind === 'chat' || msg.kind === 'chat-sdk') && !isSessionEcho(msg) && isUploadTraceCommand(msg)) {
+        if (command?.category === 'admin' && !isSessionEcho(msg) && isUploadTraceCommand(msg)) {
           log('Uploading session trace to Hugging Face');
           await writeMessageOut({
             id: generateId(),
@@ -1263,6 +1272,8 @@ function formatMessagesWithCommands(
   for (const msg of messages) {
     if (nativeSlashCommands && (msg.kind === 'chat' || msg.kind === 'chat-sdk')) {
       const cmdInfo = categorizeMessage(msg, providerName);
+      if (cmdInfo.category === 'admin' && !hasCommandReceipt(msg, cmdInfo.senderId, () => getConfig().agentGroupId))
+        continue;
       if (cmdInfo.category === 'passthrough' || cmdInfo.category === 'admin') {
         // Flush normal batch first
         if (normalBatch.length > 0) {

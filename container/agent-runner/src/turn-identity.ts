@@ -1,11 +1,28 @@
 import fs from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import type { MessageInRow } from './db/messages-in.js';
 
 import { writeMessageOut } from './db/messages-out.js';
 
+interface CommandReceipt {
+  agentGroupId: string;
+  messageId: string;
+  userId: string;
+  channelType: string;
+  platformId: string;
+  threadId: string | null;
+  contentHash: string;
+}
+
 interface BindingDeps {
   file?: string;
-  read(): { turnId?: string | null; followupRequestId?: string; followupAccepted?: boolean } | null;
+  read(): {
+    commandReceipts?: CommandReceipt[];
+    admissionId?: string;
+    turnId?: string | null;
+    followupRequestId?: string;
+    followupAccepted?: boolean;
+  } | null;
   send(action: string, turnId: string, triggerIds?: string[], requestId?: string): Promise<void>;
   wait(): Promise<void>;
 }
@@ -32,6 +49,58 @@ function defaults(): BindingDeps {
 }
 
 let activeBinding: { turnId: string; deps: BindingDeps } | null = null;
+/** Only the authenticated host publishes this read-only turn document.
+ * An ordinary identity, prior turn or follow-up is not command authority. */
+export function hasCommandReceipt(
+  row: Pick<
+    MessageInRow,
+    'id' | 'content' | 'kind' | 'trigger' | 'channel_type' | 'platform_id' | 'thread_id' | 'source_session_id'
+  >,
+  userId: string | null,
+  group: () => string,
+): boolean {
+  const binding = activeBinding;
+  // Standalone upstream deployments have no Optimus identity protocol.
+  if (!binding) return !process.env.OPTIMUS_TURN_IDENTITY_FILE;
+  if (
+    !userId ||
+    !row.id ||
+    row.trigger !== 1 ||
+    row.source_session_id != null ||
+    (row.kind !== 'chat' && row.kind !== 'chat-sdk') ||
+    !row.channel_type ||
+    !row.platform_id
+  )
+    return false;
+  try {
+    const ack = binding.deps.read();
+    if (
+      !ack ||
+      ack.turnId !== binding.turnId ||
+      !ack.admissionId ||
+      ack.followupRequestId ||
+      !Array.isArray(ack.commandReceipts) ||
+      ack.commandReceipts.length > 256
+    )
+      return false;
+    const agent = group();
+    const matches = ack.commandReceipts.filter((r) => r.messageId === row.id);
+    const receipt = matches[0];
+    return (
+      !!agent &&
+      matches.length === 1 &&
+      receipt.agentGroupId === agent &&
+      receipt.userId === userId &&
+      receipt.channelType === row.channel_type &&
+      receipt.platformId === row.platform_id &&
+      receipt.threadId === row.thread_id &&
+      receipt.contentHash === createHash('sha256').update(row.content).digest('hex')
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** Same-actor warm inputs require their own host-selected immutable extension
  * before scripts/provider push. An opaque request id is only an ACK reference. */
 export async function extendIdentityTurn(triggerIds: string[]): Promise<boolean> {

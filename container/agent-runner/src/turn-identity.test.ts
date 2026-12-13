@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, expect, it } from 'bun:test';
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 
-import { bindIdentityTurn, extendIdentityTurn } from './turn-identity.js';
+import { bindIdentityTurn, extendIdentityTurn, hasCommandReceipt } from './turn-identity.js';
 import { runPollLoop } from './poll-loop.js';
 import { initTestSessionDb, closeSessionDb, getInboundDb } from './mailbox/sqlite/connection.js';
 import { getUndeliveredMessages } from './db/messages-out.js';
@@ -19,6 +20,65 @@ afterEach(() => {
   closeSessionDb();
   fs.rmSync(root, { recursive: true, force: true });
 });
+it('requires a receipt for the exact current human row, actor, group and route', async () => {
+  const row = {
+    id: 'm1',
+    trigger: 1,
+    kind: 'chat' as const,
+    content: 'synthetic',
+    source_session_id: null,
+    channel_type: 'test',
+    platform_id: 'chat',
+    thread_id: null,
+  };
+  const proof = {
+    agentGroupId: 'group',
+    messageId: 'm1',
+    userId: 'test:owner',
+    channelType: 'test',
+    platformId: 'chat',
+    threadId: null,
+    contentHash: createHash('sha256').update(row.content).digest('hex'),
+  };
+  let turnId: string | null = null;
+  let commandReceipts = [proof];
+  process.env.OPTIMUS_TURN_IDENTITY_FILE = 'fixture';
+  const run = () => hasCommandReceipt(row, 'test:owner', () => 'group');
+  expect(run()).toBe(false);
+  const end = await bindIdentityTurn(['m1'], {
+    file: 'fixture',
+    read: () => ({ turnId, admissionId: 'receipt', commandReceipts }),
+    send: async (action, id) => {
+      turnId = action === 'identity_turn_begin' ? id : null;
+    },
+    wait: async () => {},
+  });
+  try {
+    expect(run()).toBe(true);
+    for (const delta of [
+      { id: 'other' },
+      { content: 'different' },
+      { trigger: 0 },
+      { platform_id: 'other' },
+      { source_session_id: 'peer' },
+      { thread_id: 'other' },
+    ])
+      expect(hasCommandReceipt({ ...row, ...delta }, 'test:owner', () => 'group')).toBe(false);
+    expect(hasCommandReceipt(row, 'test:other', () => 'group')).toBe(false);
+    expect(hasCommandReceipt(row, 'test:owner', () => 'other')).toBe(false);
+    commandReceipts = [proof, proof];
+    expect(run()).toBe(false);
+    commandReceipts = [];
+    expect(run()).toBe(false);
+    commandReceipts = [proof];
+    turnId = 'different';
+    expect(run()).toBe(false);
+  } finally {
+    await end();
+  }
+  expect(run()).toBe(false);
+});
+
 it('does not start a turn without a host acknowledgement', async () => {
   let sent = false;
   await expect(
