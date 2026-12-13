@@ -12,9 +12,8 @@
  * groups allow, everything else (including unknown config, fail-closed)
  * holds for admin approval. On approve the continuation re-enters the
  * wrapped action with the approval row as its grant and `createAgent` runs.
- * `performCreateAgent` is the module-private body for a plain create; a
- * request with a `template` ref is stamped from that template instead, under
- * the same authorization (the grant is bound to the ref, ./guard.ts).
+ * `performCreateAgent` only creates plain agents. A template ref is not an
+ * immutable manifest and cannot authorize a stamp.
  */
 import { quoteForCard } from '../../card-text.js';
 import { cardQuestionTooLong } from '../../channels/ask-question.js';
@@ -27,9 +26,6 @@ import { assertValidGroupFolder, newGroupFolder } from '../../group-folder.js';
 import { initGroupFilesystem } from '../../group-init.js';
 import { log } from '../../log.js';
 import { writeSessionMessage } from '../../session-manager.js';
-import { createAgentFromTemplate, templateFolder } from '../../templates/create-agent.js';
-import { isValidTemplateRef } from '../../templates/local-dir.js';
-import { ensureTemplateLocal, hasLocalTemplate } from '../../templates/library.js';
 import type { AgentGroup, Session } from '../../types.js';
 import { requestApproval } from '../approvals/index.js';
 import { createDestination, getDestinationByName, normalizeName } from './db/agent-destinations.js';
@@ -49,9 +45,11 @@ async function notifyAgent(session: Session, text: string): Promise<void> {
   if (fresh) await requestWake(fresh, 'agent-created');
 }
 
-function templateRef(content: Record<string, unknown>): string | undefined {
-  return typeof content.template === 'string' && content.template ? content.template : undefined;
-}
+// The stamper reopens a mutable directory by ref, including plugin files
+// outside the manifest. Neither a local existence check nor a caller-supplied
+// digest pins those bytes. Refuse even old grants until the stamper can consume
+// the very same validated, immutable snapshot that was previewed.
+const TEMPLATE_REFUSAL = 'create_agent failed: cannot verify an immutable template version. Nothing was created.';
 
 const MAX_NAME_BYTES = 128;
 const MAX_INSTRUCTIONS_BYTES = 1024;
@@ -82,22 +80,20 @@ export async function validateCreateAgent(content: Record<string, unknown>, sess
     );
     return false;
   }
-  if (content.instructions != null && typeof content.instructions !== 'string') {
-    await notifyAgent(session, 'create_agent failed: instructions must be text.');
+  // UTF-8 staging would silently replace an unpaired surrogate after approval.
+  if (
+    content.instructions != null &&
+    (typeof content.instructions !== 'string' || /\p{Cs}/u.test(content.instructions))
+  ) {
+    await notifyAgent(session, 'create_agent failed: instructions must be valid Unicode text.');
     return false;
   }
   if (!name) {
     await notifyAgent(session, 'create_agent failed: name is required.');
     return false;
   }
-  if (
-    content.template !== undefined &&
-    !(typeof content.template === 'string' && isValidTemplateRef(content.template))
-  ) {
-    await notifyAgent(
-      session,
-      `create_agent failed: "${String(content.template)}" is not a template ref. Refs look like "sales/sdr"; list them with \`ncl templates list\`.`,
-    );
+  if (content.template !== undefined) {
+    await notifyAgent(session, TEMPLATE_REFUSAL);
     return false;
   }
   if (!(await getAgentGroup(session.agent_group_id))) {
@@ -137,25 +133,23 @@ async function folderFor(
 }
 
 /**
- * The payload every create_agent hold stores. The approved replay runs with it
- * as its content, so it must carry the template; a templated hold stores no
- * instructions because the template replaces them. Wrappers (slack-agent-flow)
- * add their own fields on top.
+ * The guard compares both fields on replay. Never project a template onto a
+ * plain create, even for wrappers that construct their own hold.
  */
 export function createAgentHoldPayload(content: Record<string, unknown>) {
   const name = typeof content.name === 'string' ? content.name : '';
-  const template = templateRef(content);
-  if (template) return { name, instructions: null, template };
+  if (content.template !== undefined) throw new Error(TEMPLATE_REFUSAL);
   // The persona reader trims both ends and treats blank text as absent.
-  return { name, instructions: typeof content.instructions === 'string' ? content.instructions.trim() || null : null };
+  return Object.freeze({
+    name,
+    instructions: typeof content.instructions === 'string' ? content.instructions.trim() || null : null,
+  });
 }
 
-/** The approval card's template sentence: which template, and whether approving downloads it. */
+/** Shared with wrapper cards: never abbreviate the standing instructions. */
 export function templateApprovalNote(content: Record<string, unknown>): string {
-  const template = templateRef(content);
-  if (!template) return '';
-  const source = hasLocalTemplate(template) ? 'already on this machine' : 'downloaded from the public template library';
-  return ` It will be built from the template "${template}" (${source}).`;
+  const { instructions } = createAgentHoldPayload(content);
+  return ` Instructions: ${instructions ? quoteForCard(instructions) : '(none)'}.`;
 }
 
 const MAX_GROUP_HOLDS = 4;
@@ -170,13 +164,12 @@ const sending = new Map<string, Map<string, string>>();
 
 /** Guard hold: card the requesting group's admin chain. */
 export async function requestCreateAgentHold(content: Record<string, unknown>, session: Session): Promise<void> {
+  if (content.template !== undefined) return notifyAgent(session, TEMPLATE_REFUSAL);
+  const payload = createAgentHoldPayload(content);
   const sourceGroup = await getAgentGroup(session.agent_group_id);
   if (!sourceGroup) return;
-  const payload = createAgentHoldPayload(content);
   const name = quoteForCard(payload.name);
-  const detail =
-    templateApprovalNote(payload) ||
-    ` Instructions: ${payload.instructions ? quoteForCard(payload.instructions) : '(none)'}.`;
+  const detail = templateApprovalNote(payload);
   const title = `Create agent: ${name}`;
   const question = `Agent ${quoteForCard(sourceGroup.name)} wants to create a new sub-agent ${name} (a new agent group with its own workspace and container).${detail} Approve?`;
   const tooLong = cardQuestionTooLong(title, question);
@@ -206,7 +199,12 @@ export async function requestCreateAgentHold(content: Record<string, unknown>, s
       MAX_GROUP_HOLDS,
     );
     // Ignore delivery metadata when matching a retry against a stored hold.
-    if (pending.some((row) => JSON.stringify(createAgentHoldPayload(JSON.parse(row.payload))) === key))
+    if (
+      pending.some((row) => {
+        const stored = JSON.parse(row.payload);
+        return stored.template === undefined && JSON.stringify(createAgentHoldPayload(stored)) === key;
+      })
+    )
       return duplicate();
     if (
       pending.length + groupCount >= MAX_GROUP_HOLDS ||
@@ -237,7 +235,8 @@ export async function createAgent(
   session: Session,
   options?: CreateAgentOptions,
 ): Promise<void> {
-  const { name, instructions, template } = createAgentHoldPayload(content);
+  if (content.template !== undefined) return notifyAgent(session, TEMPLATE_REFUSAL);
+  const { name, instructions } = createAgentHoldPayload(content);
   const sourceGroup = await getAgentGroup(session.agent_group_id);
   if (!name || !sourceGroup) return; // precheck already answered the requester
 
@@ -256,69 +255,7 @@ export async function createAgent(
   // later with `ncl groups config update --provider`.
   const parentProvider = (await getContainerConfig(sourceGroup.id))?.provider ?? 'claude';
 
-  if (template) {
-    await createFromTemplate(template, name, localName, parentProvider, session, sourceGroup, notify, options);
-  } else {
-    await performCreateAgent(name, localName, instructions, parentProvider, session, sourceGroup, notify, options);
-  }
-}
-
-/**
- * Template branch: check the folder, fetch, then stamp. The fetch comes before
- * any DB write, so a failed download leaves nothing behind. Same authorization
- * caveat as performCreateAgent.
- */
-async function createFromTemplate(
-  template: string,
-  name: string,
-  localName: string,
-  parentProvider: string,
-  session: Session,
-  sourceGroup: AgentGroup,
-  notify: (text: string) => Promise<void>,
-  options?: CreateAgentOptions,
-): Promise<void> {
-  // Occupancy is checked here, after authorization, and before the fetch; the stamp checks again.
-  if (!(await folderFor(name, notify, () => templateFolder(name)))) return;
-
-  let fetched: boolean;
-  let commit: string | undefined;
-  try {
-    ({ fetched, commit } = await ensureTemplateLocal(template));
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    await notify(`Cannot create agent "${name}" from template "${template}": ${msg}. Nothing was created.`);
-    log.warn('create_agent template fetch failed', { template, err });
-    return;
-  }
-
-  let stamped: Awaited<ReturnType<typeof createAgentFromTemplate>>;
-  try {
-    stamped = await createAgentFromTemplate(template, { name, provider: parentProvider });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    await notify(`Cannot create agent "${name}": template "${template}" could not be applied: ${msg}.`);
-    log.error('create_agent template stamp failed', { template, err });
-    return;
-  }
-
-  await wireNewAgent(sourceGroup.id, localName, stamped.group.id, session);
-
-  if (!options?.suppressCreatedNotify) {
-    const notices = stamped.report.length > 0 ? `\n${stamped.report.join('\n')}` : '';
-    await notify(
-      `Agent "${localName}" created from template "${template}". You can now message it with send_message({ to: "${localName}", ... }).${notices}`,
-    );
-  }
-  log.info('Agent group created from template', {
-    agentGroupId: stamped.group.id,
-    name,
-    localName,
-    template,
-    fetched,
-    commit,
-    parent: sourceGroup.id,
-  });
+  await performCreateAgent(name, localName, instructions, parentProvider, session, sourceGroup, notify, options);
 }
 
 /**
@@ -366,7 +303,7 @@ async function performCreateAgent(
   log.info('Agent group created', { agentGroupId, name, localName, folder, parent: sourceGroup.id });
 }
 
-/** Wire a new child into its creator's messaging, for both kinds of create. */
+/** Wire a new child into its creator's messaging, after creation. */
 async function wireNewAgent(
   sourceGroupId: string,
   localName: string,

@@ -76,6 +76,13 @@ describe('createAgent — suppressCreatedNotify option', () => {
     expect(notifyTexts()).toHaveLength(0);
   });
 
+  it('a wrapper cannot turn an unsupported template into a plain creation or silence its refusal', async () => {
+    const { createAgentGroup } = await import('../../db/agent-groups.js');
+    await createAgent({ name: 'Scout', template: 'local/one' }, SESSION, { suppressCreatedNotify: true });
+    expect(createAgentGroup).not.toHaveBeenCalled();
+    expect(notifyTexts()).toEqual([expect.stringContaining('immutable template')]);
+  });
+
   it('suppressCreatedNotify does NOT silence the collision error notify', async () => {
     destinations.set('ag-1/scout', { target_type: 'agent', target_id: 'ag-existing' });
 

@@ -102,14 +102,11 @@ vi.mock('../../session-manager.js', () => ({
   resolveSession: vi.fn(),
   sessionDir: vi.fn().mockReturnValue('/tmp/nowhere'),
 }));
-// The template library and stamper have their own tests; here they are the
-// seams the template branch must call in the right order.
+// No create_agent path may fetch or stamp a mutable template.
 vi.mock('../../templates/library.js', () => ({
   ensureTemplateLocal: (...a: unknown[]) => mockEnsureTemplateLocal(...a),
-  hasLocalTemplate: (ref: string) => ref === 'local/one',
 }));
-vi.mock('../../templates/create-agent.js', async (importOriginal) => ({
-  templateFolder: (await importOriginal<typeof import('../../templates/create-agent.js')>()).templateFolder,
+vi.mock('../../templates/create-agent.js', () => ({
   createAgentFromTemplate: (...a: unknown[]) => mockCreateAgentFromTemplate(...a),
 }));
 vi.mock('../../container-runner.js', () => ({
@@ -164,8 +161,6 @@ beforeEach(() => {
   vi.clearAllMocks();
   liveApprovals.clear();
   pendingRows.mockResolvedValue([]);
-  mockEnsureTemplateLocal.mockResolvedValue({ dir: '/tmp/templates/sales/sdr', fetched: true, commit: 'c0ffee' });
-  mockCreateAgentFromTemplate.mockResolvedValue({ group: { id: 'ag-sdr', name: 'SDR', folder: 'sdr' }, report: [] });
 });
 
 function notifyTexts(): string[] {
@@ -223,6 +218,27 @@ describe('create_agent — proposal limits and approval content', () => {
       notify: vi.fn(),
     });
     expect(mockInitGroupFilesystem).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ instructions }));
+  });
+
+  it('rejects instructions that cannot round-trip through UTF-8 staging', async () => {
+    await runCreateAgent({ name: 'Scout', instructions: 'plan\ud800' });
+    expect(mockRequestApproval).not.toHaveBeenCalled();
+    expect(notifyTexts().at(-1)).toContain('Unicode');
+  });
+
+  it('binds the entire instruction tail at the byte limit', async () => {
+    const prefix = 'a'.repeat(1023);
+    await runCreateAgent({ name: 'Scout', instructions: prefix + 'A' });
+    const { payload, question } = mockRequestApproval.mock.calls[0][0];
+    expect(question).toContain(`"${prefix}A"`);
+    await approvalHandlers.get('create_agent')!({
+      session: SESSION,
+      payload: { ...payload, instructions: prefix + 'B' },
+      approval: liveGrant('changed-tail', payload),
+      userId: 'telegram:admin',
+      notify: vi.fn(),
+    });
+    expect(mockCreateAgentGroup).not.toHaveBeenCalled();
   });
 
   it('refuses rather than truncating a card expanded by escaping', async () => {
@@ -420,14 +436,6 @@ describe.each(['global', 'group'])(
 
       expectRefusedWithNothingCreated('global', 'reserved');
     });
-
-    it('a template create with a longer name, before the template is fetched', async () => {
-      const name = 'c'.repeat(70);
-
-      await runCreateAgent({ name, template: 'sales/sdr' });
-
-      expectRefusedWithNothingCreated(name, 'too long: 70 characters, at most 63');
-    });
   },
 );
 
@@ -448,16 +456,12 @@ describe('create_agent — a taken folder is found after authorization', () => {
     });
   }
 
-  // At these lengths the suffix overflows: -2 on a plain create, -<8 hex> on a template one.
-  it.each([
-    ['plain', 62, {}],
-    ['template', 55, { template: 'sales/sdr' }],
-  ])('group scope (%s): a taken and a free name get the same card', async (_kind, length, extra) => {
+  it('group scope: a taken and a free name get the same card', async () => {
     mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
-    const name = 'b'.repeat(length);
-    await runCreateAgent({ name, ...extra });
+    const name = 'b'.repeat(62);
+    await runCreateAgent({ name });
     fs.mkdirSync(path.join(A2A_TEST_ROOT, 'groups', name), { recursive: true });
-    await runCreateAgent({ name, ...extra });
+    await runCreateAgent({ name });
 
     expect(mockRequestApproval).toHaveBeenCalledTimes(2);
     expect(notifyTexts()).toEqual([]);
@@ -476,22 +480,6 @@ describe('create_agent — a taken folder is found after authorization', () => {
     expect(notifyTexts()).toEqual([
       `Cannot create agent "${name}": Invalid group folder "${name}-2" — too long: 64 characters, at most 63 ("${name}" is already taken). Nothing was created.`,
     ]);
-  });
-
-  // The template stamp adds -<8 hex> on a clash, so 54 characters is the most that still fits.
-  it('group scope: the approved replay refuses a template clash before the template is fetched', async () => {
-    mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
-    const name = 'd'.repeat(55);
-    fs.mkdirSync(path.join(A2A_TEST_ROOT, 'groups', name), { recursive: true });
-
-    await runCreateAgent({ name, template: 'sales/sdr' });
-    await approve({ name, instructions: null, template: 'sales/sdr' });
-
-    expect(mockEnsureTemplateLocal).not.toHaveBeenCalled();
-    expect(mockCreateAgentFromTemplate).not.toHaveBeenCalled();
-    expect(notifyTexts().at(-1)).toMatch(
-      new RegExp(`too long: 64 characters, at most 63 \\("${name}" is already taken\\)\\. Nothing was created\\.$`),
-    );
   });
 
   it('global scope: refused at once, saying the name is taken', async () => {
@@ -646,62 +634,34 @@ describe('create_agent — approved replay (grant-carrying re-entry)', () => {
 });
 
 describe('create_agent — from a template', () => {
-  it('global scope: fetches, stamps with the agent name and parent provider, wires, and says which template', async () => {
-    mockGetContainerConfig.mockReturnValue({ cli_scope: 'global', provider: 'codex' });
-
-    await runCreateAgent({ name: 'SDR', instructions: 'ignored', template: 'sales/sdr' });
-
-    expect(mockRequestApproval).not.toHaveBeenCalled();
-    expect(mockEnsureTemplateLocal).toHaveBeenCalledWith('sales/sdr');
-    expect(mockCreateAgentFromTemplate).toHaveBeenCalledWith('sales/sdr', { name: 'SDR', provider: 'codex' });
-    expect(mockEnsureTemplateLocal.mock.invocationCallOrder[0]).toBeLessThan(
-      mockCreateAgentFromTemplate.mock.invocationCallOrder[0],
-    );
-    expect(mockInitGroupFilesystem).not.toHaveBeenCalled();
-    expect(mockWriteDestinations).toHaveBeenCalledWith('ag-1', 'sess-1');
-    expect(notifyTexts().at(-1)).toContain('Agent "sdr" created from template "sales/sdr"');
-  });
-
-  it('a failed download creates nothing and says so', async () => {
-    mockGetContainerConfig.mockReturnValue({ cli_scope: 'global' });
-    mockEnsureTemplateLocal.mockRejectedValue(new Error('Could not clone the template library'));
-
-    await runCreateAgent({ name: 'SDR', template: 'sales/sdr' });
-
-    expect(mockCreateAgentFromTemplate).not.toHaveBeenCalled();
-    expect(mockCreateAgentGroup).not.toHaveBeenCalled();
-    expect(notifyTexts().at(-1)).toContain('Could not clone the template library. Nothing was created.');
-  });
-
-  it('a malformed ref is answered before any approval is asked for', async () => {
-    mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
-
-    await runCreateAgent({ name: 'SDR', template: '../../etc' });
-
+  afterEach(() => {
     expect(mockRequestApproval).not.toHaveBeenCalled();
     expect(mockEnsureTemplateLocal).not.toHaveBeenCalled();
-    expect(notifyTexts().at(-1)).toContain('is not a template ref');
+    expect(mockCreateAgentFromTemplate).not.toHaveBeenCalled();
+    expect(mockCreateAgentGroup).not.toHaveBeenCalled();
+    expect(mockInitGroupFilesystem).not.toHaveBeenCalled();
+    expect(mockWriteDestinations).not.toHaveBeenCalled();
   });
 
-  it('group scope: the hold stores the template, no instructions, and the card says where it comes from', async () => {
-    mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
-
-    await runCreateAgent({ name: 'SDR', instructions: 'ignored', template: 'sales/sdr' });
-    await runCreateAgent({ name: 'Ops', template: 'local/one' });
-
-    expect(mockEnsureTemplateLocal).not.toHaveBeenCalled(); // nothing is downloaded before approval
-    const [library, local] = mockRequestApproval.mock.calls.map((c) => c[0] as Record<string, unknown>);
-    expect(library.payload).toEqual({ name: 'SDR', instructions: null, template: 'sales/sdr' });
-    expect(library.question).toContain('template "sales/sdr" (downloaded from the public template library)');
-    expect(local.question).toContain('template "local/one" (already on this machine)');
+  it.each(['global', 'group'])('refuses unverified templates before authorization (%s)', async (cli_scope) => {
+    mockGetContainerConfig.mockReturnValue({ cli_scope });
+    for (const template of ['local/one', 'sales/sdr', '', null, { ref: 'local/one' }]) {
+      await runCreateAgent({ name: 'Scout', template, instructions: 'help', version: 'a'.repeat(40), manifest: {} });
+      expect(notifyTexts().at(-1)).toContain('immutable template');
+    }
+    expect(mockGetContainerConfig).not.toHaveBeenCalled();
   });
 
-  it('approving the stored hold builds the agent from that template', async () => {
-    mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
-    await runCreateAgent({ name: 'SDR', instructions: 'ignored', template: 'sales/sdr' });
-    // The replay runs with the stored payload, as the approvals response handler does.
-    const stored = (mockRequestApproval.mock.calls[0][0] as { payload: Record<string, unknown> }).payload;
-    const approval = liveGrant('appr-tpl-1', stored);
+  it('does not let wrapper cards silently drop a template', async () => {
+    const { createAgentHoldPayload, templateApprovalNote } = await import('./create-agent.js');
+    const request = { name: 'Scout', template: 'local/one', instructions: 'help' };
+    expect(() => createAgentHoldPayload(request)).toThrow('immutable template');
+    expect(() => templateApprovalNote(request)).toThrow('immutable template');
+  });
+
+  it('refuses an approved legacy ref even after a scope upgrade', async () => {
+    mockGetContainerConfig.mockReturnValue({ cli_scope: 'global' });
+    const approval = liveGrant('appr-tpl-1', { name: 'SDR', template: 'sales/sdr', instructions: null });
 
     await approvalHandlers.get('create_agent')!({
       session: SESSION,
@@ -711,7 +671,7 @@ describe('create_agent — from a template', () => {
       notify: vi.fn(),
     });
 
-    expect(mockCreateAgentFromTemplate).toHaveBeenCalledWith('sales/sdr', { name: 'SDR', provider: 'claude' });
+    expect(notifyTexts().at(-1)).toContain('immutable template');
   });
 
   it('an approval for a plain create never covers a templated request', async () => {
