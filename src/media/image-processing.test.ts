@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fs from 'fs';
-import os from 'os';
-import path from 'path';
+import sharp from 'sharp';
+
+vi.mock('sharp', () => ({ default: vi.fn() }));
 
 // child_process.execFile must be mocked BEFORE the production module loads
 // (it imports execFile at module init via `promisify(execFile)`). vi.hoisted
@@ -10,14 +11,16 @@ const { mockState } = vi.hoisted(() => ({
   mockState: {
     behavior: 'ok' as 'ok' | 'throw',
     outputSize: 50_000 as number | 'omit' | 'empty',
+    width: 640,
     calls: [] as Array<{ args: readonly string[] }>,
   },
 }));
 
 vi.mock('child_process', () => {
   const execFile = (
-    _binary: string,
+    binary: string,
     args: readonly string[],
+    _options: unknown,
     cb: (err: Error | null, out: { stdout: string; stderr: string }) => void,
   ): void => {
     mockState.calls.push({ args });
@@ -25,8 +28,14 @@ vi.mock('child_process', () => {
       cb(new Error('ffmpeg not found'), { stdout: '', stderr: '' });
       return;
     }
-    const yIdx = args.indexOf('-y');
-    const outputPath = yIdx >= 0 ? args[yIdx + 1] : null;
+    if (binary === 'ffprobe') {
+      cb(null, {
+        stdout: JSON.stringify({ streams: [{ codec_type: 'video', width: mockState.width, height: 480 }] }),
+        stderr: '',
+      });
+      return;
+    }
+    const outputPath = args.at(-1);
     if (outputPath && mockState.outputSize !== 'omit') {
       const bytes = mockState.outputSize === 'empty' ? Buffer.alloc(0) : Buffer.alloc(mockState.outputSize, 0x47);
       fs.writeFileSync(outputPath, bytes);
@@ -36,7 +45,25 @@ vi.mock('child_process', () => {
   return { execFile };
 });
 
-import { MAX_ANIMATED_GIF_BYTES, maybeTranscodeAnimated, shouldTranscodeAnimated } from './image-processing.js';
+import { MAX_IMAGE_PIXELS } from './decoder-limits.js';
+import {
+  MAX_ANIMATED_GIF_BYTES,
+  maybeResizeImage,
+  maybeTranscodeAnimated,
+  RESIZE_THRESHOLD_BYTES,
+  shouldTranscodeAnimated,
+} from './image-processing.js';
+
+it('limits sharp before resizing and preserves the original on failure', async () => {
+  const input = Buffer.alloc(RESIZE_THRESHOLD_BYTES + 1);
+  const timeout = vi.fn(() => {
+    throw new Error('resize failed');
+  });
+  vi.mocked(sharp).mockReturnValueOnce({ timeout } as unknown as sharp.Sharp);
+  expect(await maybeResizeImage(input, 'image/png')).toBe(input);
+  expect(sharp).toHaveBeenCalledWith(input, { limitInputPixels: MAX_IMAGE_PIXELS, pages: 1 });
+  expect(timeout).toHaveBeenCalledWith({ seconds: 10 });
+});
 
 describe('shouldTranscodeAnimated', () => {
   it('flags image-classified MP4 animation but preserves real videos', () => {
@@ -71,21 +98,11 @@ describe('maybeTranscodeAnimated', () => {
     mockState.behavior = 'ok';
     mockState.outputSize = 50_000;
     mockState.calls = [];
+    mockState.width = 640;
   });
 
   afterEach(() => {
-    // Wipe any tmp files the production code left behind if its cleanup
-    // branch didn't fire. tmpdir/nanoclaw-anim-* pattern.
-    const tmp = os.tmpdir();
-    for (const entry of fs.readdirSync(tmp)) {
-      if (entry.startsWith('nanoclaw-anim-')) {
-        try {
-          fs.rmSync(path.join(tmp, entry), { force: true });
-        } catch {
-          /* ignore */
-        }
-      }
-    }
+    for (const { args } of mockState.calls) expect(fs.existsSync(args.at(-1)!)).toBe(false);
   });
 
   it('transcodes a video/mp4 buffer to image/gif under budget', async () => {
@@ -94,8 +111,10 @@ describe('maybeTranscodeAnimated', () => {
     expect(result.ok).toBe(true);
     expect(result.mimeType).toBe('image/gif');
     expect(result.buffer?.length).toBe(250_000);
-    expect(mockState.calls).toHaveLength(1);
-    const args = mockState.calls[0].args.join(' ');
+    expect(mockState.calls).toHaveLength(2);
+    const args = mockState.calls[1].args.join(' ');
+    expect(args).toContain('-t 6 -i');
+    expect(args).toContain('-frames:v 90');
     expect(args).toMatch(/palettegen/);
     expect(args).toMatch(/paletteuse/);
     expect(args).toMatch(/-t 6/);
@@ -132,12 +151,9 @@ describe('maybeTranscodeAnimated', () => {
     expect(result.reason).toBe('ffmpeg_failed');
   });
 
-  it('cleans up temp files on success and failure', async () => {
-    mockState.outputSize = 'empty';
-    const before = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('nanoclaw-anim-'));
-    await maybeTranscodeAnimated(Buffer.from('x'), 'image/gif');
-    const after = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('nanoclaw-anim-'));
-    // No tmp files leak — count is unchanged regardless of outcome.
-    expect(after.length).toBe(before.length);
+  it('rejects oversized dimensions before invoking the palette filter', async () => {
+    mockState.width = 50000;
+    expect((await maybeTranscodeAnimated(Buffer.from('x'), 'image/gif')).ok).toBe(false);
+    expect(mockState.calls).toHaveLength(1);
   });
 });

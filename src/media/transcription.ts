@@ -6,8 +6,14 @@
  * GEMINI_API_KEY, OPENAI_API_KEY. Backend selection via
  * VOICE_TRANSCRIPTION_BACKEND (gemini|openai), default gemini.
  */
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+
 import { readEnvFile } from '../env.js';
 import { log } from '../log.js';
+
+import { MAX_AUDIO_BYTES, probeMedia } from './decoder-limits.js';
 
 export const VOICE_TRANSCRIPTION_UNAVAILABLE = '[Voice Message - transcription unavailable]';
 export const VOICE_TRANSCRIPTION_FAILED = '[Voice Message - transcription failed]';
@@ -33,8 +39,8 @@ interface TranscribeOpts {
 }
 
 export async function transcribeAudio(audioBuffer: Buffer, opts: TranscribeOpts = {}): Promise<string> {
-  if (!audioBuffer || audioBuffer.length === 0) {
-    log.warn('transcribeAudio received empty buffer');
+  if (!audioBuffer || audioBuffer.length === 0 || audioBuffer.length > MAX_AUDIO_BYTES) {
+    log.warn('transcribeAudio received invalid buffer size');
     return VOICE_TRANSCRIPTION_FAILED;
   }
 
@@ -60,6 +66,22 @@ export async function transcribeAudio(audioBuffer: Buffer, opts: TranscribeOpts 
   if (!effective) {
     log.warn('Neither GEMINI_API_KEY nor OPENAI_API_KEY set — skipping voice transcription');
     return VOICE_TRANSCRIPTION_UNAVAILABLE;
+  }
+
+  // Validate once before either backend allocates an upload or base64 copy.
+  try {
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoclaw-audio-'));
+    try {
+      const input = path.join(scratch, 'input.bin');
+      fs.writeFileSync(input, audioBuffer, { flag: 'wx' });
+      await probeMedia(input, 'audio');
+    } finally {
+      fs.rmSync(scratch, { recursive: true, force: true });
+    }
+    // eslint-disable-next-line no-catch-all/no-catch-all -- Fail closed on probe, parse or scratch I/O errors without logging private decoder output.
+  } catch {
+    log.warn('Audio failed media preflight');
+    return VOICE_TRANSCRIPTION_FAILED;
   }
 
   const mimeType = opts.mimeType ?? 'audio/ogg';

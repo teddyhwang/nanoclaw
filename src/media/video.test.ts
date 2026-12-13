@@ -1,7 +1,20 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { ffmpeg, probeMedia } from './decoder-limits.js';
+
+vi.mock('./transcription.js', () => ({
+  transcribeAudio: vi.fn(),
+  VOICE_TRANSCRIPTION_FAILED: 'failed',
+  VOICE_TRANSCRIPTION_UNAVAILABLE: 'unavailable',
+}));
+vi.mock('./decoder-limits.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./decoder-limits.js')>()),
+  probeMedia: vi.fn().mockRejectedValue(new Error('invalid media')),
+  ffmpeg: vi.fn(),
+}));
 
 import {
   canDownscaleFitGeminiInline,
@@ -93,10 +106,40 @@ describe('formatVideoMarker', () => {
 describe('processVideo guards', () => {
   let frameDir: string;
   beforeEach(() => {
+    vi.mocked(ffmpeg).mockReset();
     frameDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'ncl-video-guard-'));
   });
   afterEach(() => {
     fs.rmSync(frameDir, { recursive: true, force: true });
+  });
+
+  it('never starts extraction after a failed preflight', async () => {
+    expect(await processVideo(Buffer.from('invalid'), { frameDir })).toBeNull();
+    expect(ffmpeg).not.toHaveBeenCalled();
+  });
+
+  it('retains frames and no-audio status for a short clip', async () => {
+    vi.mocked(probeMedia).mockResolvedValueOnce({ seconds: 1, hasAudio: false });
+    vi.mocked(ffmpeg).mockImplementation(async (_input, _seconds, args) => {
+      fs.writeFileSync(args.at(-1)!, 'frame');
+      return { stdout: '', stderr: '' };
+    });
+    const result = await processVideo(Buffer.from('fixture'), { frameDir });
+    expect(result?.frames).toHaveLength(2);
+    expect(result?.transcriptStatus).toBe('no_audio');
+  });
+
+  it('bounds audio extraction and silence detection independently of frame capture', async () => {
+    vi.mocked(probeMedia).mockResolvedValueOnce({ seconds: 10, hasAudio: true });
+    vi.mocked(ffmpeg)
+      .mockClear()
+      .mockImplementation(async (_input, _seconds, args) => {
+        if (args.at(-1) !== '-') fs.writeFileSync(args.at(-1)!, 'fixture');
+        return { stdout: '', stderr: 'mean_volume: -inf dB' };
+      });
+    const result = await processVideo(Buffer.from('fixture'), { frameDir });
+    expect(result?.transcriptStatus).toBe('silent');
+    expect(vi.mocked(ffmpeg).mock.calls.map(([, seconds]) => seconds)).toEqual([2, 2, 11, 11]);
   });
 
   it('returns null on an empty buffer', async () => {

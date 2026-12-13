@@ -25,19 +25,16 @@
  * Returns transcript + visual summary + frame paths. Same shape as voice
  * transcription but two text outputs (transcript + summary) plus frames.
  */
-import { execFile } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { promisify } from 'util';
 
 import { AnchoredDir } from '../anchored-dir.js';
 import { log } from '../log.js';
 
-import { MAX_IMAGE_DIMENSION } from './image-processing.js';
+import { ffmpeg, MAX_AUDIO_BYTES, MAX_MEDIA_SECONDS, probeMedia } from './decoder-limits.js';
+import { MAX_IMAGE_DIMENSION, RESIZE_THRESHOLD_BYTES } from './image-processing.js';
 import { transcribeAudio, VOICE_TRANSCRIPTION_FAILED, VOICE_TRANSCRIPTION_UNAVAILABLE } from './transcription.js';
-
-const execFileAsync = promisify(execFile);
 
 export const VIDEO_PROCESSING_UNAVAILABLE = '[Video Message - processing unavailable]';
 export const VIDEO_PROCESSING_FAILED = '[Video Message - processing failed]';
@@ -138,35 +135,6 @@ export function canDownscaleFitGeminiInline(durationSeconds: number): boolean {
   return estimatedBytes <= GEMINI_INLINE_BYTES_LIMIT;
 }
 
-async function probeDurationSeconds(filePath: string): Promise<number> {
-  const { stdout } = await execFileAsync('ffprobe', [
-    '-v',
-    'error',
-    '-show_entries',
-    'format=duration',
-    '-of',
-    'default=noprint_wrappers=1:nokey=1',
-    filePath,
-  ]);
-  const seconds = parseFloat(stdout.trim());
-  return Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
-}
-
-async function hasAudioStream(filePath: string): Promise<boolean> {
-  const { stdout } = await execFileAsync('ffprobe', [
-    '-v',
-    'error',
-    '-select_streams',
-    'a:0',
-    '-show_entries',
-    'stream=codec_type',
-    '-of',
-    'default=noprint_wrappers=1:nokey=1',
-    filePath,
-  ]);
-  return stdout.trim() === 'audio';
-}
-
 export function parseMeanVolumeDb(output: string): number | null {
   const match = /mean_volume:\s*(-?(?:\d+(?:\.\d+)?|inf))\s*dB/i.exec(output);
   if (!match) return null;
@@ -175,17 +143,17 @@ export function parseMeanVolumeDb(output: string): number | null {
   return Number.isFinite(value) ? value : null;
 }
 
-async function extractAudioForTranscription(inputPath: string): Promise<{
+async function extractAudioForTranscription(
+  inputPath: string,
+  seconds: number,
+): Promise<{
   bytes: Buffer;
   silent: boolean;
   path: string;
 } | null> {
   const out = `${inputPath}.transcription.mp3`;
   try {
-    await execFileAsync('ffmpeg', [
-      '-y',
-      '-i',
-      inputPath,
+    await ffmpeg(inputPath, seconds, [
       '-vn',
       '-ac',
       '1',
@@ -195,12 +163,15 @@ async function extractAudioForTranscription(inputPath: string): Promise<{
       'libmp3lame',
       '-b:a',
       TRANSCRIPTION_AUDIO_BITRATE,
+      '-fs',
+      String(MAX_AUDIO_BYTES + 1),
       out,
     ]);
-    if (!fs.existsSync(out) || fs.statSync(out).size === 0) return null;
+    const size = fs.statSync(out).size;
+    if (!size || size > MAX_AUDIO_BYTES) return null;
     let silent = false;
     try {
-      const { stderr } = await execFileAsync('ffmpeg', ['-i', out, '-af', 'volumedetect', '-f', 'null', '-']);
+      const { stderr } = await ffmpeg(out, seconds, ['-af', 'volumedetect', '-f', 'null', '-']);
       const meanVolume = parseMeanVolumeDb(stderr);
       silent = meanVolume !== null && meanVolume <= SILENCE_MEAN_VOLUME_DB;
     } catch {
@@ -218,21 +189,24 @@ async function extractAudioForTranscription(inputPath: string): Promise<{
 
 async function extractFrame(inputPath: string, timestamp: number, outputPath: string): Promise<boolean> {
   try {
-    await execFileAsync('ffmpeg', [
-      '-y',
-      '-ss',
-      timestamp.toFixed(3),
-      '-i',
+    await ffmpeg(
       inputPath,
-      '-frames:v',
-      '1',
-      '-vf',
-      `scale='min(${MAX_IMAGE_DIMENSION},iw)':'min(${MAX_IMAGE_DIMENSION},ih)':force_original_aspect_ratio=decrease:flags=lanczos`,
-      '-q:v',
-      '3',
-      outputPath,
-    ]);
-    return fs.existsSync(outputPath) && fs.statSync(outputPath).size > 0;
+      2,
+      [
+        '-frames:v',
+        '1',
+        '-vf',
+        `scale='min(${MAX_IMAGE_DIMENSION},iw)':'min(${MAX_IMAGE_DIMENSION},ih)':force_original_aspect_ratio=decrease:flags=lanczos`,
+        '-q:v',
+        '3',
+        '-fs',
+        String(RESIZE_THRESHOLD_BYTES + 1),
+        outputPath,
+      ],
+      timestamp,
+    );
+    const size = fs.statSync(outputPath).size;
+    return size > 0 && size <= RESIZE_THRESHOLD_BYTES;
   } catch (err) {
     log.warn('video: frame extraction failed', {
       err: err instanceof Error ? err.message : String(err),
@@ -241,13 +215,10 @@ async function extractFrame(inputPath: string, timestamp: number, outputPath: st
   }
 }
 
-async function downscaleForGemini(inputPath: string): Promise<string | null> {
+async function downscaleForGemini(inputPath: string, seconds: number): Promise<string | null> {
   const out = `${inputPath}.downscaled.mp4`;
   try {
-    await execFileAsync('ffmpeg', [
-      '-y',
-      '-i',
-      inputPath,
+    await ffmpeg(inputPath, seconds, [
       '-vf',
       `scale=-2:'min(${DOWNSCALE_HEIGHT},ih)'`,
       '-c:v',
@@ -262,9 +233,12 @@ async function downscaleForGemini(inputPath: string): Promise<string | null> {
       DOWNSCALE_AUDIO_BITRATE,
       '-movflags',
       '+faststart',
+      '-fs',
+      String(GEMINI_INLINE_BYTES_LIMIT + 1),
       out,
     ]);
-    if (!fs.existsSync(out) || fs.statSync(out).size === 0) return null;
+    const size = fs.statSync(out).size;
+    if (!size || size > GEMINI_INLINE_BYTES_LIMIT) return null;
     return out;
   } catch (err) {
     log.warn('video: ffmpeg downscale failed', {
@@ -470,13 +444,8 @@ export async function processVideo(videoBuffer: Buffer, opts: ProcessVideoOpts):
     const tmpInput = path.join(scratch, 'input.bin');
     fs.writeFileSync(tmpInput, videoBuffer, { flag: 'wx' });
 
-    const durationSeconds = await probeDurationSeconds(tmpInput);
-    if (durationSeconds <= 0) {
-      log.warn('video: ffprobe could not determine duration, skipping', {
-        bytes: videoBuffer.length,
-      });
-      return null;
-    }
+    const { seconds: durationSeconds, hasAudio } = await probeMedia(tmpInput, 'video');
+    const decodeSeconds = Math.min(MAX_MEDIA_SECONDS, Math.ceil(durationSeconds) + 1);
 
     // Frame extraction first — these are needed even if Gemini fails so the
     // agent has at least static visual context.
@@ -502,7 +471,9 @@ export async function processVideo(videoBuffer: Buffer, opts: ProcessVideoOpts):
     // Downscale for Gemini if needed. Frames were already extracted from the
     // original (higher-quality source) above.
     if (videoBuffer.length > GEMINI_INLINE_BYTES_LIMIT) {
-      const downscaledPath = canDownscaleFitGeminiInline(durationSeconds) ? await downscaleForGemini(tmpInput) : null;
+      const downscaledPath = canDownscaleFitGeminiInline(durationSeconds)
+        ? await downscaleForGemini(tmpInput, decodeSeconds)
+        : null;
       if (!downscaledPath && !canDownscaleFitGeminiInline(durationSeconds)) {
         log.warn('video: duration cannot fit Gemini inline limit after downscale, using audio-only fallback', {
           originalBytes: videoBuffer.length,
@@ -510,17 +481,9 @@ export async function processVideo(videoBuffer: Buffer, opts: ProcessVideoOpts):
         });
       }
       if (downscaledPath) {
-        const downscaledBuf = fs.readFileSync(downscaledPath);
-        if (downscaledBuf.length <= GEMINI_INLINE_BYTES_LIMIT) {
-          bytesForGemini = downscaledBuf;
-          mimeForGemini = 'video/mp4';
-          downscaled = true;
-        } else {
-          log.warn('video: downscaled output still exceeds inline limit, dropping audio analysis', {
-            originalBytes: videoBuffer.length,
-            downscaledBytes: downscaledBuf.length,
-          });
-        }
+        bytesForGemini = fs.readFileSync(downscaledPath);
+        mimeForGemini = 'video/mp4';
+        downscaled = true;
         try {
           fs.rmSync(downscaledPath, { force: true });
         } catch {
@@ -538,11 +501,10 @@ export async function processVideo(videoBuffer: Buffer, opts: ProcessVideoOpts):
     let transcriptStatus: VideoTranscriptStatus = transcript ? 'transcribed' : 'failed';
     let extractedAudioPath: string | null = null;
     if (!transcript) {
-      const hasAudio = await hasAudioStream(tmpInput);
       if (!hasAudio) {
         transcriptStatus = 'no_audio';
       } else {
-        const audio = await extractAudioForTranscription(tmpInput);
+        const audio = await extractAudioForTranscription(tmpInput, decodeSeconds);
         extractedAudioPath = audio?.path ?? null;
         if (audio?.silent) {
           transcriptStatus = 'silent';

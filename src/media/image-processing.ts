@@ -16,17 +16,15 @@
  *
  * Non-image media types are passed through unchanged by `maybeResizeImage`.
  */
-import { execFile } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { promisify } from 'util';
 
 import sharp from 'sharp';
 
 import { log } from '../log.js';
 
-const execFileAsync = promisify(execFile);
+import { ffmpeg, MAX_IMAGE_PIXELS, probeMedia } from './decoder-limits.js';
 
 /** Max single-axis dimension after resize. Anthropic recommends ≤1568px on the long edge for cost; 1024 is a tighter quality/size sweet spot for screenshots. */
 export const MAX_IMAGE_DIMENSION = 1024;
@@ -65,7 +63,8 @@ export async function maybeResizeImage(buffer: Buffer, mimeType: string | undefi
   }
 
   try {
-    const resized = await sharp(buffer)
+    const resized = await sharp(buffer, { limitInputPixels: MAX_IMAGE_PIXELS, pages: 1 })
+      .timeout({ seconds: 10 })
       .resize(MAX_IMAGE_DIMENSION, MAX_IMAGE_DIMENSION, {
         fit: 'inside',
         withoutEnlargement: true,
@@ -149,22 +148,23 @@ export interface AnimatedTranscodeResult {
  * the attachment, same as v1).
  */
 export async function maybeTranscodeAnimated(buffer: Buffer, mimeType: string): Promise<AnimatedTranscodeResult> {
-  const tag = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-  const tmpDir = os.tmpdir();
-  const tmpInput = path.join(tmpDir, `nanoclaw-anim-${tag}.bin`);
-  const tmpOutput = path.join(tmpDir, `nanoclaw-anim-${tag}.gif`);
+  let scratch: string | undefined;
   try {
-    fs.writeFileSync(tmpInput, buffer);
-    await execFileAsync('ffmpeg', [
-      '-i',
-      tmpInput,
-      '-t',
-      '6',
+    scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoclaw-anim-'));
+    const tmpInput = path.join(scratch, 'input.bin');
+    const tmpOutput = path.join(scratch, 'output.gif');
+    fs.writeFileSync(tmpInput, buffer, { flag: 'wx' });
+    await probeMedia(tmpInput, 'animation');
+    await ffmpeg(tmpInput, 6, [
+      '-an',
       '-vf',
       `fps=15,scale='min(${MAX_IMAGE_DIMENSION},iw)':'min(${MAX_IMAGE_DIMENSION},ih)':force_original_aspect_ratio=decrease:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=128[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5`,
       '-loop',
       '0',
-      '-y',
+      '-frames:v',
+      '90',
+      '-fs',
+      String(MAX_ANIMATED_GIF_BYTES + 1),
       tmpOutput,
     ]);
     if (!fs.existsSync(tmpOutput)) {
@@ -200,12 +200,7 @@ export async function maybeTranscodeAnimated(buffer: Buffer, mimeType: string): 
     return { ok: false, buffer: null, mimeType: null, reason: 'ffmpeg_failed' };
   } finally {
     try {
-      fs.rmSync(tmpInput, { force: true });
-    } catch {
-      /* ignore */
-    }
-    try {
-      fs.rmSync(tmpOutput, { force: true });
+      if (scratch) fs.rmSync(scratch, { recursive: true, force: true });
     } catch {
       /* ignore */
     }

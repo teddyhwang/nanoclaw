@@ -1,23 +1,42 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
+import fs from 'fs';
+import { MAX_AUDIO_BYTES, probeMedia } from './decoder-limits.js';
+
+vi.mock('../env.js', () => ({ readEnvFile: () => ({}) }));
+vi.mock('./decoder-limits.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./decoder-limits.js')>()),
+  probeMedia: vi.fn(),
+}));
+
 import { transcribeAudio, VOICE_TRANSCRIPTION_FAILED, VOICE_TRANSCRIPTION_UNAVAILABLE } from './transcription.js';
 
 describe('transcribeAudio', () => {
-  const origGemini = process.env.GEMINI_API_KEY;
-  const origOpenAI = process.env.OPENAI_API_KEY;
-  const origBackend = process.env.VOICE_TRANSCRIPTION_BACKEND;
-
   beforeEach(() => {
-    delete process.env.GEMINI_API_KEY;
-    delete process.env.OPENAI_API_KEY;
-    delete process.env.VOICE_TRANSCRIPTION_BACKEND;
+    vi.stubEnv('GEMINI_API_KEY', undefined);
+    vi.stubEnv('OPENAI_API_KEY', undefined);
+    vi.stubEnv('VOICE_TRANSCRIPTION_BACKEND', undefined);
+    vi.mocked(probeMedia).mockReset().mockResolvedValue({ seconds: 10, hasAudio: true });
   });
 
   afterEach(() => {
-    process.env.GEMINI_API_KEY = origGemini;
-    process.env.OPENAI_API_KEY = origOpenAI;
-    process.env.VOICE_TRANSCRIPTION_BACKEND = origBackend;
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
+  });
+
+  it('rejects oversized audio before probing', async () => {
+    expect(await transcribeAudio(Buffer.alloc(MAX_AUDIO_BYTES + 1))).toBe(VOICE_TRANSCRIPTION_FAILED);
+    expect(probeMedia).not.toHaveBeenCalled();
+  });
+
+  it('cleans up rejected audio without starting an upload', async () => {
+    const toFile = vi.fn();
+    vi.doMock('openai', () => ({ default: class {}, toFile }));
+    vi.mocked(probeMedia).mockRejectedValueOnce(new Error('duration'));
+    const result = await transcribeAudio(Buffer.from('fixture'), { backend: 'openai', getCredential: () => 'mock' });
+    expect(result).toBe(VOICE_TRANSCRIPTION_FAILED);
+    expect(toFile).not.toHaveBeenCalled();
+    expect(fs.existsSync(vi.mocked(probeMedia).mock.calls[0][0])).toBe(false);
   });
 
   it('returns FAILED on empty buffer', async () => {
@@ -81,6 +100,7 @@ describe('transcribeAudio', () => {
 
     const out = await transcribeAudio(Buffer.from('a'));
     expect(out).toBe('fallback transcript');
+    expect(probeMedia).toHaveBeenCalledTimes(1);
   });
 
   it('uses opts.getCredential before falling back to env (Optimus posture)', async () => {
