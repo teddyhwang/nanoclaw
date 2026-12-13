@@ -40,6 +40,7 @@ import { registerWebhookAdapter } from '../webhook-server.js';
 import { TEXT_CARD_CHANNELS, cardPartText, cardProblems, isCardPart, isRecord, type CardPart } from './card-parts.js';
 import { CardTooLongError, cardQuestionTooLong, normalizeOptions, type NormalizedOption } from './ask-question.js';
 import type { ChannelAdapter, ChannelDefaults, ChannelSetup, HistoryLine, InboundMessage } from './adapter.js';
+import { readAttachment, type PendingDownload } from './attachment-reader.js';
 import { INSTANCE_KEY_RE } from './channel-registry.js';
 import { resolveQuestionRender, dispatchQuestionAction } from './question-render-registry.js';
 
@@ -1148,12 +1149,11 @@ export function isSelfAuthoredChatSdkMessage(author: { isMe?: boolean; isBot?: b
 function attachmentMetadata(att: Attachment): Record<string, unknown> {
   return {
     type: att.type,
-    name: att.name,
-    mimeType: att.mimeType,
+    name: att.name && !/https?:\/\//i.test(att.name) ? att.name : undefined,
+    mimeType: att.mimeType && !/https?:\/\//i.test(att.mimeType) ? att.mimeType : undefined,
     size: att.size,
     width: att.width,
     height: att.height,
-    ...(typeof att.url === 'string' && { url: att.url }),
   };
 }
 
@@ -1161,66 +1161,20 @@ function attachmentMetadata(att: Attachment): Record<string, unknown> {
 // A saturated bridge still forwards the caption and bounded metadata.
 let activeHydrations = 0;
 
-async function fetchAttachment(
-  att: Attachment,
-  limit: number,
-  account: (size: number) => boolean,
-): Promise<Buffer | null> {
-  if (att.fetchData) {
-    try {
-      // The SDK hands us a complete allocation. Check before copying, media
-      // processing or encoding; never retry an oversized result via URL.
-      const data: Buffer | ArrayBuffer | Uint8Array = await att.fetchData();
-      if (!account(data.byteLength)) return null;
-      return data instanceof Uint8Array
-        ? Buffer.from(data.buffer, data.byteOffset, data.byteLength)
-        : Buffer.from(data);
-      // eslint-disable-next-line no-catch-all/no-catch-all -- best-effort CDN fallback; never expose SDK diagnostics
-    } catch {
-      // Adapter errors can contain the full signed URL.
-      log.warn('Attachment SDK download failed');
-    }
-  }
-  if (!att.url) return null;
-
-  const res = await fetch(att.url, { signal: AbortSignal.timeout(30_000) });
-  if (!res.body) return null;
-  const reader = res.body.getReader();
-  try {
-    const length = res.headers.get('content-length');
-    if (!res.ok) return null;
-    if (length !== null) {
-      if (!/^\d+$/.test(length) || Number(length) > limit) return null;
-      account(Number(length));
-    }
-    // Grow a single bounded buffer rather than retaining a record per chunk.
-    let buffer = Buffer.alloc(0);
-    let bytes = 0;
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) return buffer.subarray(0, bytes);
-      const next = bytes + value.byteLength;
-      if (!account(next)) return null;
-      if (next > buffer.length) {
-        const larger = Buffer.alloc(Math.min(limit, Math.max(next, 65536, 2 * buffer.length)));
-        buffer.copy(larger);
-        buffer = larger;
-      }
-      buffer.set(value, bytes);
-      bytes = next;
-    }
-  } finally {
-    await reader.cancel();
-  }
-}
-
-async function withHydrationSlot(work: () => Promise<void>): Promise<void> {
+async function withHydrationSlot(work: () => Promise<void | PendingDownload>): Promise<void> {
   if (activeHydrations >= MAX_ACTIVE_HYDRATIONS) return;
   activeHydrations++;
+  let pending: void | PendingDownload = undefined;
   try {
-    await work();
+    pending = await work();
   } finally {
-    activeHydrations--;
+    if (pending) {
+      void pending.settled.then(() => {
+        activeHydrations--;
+      });
+    } else {
+      activeHydrations--;
+    }
   }
 }
 
@@ -1231,7 +1185,10 @@ export async function enrichAttachments(attachments: Attachment[]): Promise<Arra
   return entries;
 }
 
-async function hydrateAttachments(bounded: Attachment[], entries: Record<string, unknown>[]): Promise<void> {
+async function hydrateAttachments(
+  bounded: Attachment[],
+  entries: Record<string, unknown>[],
+): Promise<void | PendingDownload> {
   let remaining = MAX_MESSAGE_BYTES;
   for (const [i, att] of bounded.entries()) {
     const declared = att.size ?? 0;
@@ -1247,8 +1204,13 @@ async function hydrateAttachments(bounded: Attachment[], entries: Record<string,
       return size <= limit;
     };
     try {
-      let buffer = await fetchAttachment(att, limit, account);
-      if (!buffer) continue;
+      const result = await readAttachment(att, limit, account);
+      if (!result) continue;
+      if (!Buffer.isBuffer(result)) {
+        log.warn('Attachment SDK download timed out; keeping remaining metadata only');
+        return result;
+      }
+      let buffer: Buffer | null = result;
       // Resize oversized images (>~3.5MB raw) so the base64 payload
       // stays under Anthropic's 5MB per-image cap. Static formats
       // (JPEG/PNG/WebP) get resized to 1024px-max + JPEG q85;
@@ -1713,7 +1675,7 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
               serialized.attachments = entries;
             }
           }
-          await hydrateAttachments(direct, entries);
+          return hydrateAttachments(direct, entries);
         });
       }
 

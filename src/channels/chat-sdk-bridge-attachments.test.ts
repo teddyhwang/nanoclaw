@@ -35,6 +35,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.clearAllMocks();
   const { closeDb } = await import('../db/connection.js');
@@ -73,8 +74,9 @@ describe('chat-sdk bridge attachment download', () => {
     const { maybeResizeImage } = await import('../media/image-processing.js');
     vi.mocked(maybeResizeImage).mockResolvedValueOnce(Buffer.alloc(limit + 1));
     const [entry] = await enrichAttachments([
-      { type: 'image', mimeType: 'image/png', fetchData: async () => Buffer.from('small') },
+      { type: 'image', size: 5, mimeType: 'image/png', fetchData: async () => Buffer.from('small') },
     ]);
+    expect(maybeResizeImage).toHaveBeenCalledOnce();
     expect(entry.data).toBeUndefined();
   });
 
@@ -118,7 +120,7 @@ describe('chat-sdk bridge attachment download', () => {
       release = resolve;
     });
     const fetchData = vi.fn(() => wait);
-    const run = () => enrichAttachments([{ type: 'file', fetchData }]);
+    const run = () => enrichAttachments([{ type: 'file', size: 2, fetchData }]);
     const busy = Array.from({ length: 4 }, run);
     try {
       expect((await run())[0].data).toBeUndefined();
@@ -131,13 +133,46 @@ describe('chat-sdk bridge attachment download', () => {
     expect(fetchData).toHaveBeenCalledTimes(5);
   });
 
+  it('returns metadata on timeout but holds slots until late success or rejection', async () => {
+    vi.useFakeTimers();
+    const late = Array.from({ length: 4 }, () => {
+      let resolve!: (data: Buffer) => void;
+      let reject!: (error: Error) => void;
+      const promise = new Promise<Buffer>((ok, fail) => {
+        resolve = ok;
+        reject = fail;
+      });
+      return { promise, resolve, reject };
+    });
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    const next = vi.fn(async () => Buffer.from('ok'));
+    const item = { type: 'file' as const, size: 2, fetchData: next };
+    const busy = late.map(({ promise }) =>
+      enrichAttachments([{ ...item, url: 'https://media.invalid/file', fetchData: () => promise }, item]),
+    );
+    await vi.advanceTimersByTimeAsync(30_000);
+    const results = await Promise.all(busy);
+    expect((await enrichAttachments([item]))[0].data).toBeUndefined();
+    expect(next).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+    late[0].reject(new Error('late failure'));
+    for (const op of late.slice(1)) op.resolve(Buffer.from('ok'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(results.flat().every((entry) => entry.data === undefined && !('url' in entry))).toBe(true);
+    expect((await enrichAttachments([item]))[0].data).toBe('b2s=');
+  });
+
   it('keeps URLs and provider error details out of diagnostics', async () => {
     const url = 'https://media.invalid/path?test=private';
     const fail = vi.fn().mockRejectedValue(new Error(url));
     vi.stubGlobal('fetch', fail);
-    const entries = await enrichAttachments([{ type: 'image', name: url, url, fetchData: fail }]);
+    const entries = await enrichAttachments([
+      { type: 'image', size: 1, name: url, mimeType: url, url, fetchData: fail },
+    ]);
     expect(entries[0].data).toBeUndefined();
-    expect(fail).toHaveBeenCalledTimes(2);
+    expect(fail).toHaveBeenCalledOnce();
+    expect(JSON.stringify(entries)).not.toContain(url);
     const calls = [...vi.mocked(log.warn).mock.calls, ...vi.mocked(log.error).mock.calls];
     expect(calls.length).toBeGreaterThan(0);
     expect(JSON.stringify(calls, (_, v) => (v instanceof Error ? v.message : v))).not.toContain(url);
@@ -184,7 +219,13 @@ describe('chat-sdk bridge attachment download', () => {
     };
     await chat!.processMessage(adapter, 'telegram:C1:T1', {
       ...payload,
-      attachments: fetchers.map((fetchData, i) => ({ type: 'file', name: `f${i}`, fetchData })),
+      attachments: fetchers.map((fetchData, i) => ({
+        type: 'file',
+        name: `f${i}`,
+        size: bytes.length,
+        fetchMetadata: { fileId: `file${i}` },
+        fetchData,
+      })),
       isMention: false,
       metadata: { dateSent: new Date('2026-01-01T00:00:00.000Z') },
       raw: undefined,
