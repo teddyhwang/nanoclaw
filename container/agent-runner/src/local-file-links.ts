@@ -8,18 +8,12 @@
  * anything to a NanoClaw destination. On Telegram / WhatsApp / Discord they
  * arrive as dead text and the user sees a link they cannot open.
  *
- * Observed 2026-08-19 in Nicole's Telegram DM: the agent (codex / gpt-5.6)
- * built a business-card PDF and a 300-DPI PNG under `/workspace/agent/output/`
- * and replied with `[Print-ready PDF](sandbox:/workspace/agent/output/...)`.
- * Nicole replied "Cannot access these photos" and both files had to be
- * hand-resent through `send_file`.
- *
  * Ordinary artifacts use `send_file` — an outbox copy plus a `files` array
  * on the outbound row. Native Codex images have a separate automatic bridge. A prompt rule saying so is worth having
  * (see `mcp-tools/core.instructions.md`) but is not a guarantee: this is a
  * strong pretrained habit, and the failure is silent and user-visible. So the
  * runner sweeps every agent-authored outbound body here. A link that points at
- * a real file on disk becomes a genuine attachment; the dead markup is
+ * an eligible workspace artifact becomes an attachment; the dead markup is
  * rewritten down to its plain label either way, so the user never sees a
  * `sandbox:` URI even when the file is gone.
  *
@@ -202,6 +196,78 @@ export interface AttachOptions {
   log?: (message: string) => void;
 }
 
+/** Only these dedicated workspace trees are for inferred delivery. */
+const ARTIFACT_DIRS = new Set(['output', 'generated']);
+const ARTIFACT_EXT =
+  /^\.(?:pdf|png|jpe?g|gif|webp|svg|avif|mp[34]|wav|webm|mov|docx|xlsx|pptx|odt|ods|odp|csv|tsv|txt|md|html)$/i;
+const PRIVATE_NAME =
+  /(?:auth|config|credential|secret|token|password|passwd|private|api[-_ ]?key|session|mailbox|inbound|outbound|provider|claude|codex|opencode|cookie|keychain|keystore|(?:^|[._ -])(?:env|keys?|pem|db|sqlite3?|settings|state|id_rsa|id_ed25519)(?:$|[._ -]))/i;
+
+function artifactPath(root: string, target: string): string | null {
+  const prefix = root + '/';
+  if (target.length > 4096) return null;
+  const absolute = path.isAbsolute(target);
+  if (absolute && !target.startsWith(prefix)) return null;
+  const relative = absolute ? target.slice(prefix.length) : target;
+  const parts = relative.split('/');
+  if (parts.length < 2 || !ARTIFACT_DIRS.has(parts[0]) || !ARTIFACT_EXT.test(path.extname(relative))) return null;
+  // Check decoded components before normalization, including intermediate directories.
+  for (const part of parts) {
+    if (!part || part.startsWith('.') || part !== part.trim()) return null;
+    if (/[\\\x00-\x1f\x7f]/.test(part) || PRIVATE_NAME.test(part)) return null;
+  }
+  return prefix + relative;
+}
+
+const { O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK, O_RDONLY } = fs.constants;
+
+/** Linux openat-style walk. Pin each parent until the next open succeeds;
+ * never fall back to reopening an unchecked pathname when procfs is absent. */
+function inDirectory<T>(dir: string, create: boolean, run: (pinned: string) => T): T {
+  const flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW;
+  let fd = fs.openSync('/', flags);
+  try {
+    for (const part of dir.split('/').filter(Boolean)) {
+      const child = `/proc/self/fd/${fd}/${part}`;
+      if (create) {
+        try {
+          fs.mkdirSync(child);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+        }
+      }
+      const parent = fd;
+      fd = fs.openSync(child, flags);
+      fs.closeSync(parent);
+    }
+    return run(`/proc/self/fd/${fd}`);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function readArtifact(source: string): Buffer | null {
+  return inDirectory(path.dirname(source), false, (dir) => {
+    const fd = fs.openSync(`${dir}/${path.basename(source)}`, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.nlink !== 1 || stat.size > MAX_AUTO_ATTACH_BYTES) return null;
+      // Never read past the checked size, even if the producer keeps writing.
+      const bytes = Buffer.alloc(stat.size);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const n = fs.readSync(fd, bytes, offset, bytes.length - offset, offset);
+        if (!n) return null;
+        offset += n;
+      }
+      const end = fs.fstatSync(fd);
+      return end.size === stat.size && end.nlink === 1 ? bytes : null;
+    } finally {
+      fs.closeSync(fd);
+    }
+  });
+}
+
 /**
  * Copy each detected link's file into `<outboxRoot>/<messageId>/` and return
  * the filenames to record in the outbound row's `files` array.
@@ -216,10 +282,14 @@ export function attachLocalFileLinks(
   messageId: string,
   options: AttachOptions = {},
 ): string[] {
-  if (links.length === 0) return [];
+  if (links.length === 0 || process.platform !== 'linux') return [];
+  if (!messageId || messageId.startsWith('.') || /[\\/\0]/.test(messageId)) return [];
 
   const outboxRoot = resolveOutboxRoot(options.outboxRoot);
   const workspaceRoot = resolveWorkspaceRoot(options.workspaceRoot);
+  if (!path.isAbsolute(workspaceRoot) || !path.isAbsolute(outboxRoot)) return [];
+  const root = path.resolve(workspaceRoot);
+  if (root === '/') return [];
   const log = options.log ?? (() => {});
 
   const skip = new Set<string>();
@@ -242,46 +312,27 @@ export function attachLocalFileLinks(
       break;
     }
 
-    const resolvedPath = path.isAbsolute(link.target) ? link.target : path.resolve(workspaceRoot, link.target);
+    const source = artifactPath(root, link.target);
+    if (!source || skip.has(source) || seenSources.has(source)) continue;
+    seenSources.add(source);
 
-    let realPath: string;
-    let stat: fs.Stats;
+    const filename = uniqueAttachmentName(path.basename(source), usedNames);
+    if (!filename) continue;
+
     try {
-      realPath = fs.realpathSync(resolvedPath);
-      stat = fs.statSync(realPath);
+      const bytes = readArtifact(source);
+      if (!bytes) continue;
+      inDirectory(outboxDir, true, (dir) => {
+        fs.writeFileSync(`${dir}/${filename}`, bytes, { flag: 'wx', mode: 0o600 });
+      });
     } catch {
-      log(`local-file-link: no file at ${resolvedPath} — link stripped, nothing attached`);
-      continue;
-    }
-    if (!stat.isFile()) {
-      log(`local-file-link: ${resolvedPath} is not a regular file — link stripped`);
-      continue;
-    }
-    if (stat.size > MAX_AUTO_ATTACH_BYTES) {
-      log(`local-file-link: ${resolvedPath} is ${stat.size} bytes, over the auto-attach cap — link stripped`);
-      continue;
-    }
-    if (skip.has(realPath)) continue;
-    if (seenSources.has(realPath)) continue;
-    seenSources.add(realPath);
-
-    const filename = uniqueAttachmentName(path.basename(realPath), usedNames);
-    if (!filename) {
-      log(`local-file-link: cannot derive a safe attachment name for ${realPath} — link stripped`);
-      continue;
-    }
-
-    try {
-      fs.mkdirSync(outboxDir, { recursive: true });
-      fs.copyFileSync(realPath, path.join(outboxDir, filename));
-    } catch (err) {
-      log(`local-file-link: failed to stage ${realPath}: ${err instanceof Error ? err.message : String(err)}`);
+      log('local-file-link: artifact unavailable or staging failed — link stripped');
       continue;
     }
 
     usedNames.add(filename);
     filenames.push(filename);
-    log(`local-file-link: auto-attached ${filename} (link rewritten from ${link.raw.slice(0, 80)})`);
+    log(`local-file-link: auto-attached ${filename}`);
   }
 
   return filenames;

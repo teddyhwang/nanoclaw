@@ -62,7 +62,7 @@ describe('toLocalPath', () => {
 });
 
 describe('sweepLocalFileLinks', () => {
-  it('rewrites the exact Nicole-DM failure to plain labels', () => {
+  it('rewrites multiple artifact links to plain labels', () => {
     const body = [
       'Done — recreated at standard business-card size with 0.125″ bleed.',
       '',
@@ -134,21 +134,79 @@ describe('attachLocalFileLinks', () => {
     expect(attach(links)).toEqual(['card.pdf']);
   });
 
+  it('allows nested generated artifacts with decoded filenames', () => {
+    writeFile('generated/charts/first chart.png');
+    const { links } = sweepLocalFileLinks('sandbox:generated/charts/first%20chart.png');
+    expect(attach(links)).toEqual(['first chart.png']);
+  });
+
+  it('strips non-artifacts without staging them', () => {
+    const targets = [
+      'notes.txt',
+      'output-old/report.pdf',
+      'memory/report.pdf',
+      '.provider/state.txt',
+      'output/.hidden/report.pdf',
+      'generated/config.json',
+      'output/settings.txt',
+      'output/credentials.csv',
+      'output/secrets/report.pdf',
+      'output/.env',
+      'generated/inbound.db',
+      'generated/outbound.db.txt',
+      'output/key.pem',
+      'output/data.bin',
+    ].map((name) => writeFile(name));
+    const outside = path.join(tmp, 'report.pdf');
+    fs.writeFileSync(outside, 'outside');
+    targets.push(outside);
+    writeFile('output/report.pdf');
+    targets.push('generated/%2e%2e/output/report.pdf', `${workspace}/output/../output/report.pdf`);
+    for (const target of targets) {
+      const { text, links } = sweepLocalFileLinks(`[report](sandbox:${target})`);
+      expect(text).toBe('report');
+      expect(attach(links)).toEqual([]);
+    }
+    expect(fs.existsSync(outbox)).toBe(false);
+  });
+
+  it('rejects linked files and directories even within artifact trees', () => {
+    const file = writeFile('output/charts/chart.png');
+    fs.symlinkSync(file, path.join(workspace, 'output/link.png'));
+    fs.symlinkSync(path.dirname(file), path.join(workspace, 'output/alias'));
+    fs.symlinkSync(path.dirname(file), path.join(workspace, 'generated'));
+    const { links } = sweepLocalFileLinks(
+      'sandbox:output/link.png sandbox:output/alias/chart.png sandbox:generated/chart.png',
+    );
+    expect(links).toHaveLength(3);
+    expect(attach(links)).toEqual([]);
+    fs.linkSync(file, path.join(tmp, 'other.png'));
+    expect(attach(sweepLocalFileLinks('sandbox:output/charts/chart.png').links)).toEqual([]);
+  });
+
+  it('does not overwrite an already staged file', () => {
+    writeFile('output/card.pdf');
+    fs.mkdirSync(path.join(outbox, 'msg-1'), { recursive: true });
+    const staged = path.join(outbox, 'msg-1/card.pdf');
+    fs.writeFileSync(staged, 'explicit');
+    expect(attach(sweepLocalFileLinks('sandbox:output/card.pdf').links)).toEqual([]);
+    expect(fs.readFileSync(staged, 'utf8')).toBe('explicit');
+  });
+
   it('skips a missing file and creates no outbox dir', () => {
-    const { links } = sweepLocalFileLinks('[PDF](sandbox:/workspace/agent/nope.pdf)');
+    const { links } = sweepLocalFileLinks('[PDF](sandbox:output/nope.pdf)');
     expect(attach(links)).toEqual([]);
     expect(fs.existsSync(path.join(outbox, 'msg-1'))).toBe(false);
   });
 
   it('skips a directory target', () => {
-    fs.mkdirSync(path.join(workspace, 'output'), { recursive: true });
-    const { links } = sweepLocalFileLinks(`[dir](sandbox:${path.join(workspace, 'output')})`);
+    fs.mkdirSync(path.join(workspace, 'output/dir.pdf'), { recursive: true });
+    const { links } = sweepLocalFileLinks('[dir](sandbox:output/dir.pdf)');
     expect(attach(links)).toEqual([]);
   });
 
   it('skips a file over the auto-attach cap', () => {
-    const big = path.join(workspace, 'huge.bin');
-    fs.writeFileSync(big, Buffer.alloc(1024));
+    const big = writeFile('output/huge.pdf');
     fs.truncateSync(big, MAX_AUTO_ATTACH_BYTES + 1);
     const { links } = sweepLocalFileLinks(`[big](sandbox:${big})`);
     expect(attach(links)).toEqual([]);
@@ -162,8 +220,8 @@ describe('attachLocalFileLinks', () => {
   });
 
   it('de-collides identical basenames from different directories', () => {
-    const a = writeFile('a/card.pdf', 'A');
-    const b = writeFile('b/card.pdf', 'B');
+    const a = writeFile('output/a/card.pdf', 'A');
+    const b = writeFile('output/b/card.pdf', 'B');
     const { links } = sweepLocalFileLinks(`[a](sandbox:${a}) [b](sandbox:${b})`);
 
     expect(attach(links)).toEqual(['card.pdf', 'card-2.pdf']);
@@ -172,7 +230,7 @@ describe('attachLocalFileLinks', () => {
   });
 
   it('honours reservedNames so a send_file attachment is never overwritten', () => {
-    const p = writeFile('other/card.pdf', 'OTHER');
+    const p = writeFile('generated/card.pdf', 'OTHER');
     const { links } = sweepLocalFileLinks(`[a](sandbox:${p})`);
     const files = attachLocalFileLinks(links, 'msg-1', {
       outboxRoot: outbox,
