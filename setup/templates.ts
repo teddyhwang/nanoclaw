@@ -56,7 +56,7 @@ export interface TemplateAgentInstallOptions {
 }
 
 /** ncl's maximum `--limit` per list page. */
-export const NCL_LIST_PAGE_SIZE = 500;
+const NCL_LIST_PAGE_SIZE = 500;
 
 /**
  * Read every row of an ncl list command in bounded pages. Rows are keyed by

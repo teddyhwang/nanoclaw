@@ -34,7 +34,7 @@ import {
   realpathSync,
 } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import { gitFetchBranchCommand } from './git-fetch-branch.js';
 import { gitShowToFileCommand } from './git-show-to-file.js';
 import { parseDirectives, promptVar, type Directive } from './skill-directives.js';
@@ -713,26 +713,6 @@ function bindCapture(
 
 // The mutating twin of selfStatus. Records what it did to the journal so remove
 // is derivable. Throws on failure → caught and bounced to an agent.
-type UpsertEnvVars = typeof import('../setup/set-env.js').upsertEnvVars;
-
-/**
- * setup/set-env.ts's atomic `.env` writer, loaded only when a skill writes env.
- * Never imported statically: /update-nanoclaw runs this module from a `git
- * archive <ref> scripts src/install-slug.ts` extract that has no setup/, so it
- * falls back to the writer in the checkout being changed (see
- * scripts/update/controller-archive.test.ts). Fails closed, before any write,
- * when neither copy provides the writer.
- */
-async function loadEnvWriter(root: string): Promise<UpsertEnvVars> {
-  const candidates = [fileURLToPath(new URL('../setup/set-env.ts', import.meta.url)), join(root, 'setup/set-env.ts')];
-  for (const file of candidates) {
-    if (!existsSync(file)) continue;
-    const mod = (await import(pathToFileURL(file).href)) as { upsertEnvVars?: unknown };
-    if (typeof mod.upsertEnvVars === 'function') return mod.upsertEnvVars as UpsertEnvVars;
-  }
-  throw new Error('Cannot write .env: setup/set-env.ts with upsertEnvVars was not found');
-}
-
 async function applyOne(
   d: Directive,
   ctx: {
@@ -887,7 +867,9 @@ async function applyOne(
       // Journal only keys after success, including whether to restore a blank.
       const keys = Object.keys(pending);
       if (!keys.length) break;
-      const upsertEnvVars = await loadEnvWriter(root);
+      // The archived update controller imports this module without setup/.
+      // Code refresh skips env-set; only a full install needs the writer.
+      const { upsertEnvVars } = await import('../setup/set-env.js');
       const existed = upsertEnvVars(pending, root);
       for (const key of keys) {
         journal.push(existed.has(key) ? { op: 'set-env', key, restoreEmpty: true } : { op: 'set-env', key });
@@ -1183,7 +1165,7 @@ export async function removeSkill(
       );
     } else if (e.op === 'set-env') {
       if (e.restoreEmpty) {
-        const upsertEnvVars = await loadEnvWriter(root);
+        const { upsertEnvVars } = await import('../setup/set-env.js');
         upsertEnvVars({ [e.key]: '' }, root);
         continue;
       }
