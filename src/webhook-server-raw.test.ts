@@ -90,7 +90,7 @@ describe('webhook server raw routes', () => {
         controller.close();
       },
     });
-    const init = { method: 'POST', body, duplex: 'half' };
+    const init = { method: 'POST', body, duplex: 'half' } as const;
     const res = await fetch(`http://127.0.0.1:${PORT}/webhook/bounded`, init);
     expect(res.status).toBe(413);
     expect(await res.text()).toBe('Payload Too Large');
