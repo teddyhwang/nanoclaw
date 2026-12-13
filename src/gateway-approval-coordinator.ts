@@ -56,9 +56,6 @@ const RECONNECT_MAX_MS = 60_000;
 interface PendingState {
   resolve: (decision: GatewayApprovalDecision) => void;
   timer: NodeJS.Timeout;
-  requestKey: string;
-  promise: Promise<GatewayApprovalDecision>;
-  binding: string;
   /** Set once a response or gateway event claims the outcome; expiry then leaves it alone, row or not. */
   decided?: boolean;
 }
@@ -76,7 +73,7 @@ export interface GatewayApprovalCoordinatorOptions {
 }
 
 const pending = new Map<string, PendingState>();
-const requestKeys = new Set<string>();
+// One slot covers both asynchronous setup and the subsequent wait for a decision.
 const inFlightRequests = new Map<string, { binding: string; promise: Promise<GatewayApprovalDecision> }>();
 let adapter: ChannelDeliveryAdapter | null = null;
 let controller: AbortController | null = null;
@@ -311,14 +308,34 @@ async function failSubscription(reason: string): Promise<void> {
 }
 
 function decideGatewayRequest(providerKind: string, request: GatewayApprovalRequest): Promise<GatewayApprovalDecision> {
-  if (!approvalSource?.durable) return processGatewayRequest(providerKind, request);
+  if (!controller || controller.signal.aborted || unavailable || providerKind !== selectedKind)
+    return Promise.resolve(unavailableDecision());
+
+  let binding: string;
+  try {
+    validateRequest(request);
+    binding = requestBinding(request);
+  } catch (err) {
+    log.error('Gateway approval request failed closed', { gatewayProvider: providerKind, requestId: request.id, err });
+    return Promise.resolve(unavailableDecision());
+  }
+
   const key = `${providerKind}\0${request.id}`;
-  const binding = requestBinding(request);
   const existing = inFlightRequests.get(key);
-  if (existing) return existing.binding === binding ? existing.promise : Promise.resolve('unavailable');
-  const result = processGatewayRequest(providerKind, request).finally(() => {
-    if (inFlightRequests.get(key)?.promise === result) inFlightRequests.delete(key);
-  });
+  // Only durable redelivery represents the same native hold. Never share a
+  // single-use decision between separate non-durable callbacks.
+  if (existing)
+    return approvalSource?.durable && existing.binding === binding
+      ? existing.promise
+      : Promise.resolve(unavailableDecision());
+  if (inFlightRequests.size >= maxPending) return Promise.resolve(unavailableDecision());
+
+  const generation = decisionGeneration;
+  const result = Promise.resolve()
+    .then(() => processGatewayRequest(providerKind, request, binding, generation))
+    .finally(() => {
+      if (inFlightRequests.get(key)?.promise === result) inFlightRequests.delete(key);
+    });
   inFlightRequests.set(key, { binding, promise: result });
   return result;
 }
@@ -326,14 +343,12 @@ function decideGatewayRequest(providerKind: string, request: GatewayApprovalRequ
 async function processGatewayRequest(
   providerKind: string,
   request: GatewayApprovalRequest,
+  binding: string,
+  generation: number,
 ): Promise<GatewayApprovalDecision> {
-  const owner = controller;
-  const generation = decisionGeneration;
-  const current = () =>
-    owner === controller && owner && !owner.signal.aborted && !unavailable && generation === decisionGeneration;
+  const current = () => controller && !controller.signal.aborted && !unavailable && generation === decisionGeneration;
   try {
-    if (!current() || providerKind !== selectedKind) return unavailableDecision();
-    validateRequest(request);
+    if (!current()) return unavailableDecision();
     const createdAtMs = Date.parse(request.createdAt);
 
     const agentGroup = await getAgentGroup(request.agentGroupId);
@@ -357,14 +372,7 @@ async function processGatewayRequest(
     ) {
       return unavailableDecision();
     }
-    if (pending.size >= maxPending) return unavailableDecision();
-    const requestKey = `${providerKind}\0${request.id}`;
-    if (requestKeys.has(requestKey)) {
-      const held = [...pending.values()].find((state) => state.requestKey === requestKey);
-      return approvalSource?.durable && held && held.binding === requestBinding(request)
-        ? held.promise
-        : unavailableDecision();
-    }
+    if (!current()) return unavailableDecision();
 
     const now = Date.now();
     const providerDeadline = request.expiresAt
@@ -374,11 +382,11 @@ async function processGatewayRequest(
     const deadline = providerDeadline;
 
     const rows = await getPendingApprovalsByAction(GATEWAY_APPROVAL_ACTION);
+    if (!current()) return unavailableDecision();
     const saved = rows.find(
       (row) => row.request_id === request.id && JSON.parse(row.payload).gatewayProvider === providerKind,
     );
-    if (approvalSource?.durable && saved && JSON.parse(saved.payload).requestBinding !== requestBinding(request))
-      return 'unavailable';
+    if (saved && JSON.parse(saved.payload).requestBinding !== binding) return unavailableDecision();
     if (approvalSource?.durable && saved && saved.status !== 'pending') {
       await deliverDurableDecision(saved);
       return saved.status === 'approved' ? 'approve' : saved.status === 'rejected' ? 'deny' : 'unavailable';
@@ -401,7 +409,7 @@ async function processGatewayRequest(
         await expireApproval(existing.approval_id, 'no response');
         return unavailableDecision();
       }
-      return armPending(existing.approval_id, requestKey, Math.min(savedDeadline, deadline), requestBinding(request));
+      return armPending(existing.approval_id, Math.min(savedDeadline, deadline));
     }
     if (createdAtMs < startedAt && !approvalSource?.durable) return unavailableDecision();
     if (request.trigger === 'default' && request.destination && session) {
@@ -507,7 +515,7 @@ async function processGatewayRequest(
         gatewayProvider: providerKind,
         audit: request.audit ?? {},
         threadId: request.delivery?.threadId ?? null,
-        requestBinding: requestBinding(request),
+        requestBinding: binding,
       }),
       created_at: new Date().toISOString(),
       agent_group_id: request.agentGroupId,
@@ -540,20 +548,14 @@ async function processGatewayRequest(
       await expireApproval(approvalId, 'bridge failed');
       return unavailableDecision();
     }
-    return await armPending(approvalId, requestKey, deadline, requestBinding(request));
+    return await armPending(approvalId, deadline);
   } catch (err) {
     log.error('Gateway approval request failed closed', { gatewayProvider: providerKind, requestId: request.id, err });
     return unavailableDecision();
   }
 }
 
-function armPending(
-  approvalId: string,
-  requestKey: string,
-  deadline: number,
-  binding: string,
-): Promise<GatewayApprovalDecision> {
-  requestKeys.add(requestKey);
+function armPending(approvalId: string, deadline: number): Promise<GatewayApprovalDecision> {
   let resolve!: (decision: GatewayApprovalDecision) => void;
   const promise = new Promise<GatewayApprovalDecision>((done) => {
     resolve = done;
@@ -566,7 +568,7 @@ function armPending(
     },
     Math.max(1, deadline - Date.now()),
   );
-  pending.set(approvalId, { resolve, timer, requestKey, promise, binding });
+  pending.set(approvalId, { resolve, timer });
   return promise;
 }
 
@@ -662,6 +664,8 @@ async function expireApproval(
 }
 
 async function denyAll(reason: 'host restarted' | 'bridge failed'): Promise<void> {
+  // Setup may still be awaiting an adapter. Its generation is already invalid.
+  inFlightRequests.clear();
   if (approvalSource?.durable) {
     for (const [id, state] of pending) settle(id, state, 'unavailable');
     return;
@@ -672,7 +676,6 @@ async function denyAll(reason: 'host restarted' | 'bridge failed'): Promise<void
 function settle(approvalId: string, state: PendingState, decision: GatewayApprovalDecision): void {
   if (pending.get(approvalId) !== state) return;
   pending.delete(approvalId);
-  requestKeys.delete(state.requestKey);
   clearTimeout(state.timer);
   state.resolve(decision);
 }

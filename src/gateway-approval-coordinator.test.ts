@@ -495,6 +495,61 @@ describe('gateway approval coordinator', () => {
     },
   );
 
+  it.each([false, true])(
+    'reserves capacity before setup and releases it after failure (durable: %s)',
+    async (durable) => {
+      const coordinator = await import('./gateway-approval-coordinator.js');
+      const gateway = provider();
+      if (durable) {
+        gateway.approvals.durable = true;
+        gateway.approvals.decide = async () => true;
+        gateway.approvals.listPending = async () => [];
+      }
+      const failure = durable ? 'unavailable' : 'deny';
+      await coordinator.startGatewayApprovalCoordinator(gateway, delivery, vi.fn(), { maxPending: 1 });
+      const native = request();
+      const invalid = decide({ ...native, sessionId: 'missing' });
+      const overflow = decide(request({ id: 'overflow' }));
+      await expect(Promise.all([invalid, overflow])).resolves.toEqual([failure, failure]);
+      expect(delivered).toHaveLength(0);
+
+      const first = decide(native);
+      const duplicate = decide({ ...native });
+      await expect(decide({ ...native, title: 'Different request' })).resolves.toBe(failure);
+      await vi.waitFor(() => expect(delivered).toHaveLength(1));
+      const heldDuplicate = decide(native);
+      const questionId = JSON.parse(delivered[0].content).questionId;
+      await coordinator.handleGatewayApprovalResponse({
+        questionId,
+        value: 'approve',
+        userId: 'fixture:owner',
+        instance: 'fixture-primary',
+        channelType: 'fixture',
+        platformId: 'owner',
+        threadId: null,
+      });
+      const repeated = durable ? 'approve' : 'deny';
+      await expect(Promise.all([first, duplicate, heldDuplicate])).resolves.toEqual(['approve', repeated, repeated]);
+      delivered.length = 0;
+      const next = decide(request({ id: 'next' }));
+      await vi.waitFor(() => expect(delivered).toHaveLength(1));
+      await coordinator.stopGatewayApprovalCoordinator();
+      await expect(next).resolves.toBe(failure);
+    },
+  );
+
+  it('reserves a non-durable key even when another slot is free', async () => {
+    const coordinator = await import('./gateway-approval-coordinator.js');
+    await coordinator.startGatewayApprovalCoordinator(provider(), delivery, vi.fn(), { maxPending: 2 });
+    const native = request();
+    const first = decide(native);
+    await expect(decide(native)).resolves.toBe('deny');
+    const second = decide(request({ id: 'other' }));
+    await vi.waitFor(() => expect(delivered).toHaveLength(2));
+    await coordinator.stopGatewayApprovalCoordinator();
+    await expect(Promise.all([first, second])).resolves.toEqual(['deny', 'deny']);
+  });
+
   it('denies timeout, restart, invalid identity, and pending overload', async () => {
     vi.useFakeTimers();
     const coordinator = await import('./gateway-approval-coordinator.js');
