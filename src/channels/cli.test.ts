@@ -18,18 +18,13 @@
 import fs from 'fs';
 import net from 'net';
 import path from 'path';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { log } from '../log.js';
-import type { InboundEvent } from './adapter.js';
+import type { ChannelAdapter, InboundEvent } from './adapter.js';
 
-// vi.mock factories are hoisted above imports, so the socket dir is a hoisted
-// literal: the adapter must never bind a running install's data/cli.sock.
-const { TEST_DIR } = vi.hoisted(() => ({ TEST_DIR: `/tmp/nanoclaw-cli-channel-test-${process.pid}` }));
-vi.mock('../config.js', async () => {
-  const actual = await vi.importActual<typeof import('../config.js')>('../config.js');
-  return { ...actual, DATA_DIR: TEST_DIR };
-});
+vi.mock('../env.js', () => ({ readEnvFile: () => ({}) }));
+vi.mock('../log.js', () => ({ log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
 
 import { FAILURE_NOTICE_FIELD } from './cli.js';
 import { getChannelAdapterExact, initChannelAdapters, teardownChannelAdapters } from './channel-registry.js';
@@ -38,28 +33,115 @@ import { _resetEnginePathsForTests, setEnginePaths } from '../engine/paths.js';
 let nextEvent: ((event: InboundEvent) => void) | null = null;
 let nextChat: (() => void) | null = null;
 
-beforeAll(async () => {
-  fs.mkdirSync(TEST_DIR, { recursive: true });
+let TEST_DIR: string;
+let adapter: ChannelAdapter;
+
+beforeEach(() => {
+  TEST_DIR = fs.mkdtempSync('/tmp/cli-test-');
   setEnginePaths({ dataDir: TEST_DIR });
-  await initChannelAdapters(() => ({
-    onInbound() {
-      nextChat?.();
-    },
-    onInboundEvent(event) {
-      nextEvent?.(event);
-    },
-    onMetadata() {},
-    onAction() {},
-  }));
 });
 
-afterAll(async () => {
+async function start() {
+  await initChannelAdapters((instance) => {
+    adapter = instance;
+    return {
+      onInbound() {
+        nextChat?.();
+      },
+      onInboundEvent(event) {
+        nextEvent?.(event);
+      },
+      onMetadata() {},
+      onAction() {},
+    };
+  });
+}
+
+afterEach(async () => {
+  vi.restoreAllMocks();
   try {
     await teardownChannelAdapters();
   } finally {
     _resetEnginePathsForTests();
     fs.rmSync(TEST_DIR, { recursive: true, force: true });
   }
+});
+
+describe('cli channel: socket setup', () => {
+  it('publishes a verified private socket at the existing path without changing the parent', async () => {
+    fs.chmodSync(TEST_DIR, 0o755);
+    await start();
+    expect(adapter.isConnected()).toBe(true);
+    const sock = path.join(TEST_DIR, 'cli.sock');
+    const endpoint = fs.realpathSync(sock);
+    const directory = fs.lstatSync(path.dirname(endpoint));
+    expect(directory.uid).toBe(process.geteuid!());
+    expect(directory.mode & 0o7777).toBe(0o700);
+    expect(fs.statSync(sock).isSocket()).toBe(true);
+    expect(fs.statSync(sock).mode & 0o7777).toBe(0o600);
+    expect(fs.statSync(TEST_DIR).mode & 0o7777).toBe(0o755);
+    await adapter.teardown();
+    expect(fs.readdirSync(TEST_DIR)).toEqual([]);
+  });
+
+  it.each(['throws', 'wrong mode'])('closes the listener and rolls back if chmod %s', async (failure) => {
+    const chmod = fs.chmodSync;
+    const change = vi.spyOn(fs, 'chmodSync').mockImplementation((file) => {
+      if (failure === 'throws') throw new Error('chmod failed');
+      chmod(file, 0o700);
+    });
+    const close = vi.spyOn(net.Server.prototype, 'close');
+    await start();
+    expect(change).toHaveBeenCalledOnce();
+    expect(close).toHaveBeenCalledOnce();
+    expect(adapter.isConnected()).toBe(false);
+    expect(getChannelAdapterExact('cli')).toBeUndefined();
+    expect(fs.readdirSync(TEST_DIR)).toEqual([]);
+  });
+
+  it('refuses a shared writable parent without tightening its mode', async () => {
+    fs.chmodSync(TEST_DIR, 0o770);
+    await start();
+    expect(adapter.isConnected()).toBe(false);
+    expect(fs.statSync(TEST_DIR).mode & 0o7777).toBe(0o770);
+    expect(fs.readdirSync(TEST_DIR)).toEqual([]);
+  });
+
+  it('rejects a non-private socket directory before binding and removes the empty fixture', async () => {
+    const mkdir = fs.mkdtempSync;
+    vi.spyOn(fs, 'mkdtempSync').mockImplementation((prefix) => {
+      const dir = mkdir(prefix);
+      fs.chmodSync(dir, 0o755);
+      return dir;
+    });
+    const listen = vi.spyOn(net.Server.prototype, 'listen');
+    await start();
+    expect(adapter.isConnected()).toBe(false);
+    expect(listen).not.toHaveBeenCalled();
+    expect(fs.readdirSync(TEST_DIR)).toEqual([]);
+  });
+
+  it('leaves a pre-existing entry untouched on setup failure and teardown', async () => {
+    const sock = path.join(TEST_DIR, 'cli.sock');
+    fs.writeFileSync(sock, 'existing');
+    await start();
+    expect(adapter.isConnected()).toBe(false);
+    await adapter.teardown();
+    expect(fs.readdirSync(TEST_DIR)).toEqual(['cli.sock']);
+    expect(fs.readFileSync(sock, 'utf8')).toBe('existing');
+  });
+
+  it('does not clean up a replacement at the verified socket path', async () => {
+    let replacement = '';
+    vi.spyOn(fs, 'chmodSync').mockImplementation((file) => {
+      replacement = String(file);
+      fs.renameSync(replacement, `${replacement}.old`);
+      fs.writeFileSync(replacement, 'replacement', { mode: 0o600 });
+    });
+    await start();
+    expect(adapter.isConnected()).toBe(false);
+    expect(fs.readFileSync(replacement, 'utf8')).toBe('replacement');
+  });
 });
 
 /** Write one routed (`to`-bearing) line over the socket; resolve with the event the adapter handed the host. */
@@ -74,6 +156,7 @@ function routed(to: Record<string, unknown>): Promise<InboundEvent> {
 }
 
 describe('cli channel: routed message carries to.instance', () => {
+  beforeEach(start);
   const to = { channelType: 'telegram', platformId: 'telegram:42', threadId: null };
 
   it('stamps a named instance onto the InboundEvent', async () => {
@@ -128,6 +211,7 @@ async function deliverToChat(content: Record<string, unknown>): Promise<Record<s
 }
 
 describe('cli channel: chat delivery', () => {
+  beforeEach(start);
   it('forwards the failureNotice flag on a runner failure notice', async () => {
     const line = await deliverToChat({
       text: "Sorry, something went wrong and I couldn't answer. Whoever runs this NanoClaw can look into it using the logs: https://docs.nanoclaw.dev/operate/troubleshooting#start-here",

@@ -70,14 +70,27 @@ const CLI_DEFAULTS: ChannelDefaults = {
   mentions: 'never',
 };
 
-// Resolved lazily so `setEnginePaths()` overrides apply even when this module
-// is loaded before the embedding host has finished configuring paths.
-function socketPath(): string {
-  return path.join(getEnginePaths().dataDir, 'cli.sock');
+function sameFile(a: fs.Stats, b: fs.Stats): boolean {
+  return a.dev === b.dev && a.ino === b.ino && a.uid === b.uid && (a.mode & 0o170000) === (b.mode & 0o170000);
+}
+
+function removeOwned(file: string, created: fs.Stats): void {
+  try {
+    const current = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!current || !sameFile(created, current)) return;
+    if (created.isDirectory()) fs.rmdirSync(file);
+    else fs.unlinkSync(file);
+  } catch (err) {
+    log.warn('Failed to clean up CLI socket resource', { file, err });
+  }
+}
+
+async function closeServer(server: net.Server): Promise<void> {
+  await new Promise<void>((resolve) => server.close(() => resolve()));
 }
 
 function createAdapter(): ChannelAdapter {
-  let server: net.Server | null = null;
+  let shutdown: (() => Promise<void>) | null = null;
   let client: net.Socket | null = null;
 
   const adapter: ChannelAdapter = {
@@ -87,35 +100,72 @@ function createAdapter(): ChannelAdapter {
     defaults: CLI_DEFAULTS,
 
     async setup(config: ChannelSetup): Promise<void> {
-      const sock = socketPath();
-
-      // Stale socket cleanup: a previous run that crashed may have left the
-      // file behind, and net.createServer refuses to bind to an existing path.
-      try {
-        fs.unlinkSync(sock);
-      } catch (err) {
-        const e = err as NodeJS.ErrnoException;
-        if (e.code !== 'ENOENT') {
-          log.warn('Failed to unlink stale CLI socket (will try to bind anyway)', { sock, err });
-        }
+      const uid = process.geteuid?.();
+      const { dataDir } = getEnginePaths();
+      const sock = path.join(dataDir, 'cli.sock');
+      const parent = fs.statSync(dataDir);
+      if (uid === undefined || parent.uid !== uid || (parent.mode & 0o022) !== 0) {
+        throw new Error('CLI socket requires an owner-controlled data directory');
       }
 
-      server = net.createServer((socket) => handleConnection(socket, config));
-      await new Promise<void>((resolve, reject) => {
-        server!.once('error', reject);
-        server!.listen(sock, () => {
-          // Tighten perms so only the owner can connect. Unix socket files
-          // obey filesystem perms — 0700 on the socket means other local
-          // users can't send into this agent.
-          try {
-            fs.chmodSync(sock, 0o600);
-          } catch (err) {
-            log.warn('Failed to chmod CLI socket (continuing)', { sock, err });
-          }
-          log.info('CLI channel listening', { sock });
-          resolve();
-        });
+      // Directory traversal protects the endpoint even where socket mode is
+      // ignored. Keep the bind path as short as the original cli.sock path.
+      let ready = false;
+      const server = net.createServer((socket) => {
+        if (!ready) return socket.destroy();
+        handleConnection(socket, config);
       });
+      const dir = fs.mkdtempSync(path.join(dataDir, path.sep));
+      const directory = fs.lstatSync(dir);
+      if (!directory.isDirectory() || directory.uid !== uid) throw new Error('Unexpected CLI directory owner or type');
+      const bindPath = path.join(dir, 'b');
+      const endpoint = path.join(dir, 's');
+      let bound: fs.Stats | undefined;
+      let link: fs.Stats | undefined;
+      const cleanup = async () => {
+        ready = false;
+        await closeServer(server);
+        if (link) removeOwned(sock, link);
+        if (bound) removeOwned(endpoint, bound);
+        removeOwned(dir, directory);
+      };
+      try {
+        if ((directory.mode & 0o7777) !== 0o700) throw new Error('CLI socket requires a private 0700 directory');
+        await new Promise<void>((resolve, reject) => {
+          server.once('error', reject);
+          server.listen(bindPath, resolve);
+        });
+        const initial = fs.lstatSync(bindPath);
+        if (!initial.isSocket() || initial.uid !== uid) throw new Error('Unexpected CLI socket owner or type');
+        // libuv unlinks its original bind path on close. Move the socket
+        // before publication so a replacement is never removed by close().
+        fs.renameSync(bindPath, endpoint);
+        bound = initial;
+        fs.chmodSync(endpoint, 0o600);
+        const currentDir = fs.lstatSync(dir);
+        if (!sameFile(directory, currentDir) || (currentDir.mode & 0o7777) !== 0o700) {
+          throw new Error('Could not verify private CLI socket directory');
+        }
+        const verified = fs.lstatSync(endpoint);
+        if (!verified.isSocket() || !sameFile(initial, verified) || (verified.mode & 0o7777) !== 0o600) {
+          throw new Error('Could not verify owner-only CLI socket mode 0600');
+        }
+        // Publish only after verification. Never unlink an existing entry:
+        // even an owner-matching socket could belong to another listener.
+        const target = path.relative(dataDir, endpoint);
+        fs.symlinkSync(target, sock);
+        const published = fs.lstatSync(sock);
+        if (!published.isSymbolicLink() || published.uid !== uid || fs.readlinkSync(sock) !== target) {
+          throw new Error('Could not verify CLI socket link');
+        }
+        link = published;
+        log.info('CLI channel listening', { sock });
+        ready = true;
+        shutdown = cleanup;
+      } catch (err) {
+        await cleanup();
+        throw err;
+      }
     },
 
     async teardown(): Promise<void> {
@@ -127,22 +177,13 @@ function createAdapter(): ChannelAdapter {
         }
         client = null;
       }
-      if (server) {
-        await new Promise<void>((resolve) => {
-          server!.close(() => resolve());
-        });
-        server = null;
-      }
-      // Remove the socket file so a relaunch doesn't trip over it.
-      try {
-        fs.unlinkSync(socketPath());
-      } catch {
-        // swallow
-      }
+      const stop = shutdown;
+      shutdown = null;
+      await stop?.();
     },
 
     isConnected(): boolean {
-      return server !== null;
+      return shutdown !== null;
     },
 
     async deliver(platformId, _threadId, message: OutboundMessage): Promise<string | undefined> {
