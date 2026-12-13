@@ -1,27 +1,27 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
 
-import { getPendingMessages } from './db/messages-in.js';
+import { getPendingMessages, markProcessing } from './db/messages-in.js';
 import { getUndeliveredMessages } from './db/messages-out.js';
 import { getCurrentReplyRoute, getContinuation, setContinuation } from './db/session-state.js';
 import { getAgentMailbox } from './mailbox/index.js';
 import { closeSessionDb, getInboundDb, initTestSessionDb } from './mailbox/sqlite/connection.js';
 import { FAILED_TURN_KEY, type FailedTurnRecord } from './failed-turn-notice.js';
-import { runPollLoop } from './poll-loop.js';
+import { processQuery, runPollLoop } from './poll-loop.js';
 import type { AgentProvider, ProviderEvent, ProviderExchange } from './providers/types.js';
-import { GENERIC_FAILURE_NOTICE } from './formatter.js';
+import { extractRouting, formatMessages, GENERIC_FAILURE_NOTICE } from './formatter.js';
 
 const CONTRACT = { textDelivery: 'mid-turn-complete', commands: { formatting: 'xml' } } as const;
 const DIAGNOSTIC = 'Private native provider diagnostic';
 const NOTICE = GENERIC_FAILURE_NOTICE;
 
-function insertMessage(id: string, threadId: string, kind = 'chat', text = id): void {
+function insertMessage(id: string, threadId: string, kind = 'chat', text = id, senderId = 'slack:one'): void {
   getInboundDb()
     .prepare(
       `INSERT INTO messages_in
        (id, kind, timestamp, status, trigger, platform_id, channel_type, thread_id, content)
        VALUES (?, ?, ?, 'pending', 1, 'channel-1', 'slack', ?, ?)`,
     )
-    .run(id, kind, new Date().toISOString(), threadId, JSON.stringify({ text, prompt: text }));
+    .run(id, kind, new Date().toISOString(), threadId, JSON.stringify({ text, prompt: text, senderId }));
 }
 
 function insertAgentMessage(id: string, content: object): void {
@@ -113,6 +113,61 @@ async function runFailure(
 }
 
 describe('provider throws with active or queued turns', () => {
+  it('keeps separate requests for two senders behind one visible error in the same thread', async () => {
+    insertMessage('first', 'shared');
+    const rows = getPendingMessages();
+    markProcessing(['first']);
+    const pushes: string[] = [];
+    async function* events(): AsyncGenerator<ProviderEvent> {
+      yield { type: 'init', continuation: 'session' };
+      insertMessage('second', 'shared', 'chat', 'second', 'slack:two');
+      insertMessage('ambient', 'shared');
+      getInboundDb().exec("UPDATE messages_in SET trigger = 0 WHERE id = 'ambient'");
+      await waitFor(() => pushes.length === 1);
+      insertMessage('mixed-one', 'shared');
+      insertMessage('mixed-two', 'shared', 'chat', 'mixed-two', 'slack:two');
+      await waitFor(() => pushes.length === 2);
+      throw new Error(DIAGNOSTIC);
+    }
+    // Exercise the queue without the optional active-sender deferral gate.
+    await expect(
+      processQuery(
+        { events: events(), push: (text) => pushes.push(text), end: () => {}, abort: () => {} },
+        extractRouting(rows),
+        ['first'],
+        'mock',
+        null,
+        false,
+        'TestBot',
+        [],
+        null,
+        undefined,
+        formatMessages(rows),
+        undefined,
+        false,
+        undefined,
+        rows,
+      ),
+    ).rejects.toThrow(DIAGNOSTIC);
+    expect(visibleRows()).toHaveLength(1);
+    const records = JSON.parse(getAgentMailbox().operations.getState(FAILED_TURN_KEY)!.value) as FailedTurnRecord[];
+    expect(records.map((r) => r.senderId)).toEqual(['slack:one', 'slack:two']);
+    expect(records[0].excerpt).toContain('>first</message>');
+    expect(records[0].excerpt).not.toContain('second');
+    expect(records[1].excerpt).toContain('>second</message>');
+    expect(records[1].excerpt).not.toContain('first');
+    for (const record of records) expect(record.excerpt).not.toMatch(/ambient|mixed-/);
+  });
+
+  it('remembers the original request when a wrapping retry throws', async () => {
+    await runFailure(async function* (pushes) {
+      yield { type: 'result', text: 'unwrapped answer' };
+      await waitFor(() => pushes.length === 1);
+      throw new Error(DIAGNOSTIC);
+    });
+    expect(rememberedByThread()['thread-a']).toContain('>request-a</message>');
+  });
+
   it('handoff turn answering, provider throws: the answered request is not remembered', async () => {
     await runFailure(
       async function* (pushes) {
@@ -169,7 +224,7 @@ describe('provider throws with active or queued turns', () => {
       [NOTICE, 'thread-b'],
       [NOTICE, 'thread-d'],
     ]);
-    // Still-queued follow-ups keep their prompts: one marker per route, with
+    // Still-queued follow-ups keep their excerpts: one marker per sender and route, with
     // every unfinished request on that route.
     const remembered = rememberedByThread();
     expect(Object.keys(remembered).sort()).toEqual(['thread-a', 'thread-b', 'thread-d']);

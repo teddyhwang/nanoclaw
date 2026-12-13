@@ -1626,13 +1626,28 @@ it('does not push accumulated-only follow-ups into an active query', async () =>
 });
 
 describe('error result with no <message> envelope', () => {
+  function initialRows() {
+    insertMessage('m1', 'chat', { senderId: 'discord:one', text: 'original request' });
+    insertMessage('context', 'chat', { senderId: 'discord:two', text: 'ambient text' }, { trigger: 0 });
+    getInboundDb().exec("UPDATE messages_in SET platform_id = 'chan-1', channel_type = 'discord'");
+    return getPendingMessages();
+  }
+
+  it('does not infer provenance from a prompt alone', async () => {
+    const { query } = makeResultQuery({ type: 'result', text: null, isError: true });
+    const routing = { ...ERR_ROUTING, senderId: 'discord:one' };
+    await processQuery(query, routing, ['m1'], 'mock', undefined, '<message>x</message>');
+    expect(getAgentMailbox().operations.getState(FAILED_TURN_KEY)).toBeUndefined();
+  });
+
   it('a resend into the still-open query retires that route marker', async () => {
+    const rows = initialRows();
     const pushes: string[] = [];
     async function* events(): AsyncGenerator<ProviderEvent> {
       yield { type: 'init', continuation: 'sess-1' };
       yield { type: 'result', text: null, isError: true };
-      expect(getAgentMailbox().operations.getState(FAILED_TURN_KEY)?.value).toContain('prompt');
-      insertMessage('m2', 'chat', { sender: 'A', text: 'resend' });
+      expect(getAgentMailbox().operations.getState(FAILED_TURN_KEY)?.value).toContain('original request');
+      insertMessage('m2', 'chat', { senderId: 'discord:one', text: 'resend' });
       getInboundDb()
         .prepare("UPDATE messages_in SET platform_id = 'chan-1', channel_type = 'discord' WHERE id = 'm2'")
         .run();
@@ -1642,8 +1657,8 @@ describe('error result with no <message> envelope', () => {
     }
     await processQuery(
       { push: (m) => pushes.push(m), end: () => {}, events: events(), abort: () => {} },
-      { ...ERR_ROUTING },
-      ['m1'],
+      extractRouting(rows),
+      rows.map((row) => row.id),
       'claude',
       null,
       false,
@@ -1651,8 +1666,11 @@ describe('error result with no <message> envelope', () => {
       [],
       null,
       undefined,
-      '<message id="1">prompt</message>',
+      formatMessages(rows),
       undefined,
+      false,
+      undefined,
+      rows,
     );
     expect(pushes[0]).toContain('resend');
     expect(pushes.some((p) => p.includes('<failed_request>'))).toBe(false);
@@ -1662,11 +1680,12 @@ describe('error result with no <message> envelope', () => {
   it('delivers a safe failure notice to the triggering channel and does not nudge', async () => {
     const budgetText = 'Spending limit reached. Add your own key at https://example.com/keys';
     const { query, pushes } = makeResultQuery({ type: 'result', text: budgetText, isError: true });
-
+    const rows = initialRows();
+    const routing = extractRouting(rows);
     await processQuery(
       query,
-      ERR_ROUTING,
-      ['m1'],
+      routing,
+      rows.map((row) => row.id),
       'claude',
       null,
       false,
@@ -1674,8 +1693,11 @@ describe('error result with no <message> envelope', () => {
       [],
       null,
       undefined,
-      '<message id="1">prompt</message>',
+      formatMessages(rows),
       undefined,
+      false,
+      undefined,
+      rows,
     );
 
     const out = getUndeliveredMessages();
@@ -1692,9 +1714,10 @@ describe('error result with no <message> envelope', () => {
     // B(ii) prototype: the failed request is remembered for the next turn on
     // this route only, and nothing is sent or retried on its own.
     expect(getAgentMailbox().operations.getState(FAILED_TURN_KEY)).toBeDefined();
-    expect(consumeFailedTurnNotice(ERR_ROUTING)).toContain(
-      '<failed_request>\n<message id="1">prompt</message>\n</failed_request>',
-    );
+    expect(consumeFailedTurnNotice({ ...routing, senderId: 'discord:two' })).toBeUndefined();
+    const reminder = consumeFailedTurnNotice(routing);
+    expect(reminder).toContain('>original request</message>');
+    expect(reminder).not.toContain('ambient text');
     expect(getUndeliveredMessages().filter((row) => row.kind === 'chat')).toHaveLength(1);
   });
 

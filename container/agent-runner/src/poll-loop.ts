@@ -47,6 +47,8 @@ import {
   setCurrentReplyRoute,
 } from './db/session-state.js';
 import {
+  FAILED_TURN_EXCERPT_CHARS,
+  type FailedTurnRecord,
   buildFailedTurnRecord,
   clearFailedTurn,
   clearFailedTurnFor,
@@ -1075,6 +1077,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
           continuation,
           midTurnCompleteDelivery,
           config.signal,
+          config.isDreamRun ? undefined : keep,
         );
         sawResult = Boolean(result.sawResult);
         if (result.pressureRotated) {
@@ -1368,6 +1371,7 @@ export function processQuery(
   initialContinuation?: string,
   emitsMidTurnText?: boolean,
   signal?: AbortSignal,
+  initialRows?: MessageInRow[],
 ): Promise<QueryResult>;
 /** Compatibility overload retained for the staged upstream mid-turn suites. */
 export function processQuery(
@@ -1396,6 +1400,7 @@ export async function processQuery(
   initialContinuationArg: string | undefined = undefined,
   emitsMidTurnTextArg = false,
   signalArg?: AbortSignal,
+  initialRows?: MessageInRow[],
 ): Promise<QueryResult> {
   const upstreamCallShape = typeof addressedOrPrompt === 'string' || typeof taskFireContextsOrCapability === 'boolean';
   const activeSender = upstreamCallShape ? null : (activeSenderOrHook as string | null);
@@ -1417,9 +1422,6 @@ export async function processQuery(
   const defaultMidTurnText = upstreamCallShape ? taskFireContextsOrCapability === true : emitsMidTurnTextArg;
   const activeProviderName = (): string => query.delivery?.providerName ?? providerName;
   let textProviderName = activeProviderName();
-  // adoptTurn mutates routing in place; copy so the caller's batch routing
-  // (used for the query error notice) stays the first message's.
-  routing = { ...routing };
   let queryContinuation: string | undefined;
   let done = false;
   let unwrappedNudged = false;
@@ -1628,38 +1630,33 @@ export async function processQuery(
     routing: RoutingContext;
     unwrappedNudged: boolean;
     nudgedWindow?: SeqWindow;
-    /** The pushed prompt, kept so a failed queued turn can be remembered. */
-    prompt?: string;
+    request?: FailedTurnRecord;
   };
   // Retry dedup is bounded to its original turn, never intervening follow-ups.
   let nudgedWindow: SeqWindow | undefined;
   const queuedTurns: QueuedTurn[] = [];
-  // The user request the turn being answered still owes, for the failed-turn
-  // reminder. Tracked explicitly: archivePrompts is shifted at each result and
-  // its head may already be the NEXT turn's prompt. A pressure-handoff turn
-  // owes none (undefined), so it never re-raises an answered request.
-  let answeringPrompt: string | undefined = initialPrompt || undefined;
+  // Keep only a bounded request snapshot, independent of the exchange archive.
+  let answeringRequest = answering && initialRows ? snapshotRequest(routing, initialRows) : undefined;
+  initialRows = undefined;
   const adoptTurn = (next: QueuedTurn): void => {
-    Object.assign(routing, next.routing);
+    // Replace optional provenance too: a senderless push must not inherit an earlier sender.
+    routing = next.routing;
     unwrappedNudged = next.unwrappedNudged;
     nudgedWindow = next.nudgedWindow;
-    answeringPrompt = next.prompt;
+    answeringRequest = next.request;
     publishReplyRoute(routing);
     answering = true;
   };
   // A retry is another provider input, behind any follow-ups already pushed.
-  // Preserve its original route, prompt and retry guards until it is answered.
-  // `userPrompt` is the user request the retry still owes an answer to (a
-  // wrapping retry); the pressure handoff owes none, so it never feeds the
-  // failed-turn reminder.
-  const pushRetry = (prompt: string, retryOf?: SeqWindow, userPrompt?: string): void => {
+  // Only a wrapping retry still owes a user an answer, not a pressure handoff.
+  const pushRetry = (prompt: string, retryOf?: SeqWindow, request?: FailedTurnRecord): void => {
     noteInput();
     query.push(prompt);
     queuedTurns.push({
       routing: { ...routing },
       unwrappedNudged,
       nudgedWindow: retryOf,
-      prompt: userPrompt,
+      request,
     });
     archivePrompts.push(archivePrompts[0] ?? initialPrompt);
   };
@@ -2225,10 +2222,11 @@ export async function processQuery(
         noteInput();
         query.push(prompt, followupImageBlocks.length > 0 ? followupImageBlocks : undefined);
         archivePrompts.push(prompt);
+        const nextRouting = extractRouting(keep);
         const next: QueuedTurn = {
-          routing: extractRouting(keep),
+          routing: nextRouting,
           unwrappedNudged: false,
-          prompt,
+          request: snapshotRequest(nextRouting, keep),
         };
         // The user wrote again on a route with an unfinished-request marker:
         // this still-open thread already holds the failed turn, so retire the
@@ -2396,7 +2394,7 @@ export async function processQuery(
             if (next) adoptTurn(next);
             else {
               answering = false;
-              answeringPrompt = undefined;
+              answeringRequest = undefined;
             }
             dispatchingResult = false;
             continue;
@@ -2467,7 +2465,7 @@ export async function processQuery(
                   authFailure ? AUTH_FAILURE_USER_TEXT : (event.error ?? FAILED_RUN_USER_TEXT),
                   { provider: deliveryProviderName, detail: archivedResult, rawError: event.error },
                 );
-                rememberFailedTurn(routing, isTaskTurn, [answeringPrompt]);
+                if (answeringRequest) rememberFailedTurn(answeringRequest);
               }
               notifyExchangeComplete(onExchangeComplete, {
                 prompt: archivePrompts[0] ?? initialPrompt,
@@ -2507,7 +2505,7 @@ export async function processQuery(
                     ? buildInformedWrapNudge(sentThisTurn, undelivered ?? '', destinations, refusedBlocks)
                     : retryPrompt,
                   { after: turnStartSeq, upto: maxOutboundSeq() },
-                  answeringPrompt,
+                  answeringRequest,
                 );
                 pushAddressed.push(resultAddressed);
                 pushChat.push(resultChat);
@@ -2653,7 +2651,7 @@ export async function processQuery(
           if (next) adoptTurn(next);
           else {
             answering = false;
-            answeringPrompt = undefined;
+            answeringRequest = undefined;
           }
           dispatchingResult = false;
         } else if (event.type === 'progress' && event.message.startsWith('Context compacted')) {
@@ -2722,36 +2720,11 @@ export async function processQuery(
       // only one notice. Task wakes have no human chat endpoint. The host picks
       // an a2a reply's session by in_reply_to, so agent routes also compare it.
       // A turn woken only by failure notices sends none.
-      const failedRoutes = [...(answering ? [routing] : []), ...queuedTurns.map((turn) => turn.routing)];
-      // Every unfinished prompt per route (answering turn first, then queued
-      // follow-ups in push order) for the next-turn reminder. A retry
-      // re-queues the original prompt, so identical prompts collapse.
-      const failedPrompts = [
-        ...(answering ? [{ routing, prompt: answeringPrompt }] : []),
-        ...queuedTurns.map((turn) => ({ routing: turn.routing, prompt: turn.prompt })),
-      ];
-      const promptsFor = (target: RoutingContext): string[] => [
-        ...new Set(
-          failedPrompts
-            .filter(
-              (entry) =>
-                entry.routing.platformId === target.platformId &&
-                entry.routing.channelType === target.channelType &&
-                entry.routing.threadId === target.threadId,
-            )
-            .map((entry) => entry.prompt)
-            .filter((prompt): prompt is string => !!prompt),
-        ),
-      ];
+      const includeActive = answering && (!mostRecentTaskContext() || (pushAddressed[resultIndex] ?? false));
+      const failedTurns = [...(includeActive ? [{ routing, request: answeringRequest }] : []), ...queuedTurns];
       const noticed: RoutingContext[] = [];
-      for (const target of failedRoutes) {
-        if (
-          (target === routing && mostRecentTaskContext() && !(pushAddressed[resultIndex] ?? false)) ||
-          !target.platformId ||
-          !target.channelType ||
-          target.failureNoticeWake
-        )
-          continue;
+      for (const { routing: target } of failedTurns) {
+        if (!target.platformId || !target.channelType || target.failureNoticeWake) continue;
         if (
           noticed.some(
             (prior) =>
@@ -2769,9 +2742,25 @@ export async function processQuery(
             detail: errMsg,
             rawError: errMsg,
           });
-          // A task-attributed answering turn was skipped above, so every
-          // target here is an interactive (or a2a, filtered by eligibility) turn.
-          rememberFailedTurn(target, false, promptsFor(target));
+          // One visible error per route, but separate requests for each sender.
+          const bySender = new Map<string, FailedTurnRecord>();
+          for (const { request } of failedTurns) {
+            if (
+              !request ||
+              request.platformId !== target.platformId ||
+              request.channelType !== target.channelType ||
+              request.threadId !== target.threadId
+            )
+              continue;
+            const prior = bySender.get(request.senderId);
+            if (!prior) bySender.set(request.senderId, { ...request });
+            else if (prior.excerpt.length <= FAILED_TURN_EXCERPT_CHARS) {
+              const text = `${prior.excerpt}\n${request.excerpt}`;
+              prior.excerpt =
+                text.length > FAILED_TURN_EXCERPT_CHARS ? `${text.slice(0, FAILED_TURN_EXCERPT_CHARS)}…` : text;
+            }
+          }
+          for (const request of bySender.values()) rememberFailedTurn(request);
         } catch (noticeError) {
           log(
             `Failed to deliver query error notice: ${noticeError instanceof Error ? noticeError.message : String(noticeError)}`,
@@ -2909,13 +2898,19 @@ async function deliverProviderFile(providerPath: string, routing: RoutingContext
   log(`Provider file staged for automatic delivery: ${filename}`);
 }
 
-/** Never lets bookkeeping break failure handling. */
-function rememberFailedTurn(routing: RoutingContext, isTaskTurn: boolean, prompts: Array<string | undefined>): void {
-  const known = prompts.filter((prompt): prompt is string => !!prompt);
-  if (known.length === 0 || !failedTurnEligible(routing, isTaskTurn)) return;
+function snapshotRequest(routing: RoutingContext, rows: MessageInRow[]): FailedTurnRecord | undefined {
   try {
-    const record = buildFailedTurnRecord(routing, known);
-    if (record) recordFailedTurn(record);
+    return buildFailedTurnRecord(routing, rows) ?? undefined;
+  } catch (err) {
+    log(`Failed to snapshot request: ${err instanceof Error ? err.message : String(err)}`);
+    return undefined;
+  }
+}
+
+/** Start the TTL at failure, not when the request entered the queue. */
+function rememberFailedTurn(request: FailedTurnRecord): void {
+  try {
+    recordFailedTurn({ ...request, failedAt: new Date().toISOString() });
   } catch (err) {
     log(`Failed to record failed-turn notice: ${err instanceof Error ? err.message : String(err)}`);
   }
