@@ -132,10 +132,11 @@ TELEGRAM_BOT_TOKEN={{bot_token}}
 ```
 Confirm the token works and capture the bot's handle — `getMe` returns the bot
 account and fails here if the token is bad. You'll use the handle to open the
-right chat just before pairing:
+right chat just before pairing. Feed the URL to curl as private configuration on
+stdin, never as a command argument:
 
-```nc:run capture:bot_username effect:fetch
-curl -sf https://api.telegram.org/bot{{bot_token}}/getMe | jq -er '.result.username'
+```nc:run capture:bot_username effect:fetch validate:^[A-Za-z0-9_]+$
+pnpm exec tsx -e 'import { envValue } from "./src/env.ts"; const token = envValue("TELEGRAM_BOT_TOKEN"); if (!token || !/^[0-9]+:[A-Za-z0-9_-]{35,}$/.test(token)) process.exit(1); console.log(`url = "https://api.telegram.org/bot${token}/getMe"`)' | curl -qsf -K - | jq -er '.result.username'
 ```
 
 ### Add another bot
@@ -167,30 +168,27 @@ The second bot is created with @BotFather exactly like the first. Tell the user:
 Create the second Telegram bot: message @BotFather, send /newbot and follow the prompts (its own friendly name, then a username that must end in "bot"), and copy the token it gives you. It must be a different bot from the one already configured. Planning to use it in group chats? Send /mybots → that bot → Bot Settings → Group Privacy → Turn off.
 ```
 
-Then confirm its token with `getMe` as above:
+Use the hidden terminal prompt, not chat or a command argument. Confirm the
+second token with `getMe` and reject the same bot before writing anything.
+Pipe the validated token directly to `set-env --stdin` under the suffixed key.
+Only the public handle goes back to the wizard.
 
-```nc:prompt bot_token_2 secret validate:^[0-9]+:[A-Za-z0-9_-]{35,}$ when:add_another=yes
-Paste the second bot's token from BotFather (looks like `123456:ABC-DEF...`). It must belong to a different bot than the one already configured.
+```nc:run effect:step capture:bot_username_2=BOT_USERNAME when:add_another=yes
+set +x
+set -eo pipefail
+[[ -t 0 ]] || exit 1
+printf 'Paste the second bot token from BotFather (hidden):\n'
+unset token
+IFS= read -rs token
+[[ $token =~ ^[0-9]+:[A-Za-z0-9_-]{35,}$ ]] || exit 1
+handle=$(builtin printf 'url = "https://api.telegram.org/bot%s/getMe"\n' "$token" | curl -qsf -K - | jq -er '.result.username')
+[[ $handle =~ ^[A-Za-z0-9_]+$ && $handle != '{{bot_username}}' ]] || exit 1
+builtin printf '%s\n' "$token" | pnpm exec tsx setup/index.ts --step set-env -- --key TELEGRAM_BOT_TOKEN_{{bot_name_env}} --stdin
+printf '=== NANOCLAW SETUP: TELEGRAM ===\nBOT_USERNAME: %s\nSTATUS: success\n=== END ===\n' "$handle"
 ```
-```nc:run capture:bot_username_2 effect:fetch when:add_another=yes
-curl -sf https://api.telegram.org/bot{{bot_token_2}}/getMe | jq -er '.result.username'
-```
 
-A second token that resolves to the same bot as the first (its handle matches) is
-refused here, before anything is written: it would only start a second poller on
-that bot, which the adapter refuses at startup anyway.
+Merge the public instance name with the names already in `TELEGRAM_INSTANCES`:
 
-```nc:run effect:check when:add_another=yes
-[ "{{bot_username_2}}" != "{{bot_username}}" ]
-```
-
-Store the token under its suffixed key and list the name in `TELEGRAM_INSTANCES`,
-merged with the names already there. Both writes go through the `set-env` step,
-which updates an existing key and logs the key, never the value:
-
-```nc:run effect:step when:add_another=yes
-pnpm exec tsx setup/index.ts --step set-env -- --key TELEGRAM_BOT_TOKEN_{{bot_name_env}} --value {{bot_token_2}}
-```
 ```nc:run effect:step when:add_another=yes
 pnpm exec tsx setup/index.ts --step set-env -- --key TELEGRAM_INSTANCES --value "$({ sed -n 's/^TELEGRAM_INSTANCES=//p' .env; echo {{bot_name}}; } | tr ',' '\n' | grep . | sort -u | paste -sd, -)"
 ```

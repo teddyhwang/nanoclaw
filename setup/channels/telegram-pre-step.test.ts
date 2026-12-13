@@ -137,7 +137,6 @@ describe('telegram pre-step', () => {
 // and the getMe curl are stubbed; the effect:step commands (set-env writes,
 // pairing) are recorded by a stubbed execStream that answers the pairing fields.
 const OLD_TOKEN = '123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'; // valid shape: the reuse offer covers bot_token
-const NEW_TOKEN = '987654321:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB';
 const PAIR_DEFAULT = 'pnpm exec tsx setup/index.ts --step pair-telegram -- --intent main';
 
 function wizardRoot(env: string): string {
@@ -167,18 +166,19 @@ async function runTelegramWizard(root: string) {
     projectRoot: root,
     exec: (cmd: string): string => {
       execs.push(cmd);
+      if (cmd.includes('getMe')) return 'nanoclaw_bot';
       if (/^(git|pnpm|bash)\b/.test(cmd) || cmd.includes('git show ')) return '';
-      if (cmd.startsWith('curl')) return cmd.includes(NEW_TOKEN) ? 'mega_bot' : 'nanoclaw_bot';
       return execFileSync('bash', ['-c', cmd], { cwd: root, encoding: 'utf-8' });
     },
     execStream: async (cmd) => {
       steps.push(cmd);
+      if (cmd.includes('getMe')) return { ok: true, fields: { BOT_USERNAME: 'mega_bot' } };
       return { ok: true, fields: { PLATFORM_ID: 'telegram:555', ADMIN_USER_ID: '555' } };
     },
     resolveRemote: () => 'origin',
     resolveInput: async (name) => {
       asked.push(name);
-      return name === 'bot_token_2' ? NEW_TOKEN : undefined;
+      return undefined;
     },
     confirm: async (message: string) => {
       confirms.push(message);
@@ -210,10 +210,10 @@ describe('wizard flow through the registered pre-step (add-telegram SKILL.md)', 
 
     const r = await runTelegramWizard(root);
 
-    expect(r.asked).toEqual(['bot_token_2']); // add_another, bot_name and bot_token were pre-bound
+    expect(r.asked).toEqual([]); // The step reads the second token privately, outside command substitution.
     expect(r.confirms).toEqual([]); // no "Found an existing TELEGRAM_BOT_TOKEN. Use it?" after the operator already chose
     expect(r.steps).toEqual([
-      `pnpm exec tsx setup/index.ts --step set-env -- --key TELEGRAM_BOT_TOKEN_MEGA --value ${NEW_TOKEN}`,
+      expect.stringContaining('| pnpm exec tsx setup/index.ts --step set-env -- --key TELEGRAM_BOT_TOKEN_MEGA --stdin'),
       expect.stringContaining('--step set-env -- --key TELEGRAM_INSTANCES --value "$('),
       `${PAIR_DEFAULT} --instance telegram-mega`,
     ]);

@@ -11,7 +11,7 @@
 // .env: local shell (the probe, tr, the sed/sort/paste merge, echo, both checks)
 // runs for real; git, pnpm, the restart and the getMe curl are recorded and
 // answered by stubs.
-import { execFileSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -41,12 +41,7 @@ interface Recorded {
   envAfter: string;
 }
 
-async function run(
-  envBefore: string,
-  inputs: Record<string, string>,
-  // What the stubbed getMe answers per curl: by default each token resolves to its own bot.
-  getMe: (cmd: string) => string = (cmd) => (cmd.includes(NEW_TOKEN) ? 'mega_bot' : 'nanoclaw_bot'),
-): Promise<Recorded> {
+async function run(envBefore: string, inputs: Record<string, string>, secondHandle = 'mega_bot'): Promise<Recorded> {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoclaw-tg-flow-'));
   fs.mkdirSync(path.join(root, 'src/channels'), { recursive: true });
   fs.mkdirSync(path.join(root, 'setup'), { recursive: true });
@@ -64,11 +59,34 @@ async function run(
     inputs,
     exec: (cmd) => {
       execs.push(cmd);
+      if (cmd.includes('getMe')) return 'nanoclaw_bot';
       if (/^(git|pnpm|bash)\b/.test(cmd) || cmd.includes('git show ')) return '';
-      if (cmd.startsWith('curl')) return getMe(cmd);
       return execFileSync('bash', ['-c', cmd], { cwd: root, encoding: 'utf-8' });
     },
     execStream: async (cmd) => {
+      if (cmd.includes('getMe')) {
+        // Exercise the gate and pipe with only shell builtins and synthetic stdin.
+        const mocks = `
+          curl() { IFS= read -r config && [[ $config == *'/getMe'* ]]; }
+          jq() { printf '%s\\n' "$HANDLE"; }
+          pnpm() { IFS= read -r line && printf '%s' "$line" > received; }
+        `;
+        const result = spawnSync('/bin/bash', ['-c', mocks + cmd.replace('[[ -t 0 ]]', 'true')], {
+          cwd: root,
+          env: { PATH: '', HANDLE: secondHandle },
+          input: NEW_TOKEN + '\n',
+          encoding: 'utf8',
+        });
+        const received = path.join(root, 'received');
+        if (fs.existsSync(received)) {
+          steps.push(cmd);
+          expect(fs.readFileSync(received, 'utf8')).toBe(NEW_TOKEN);
+        }
+        return {
+          ok: result.status === 0,
+          fields: { BOT_USERNAME: result.stdout.match(/^BOT_USERNAME: (.+)$/m)?.[1] ?? '' },
+        };
+      }
       steps.push(cmd);
       // set-env itself is trunk code (setup/set-env.ts); only its value
       // pipeline is the skill's own, so that is what runs here.
@@ -114,7 +132,7 @@ describe('Telegram add-another-bot path (add-telegram SKILL.md)', () => {
 
   it('rerun, add another bot: suffixed token key, merged TELEGRAM_INSTANCES, instance-bound pairing, first bot untouched', async () => {
     const env = `TELEGRAM_BOT_TOKEN=${OLD_TOKEN}\nTELEGRAM_INSTANCES=mega\n`;
-    const r = await run(env, { bot_token: OLD_TOKEN, add_another: 'yes', bot_name: 'gh-bot', bot_token_2: NEW_TOKEN });
+    const r = await run(env, { bot_token: OLD_TOKEN, add_another: 'yes', bot_name: 'gh-bot' });
     expect(fullyApplied(r.res)).toBe(true);
     expect(r.res.vars).toMatchObject({
       add_another: 'yes',
@@ -126,10 +144,13 @@ describe('Telegram add-another-bot path (add-telegram SKILL.md)', () => {
       owner_handle: '555',
     });
     expect(r.steps).toEqual([
-      `pnpm exec tsx setup/index.ts --step set-env -- --key TELEGRAM_BOT_TOKEN_GH_BOT --value ${NEW_TOKEN}`,
+      expect.stringContaining(
+        '| pnpm exec tsx setup/index.ts --step set-env -- --key TELEGRAM_BOT_TOKEN_GH_BOT --stdin',
+      ),
       expect.stringContaining('--step set-env -- --key TELEGRAM_INSTANCES --value "$('),
       `${PAIR_DEFAULT} --instance telegram-gh-bot`,
     ]);
+    for (const token of [OLD_TOKEN, NEW_TOKEN]) expect([...r.execs, ...r.steps].join('\n')).not.toContain(token);
     expect(r.envValues).toEqual(['gh-bot,mega']); // existing names kept, new one merged, no duplicates
     expect(r.res.operatorMessages).toEqual([
       expect.stringMatching(/^Create the second Telegram bot/),
@@ -142,7 +163,7 @@ describe('Telegram add-another-bot path (add-telegram SKILL.md)', () => {
 
   it('rerun, add another bot under a taken name: the collision check refuses before any write, restart or pairing', async () => {
     const env = `TELEGRAM_BOT_TOKEN=${OLD_TOKEN}\nTELEGRAM_INSTANCES=mega\nTELEGRAM_BOT_TOKEN_MEGA=${NEW_TOKEN}\n`;
-    const r = await run(env, { bot_token: OLD_TOKEN, add_another: 'yes', bot_name: 'mega', bot_token_2: NEW_TOKEN });
+    const r = await run(env, { bot_token: OLD_TOKEN, add_another: 'yes', bot_name: 'mega' });
     expect(fullyApplied(r.res)).toBe(false);
     expect(r.res.agentTasks[0]).toMatchObject({ kind: 'run', prose: expect.stringContaining('Add another bot') });
     expect(r.steps).toEqual([]);
@@ -153,13 +174,10 @@ describe('Telegram add-another-bot path (add-telegram SKILL.md)', () => {
   it('rerun, add another bot with a token for the bot already configured: the same-bot check refuses before any write, restart or pairing', async () => {
     const env = `TELEGRAM_BOT_TOKEN=${OLD_TOKEN}\n`;
     // A different token string (a BotFather /token regeneration) that getMe resolves to the first bot.
-    const r = await run(
-      env,
-      { bot_token: OLD_TOKEN, add_another: 'yes', bot_name: 'mega', bot_token_2: NEW_TOKEN },
-      () => 'nanoclaw_bot',
-    );
+    const r = await run(env, { bot_token: OLD_TOKEN, add_another: 'yes', bot_name: 'mega' }, 'nanoclaw_bot');
     expect(fullyApplied(r.res)).toBe(false);
-    expect(r.res.vars).toMatchObject({ bot_username: 'nanoclaw_bot', bot_username_2: 'nanoclaw_bot' });
+    expect(r.res.vars.bot_username).toBe('nanoclaw_bot');
+    expect(r.res.vars.bot_username_2).toBeUndefined();
     expect(r.res.agentTasks[0]).toMatchObject({ kind: 'run', prose: expect.stringContaining('same bot') });
     expect(r.steps).toEqual([]);
     expect(r.execs.some((c) => /restart\.sh/.test(c))).toBe(false);

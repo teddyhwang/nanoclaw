@@ -3,7 +3,8 @@
  *
  * Usage:
  *   pnpm exec tsx setup/index.ts --step set-env -- \
- *     --key TELEGRAM_BOT_TOKEN --value "<token>"
+ *     --key TELEGRAM_BOT_TOKEN --stdin
+ *   Pipe one private line to stdin. Only public settings may use --value.
  *
  * Exists so channel-install flows don't have to invent grep/sed/rm pipelines
  * (which can't be allowlisted tightly — sed can read any file, and each
@@ -14,6 +15,7 @@
 import fs from 'fs';
 import path from 'path';
 import { randomUUID } from 'node:crypto';
+import { buffer } from 'node:stream/consumers';
 
 import { log } from '../src/log.js';
 import { emitStatus } from './status.js';
@@ -96,19 +98,42 @@ export function removeEnvVar(key: string): { existed: boolean } {
   return { existed: true };
 }
 
+const publicSettings = new Set(['DEFAULT_AGENT_PROVIDER', 'TELEGRAM_INSTANCES']);
+
+async function readPrivateLine(): Promise<string> {
+  if (process.stdin.isTTY) throw new Error('Pipe one private line to --stdin instead of typing at a terminal');
+  let value: string;
+  try {
+    value = new TextDecoder('utf-8', { fatal: true }).decode(await buffer(process.stdin)).replace(/\r?\n$/, '');
+  } catch {
+    // A stream error may contain input bytes. Never attach it to a public error.
+    // eslint-disable-next-line preserve-caught-error
+    throw new Error('Could not read UTF-8 input from --stdin');
+  }
+  if (!value.trim()) throw new Error('--stdin requires one non-empty line');
+  return value;
+}
+
 export async function run(args: string[]): Promise<void> {
-  const keyIdx = args.indexOf('--key');
-  const valueIdx = args.indexOf('--value');
-
-  if (keyIdx === -1 || !args[keyIdx + 1]) {
-    throw new Error('--key <KEY> is required');
+  const usage = 'Expected --key <KEY> and exactly one of --stdin or --value <PUBLIC_VALUE>';
+  let key: string | undefined;
+  let value: string | undefined;
+  let stdin = false;
+  for (let i = 0; i < args.length; i++) {
+    const flag = args[i];
+    if (flag === '--stdin' && !stdin) {
+      stdin = true;
+      continue;
+    }
+    const arg = args[++i];
+    if (arg === undefined || arg.startsWith('--')) throw new Error(usage);
+    if (flag === '--key' && key === undefined) key = arg;
+    else if (flag === '--value' && value === undefined) value = arg;
+    else throw new Error(usage);
   }
-  if (valueIdx === -1 || args[valueIdx + 1] === undefined) {
-    throw new Error('--value <VALUE> is required');
-  }
-
-  const key = args[keyIdx + 1];
-  const value = args[valueIdx + 1];
+  if (!key || !/^[A-Z][A-Z0-9_]*$/.test(key) || stdin === (value !== undefined)) throw new Error(usage);
+  if (value === undefined) value = await readPrivateLine();
+  else if (!publicSettings.has(key)) throw new Error('--value is restricted to public settings; use --stdin');
 
   const { existed } = upsertEnvVar(key, value);
   log.info('Updated .env', { key, existed });

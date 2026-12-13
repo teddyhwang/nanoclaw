@@ -1,9 +1,15 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readEnvFile } from '../src/env.js';
-import { removeEnvVar, upsertEnvVar, upsertEnvVars } from './set-env.js';
+import { log } from '../src/log.js';
+import { emitStatus } from './status.js';
+import { removeEnvVar, run, upsertEnvVar, upsertEnvVars } from './set-env.js';
+
+vi.mock('../src/log.js', () => ({ log: { info: vi.fn(), debug: vi.fn() } }));
+vi.mock('./status.js', () => ({ emitStatus: vi.fn() }));
 
 let root: string;
 const cwd = process.cwd();
@@ -15,6 +21,85 @@ afterEach(() => {
   vi.restoreAllMocks();
   fs.rmSync(root, { recursive: true, force: true });
   expect(process.cwd()).toBe(cwd);
+});
+
+describe('set-env input', () => {
+  const key = 'TELEGRAM_BOT_TOKEN_TEST';
+  const args = ['--key', key, '--stdin'];
+
+  function pipe(input: string | Buffer, isTTY = false) {
+    const stream = Object.assign(Readable.from([input]), { isTTY });
+    vi.spyOn(process, 'stdin', 'get').mockReturnValue(stream as typeof process.stdin);
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it.each(['', '\n', '\r\n'])('accepts one line with terminator %# without logging its contents', async (end) => {
+    const value = '  synthetic=value  ';
+    pipe(value + end);
+    await run(args);
+    expect(fs.readFileSync(path.join(root, '.env'), 'utf8')).toBe(`${key}=${value}\n`);
+    expect(log.info).toHaveBeenCalledExactlyOnceWith('Updated .env', { key, existed: false });
+    expect(emitStatus).toHaveBeenCalledExactlyOnceWith('SET_ENV', { KEY: key, EXISTED: false, STATUS: 'success' });
+  });
+
+  it.each(['', '\n', '  ', 'synthetic\n\n', 'synthetic\r', 'synthetic\nother', 'synthetic\0', Buffer.from([255])])(
+    'rejects invalid private input %# without writing or echoing it',
+    async (input) => {
+      pipe(input);
+      await expect(run(args)).rejects.toThrow(/^(?!.*synthetic).*(stdin|multiline)/);
+      expect(fs.readdirSync(root)).toEqual([]);
+      expect(log.info).not.toHaveBeenCalled();
+      expect(emitStatus).not.toHaveBeenCalled();
+    },
+  );
+
+  it('does not expose the underlying stream error', async () => {
+    pipe('');
+    process.stdin.destroy(new Error('synthetic private input'));
+    await expect(run(args)).rejects.toMatchObject({ message: 'Could not read UTF-8 input from --stdin' });
+    expect(fs.readdirSync(root)).toEqual([]);
+  });
+
+  it('refuses an echoing terminal', async () => {
+    pipe('synthetic', true);
+    await expect(run(args)).rejects.toThrow('terminal');
+    expect(fs.readdirSync(root)).toEqual([]);
+  });
+
+  it.each(['TELEGRAM_BOT_TOKEN', key, 'UNKNOWN_SETTING'])('requires stdin for %s', async (name) => {
+    await expect(run(['--key', name, '--value', 'synthetic'])).rejects.toThrow(
+      '--value is restricted to public settings; use --stdin',
+    );
+    expect(fs.readdirSync(root)).toEqual([]);
+  });
+
+  it.each([
+    ['DEFAULT_AGENT_PROVIDER', 'codex'],
+    ['DEFAULT_AGENT_PROVIDER', 'cursor'],
+    ['TELEGRAM_INSTANCES', 'one,two'],
+  ])('allows public --value for %s', async (name, value) => {
+    await run(['--key', name, '--value', value]);
+    expect(readEnvFile([name], root)).toEqual({ [name]: value });
+  });
+
+  it.each([
+    ['--stdin'],
+    ['--key', key],
+    ['--key', key, '--value'],
+    [...args, '--stdin'],
+    [...args, '--value', 'synthetic'],
+    [...args, '--key', key],
+    [...args, 'synthetic'],
+    ['--key', 'DEFAULT_AGENT_PROVIDER', '--value', '--stdin'],
+  ])('rejects malformed or ambiguous options %# before reading', async (...options) => {
+    const stdin = vi.spyOn(process, 'stdin', 'get');
+    await expect(run(options)).rejects.toThrow('exactly one');
+    expect(stdin).not.toHaveBeenCalled();
+    expect(fs.readdirSync(root)).toEqual([]);
+  });
 });
 
 describe('atomic configuration writes', () => {
