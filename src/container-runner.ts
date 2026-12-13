@@ -1914,8 +1914,7 @@ export function composeSessionSpec(input: ComposeSessionSpecInput): SessionSpec 
     networkAccess: gateway.networkAccess,
     hardening: 'standard',
     resources: {
-      cpus: CONTAINER_CPU_LIMIT || undefined,
-      memoryMb: parseMemoryMb(CONTAINER_MEMORY_LIMIT),
+      ...containerResourceLimits(CONTAINER_CPU_LIMIT, CONTAINER_MEMORY_LIMIT),
       pidsLimit: parsePidsLimit(CONTAINER_PIDS_LIMIT),
       shmSizeMb: SHM_SIZE_MB,
     },
@@ -1927,9 +1926,18 @@ export function composeSessionSpec(input: ComposeSessionSpecInput): SessionSpec 
   };
 }
 
+export function containerResourceLimits(cpus: string, memory: string): { cpus: string; memoryMb: number } {
+  const memoryMb = parseMemoryMb(memory);
+  if (!/^\d+(?:\.\d+)?$/.test(cpus) || !Number.isFinite(Number(cpus)) || Number(cpus) < 0.01)
+    throw specInvalid('CONTAINER_CPU_LIMIT must be a positive CPU quota of at least 0.01');
+  if (memoryMb === undefined || !Number.isSafeInteger(memoryMb) || memoryMb < 6)
+    throw specInvalid('CONTAINER_MEMORY_LIMIT must be at least 6 MiB');
+  return { cpus, memoryMb };
+}
+
 /**
  * `CONTAINER_MEMORY_LIMIT` is an operator-facing docker size string ("8g",
- * "512m"). Empty stays undefined — no cap, today's behavior.
+ * "512m"). The parser recognizes Docker's unbounded spelling; composition rejects it.
  *
  * A bare number is bytes, which is Docker's own rule and therefore what an
  * operator's existing value already means. It is preserved rather than

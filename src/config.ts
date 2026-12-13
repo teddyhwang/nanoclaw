@@ -115,11 +115,9 @@ export const IDLE_TIMEOUT = parseInt(process.env.IDLE_TIMEOUT || '120000', 10); 
 export const ACTIVE_IDLE_TIMEOUT = parseInt(process.env.ACTIVE_IDLE_TIMEOUT || '900000', 10); // 15min while conversing
 export const ACTIVE_CONVERSATION_WINDOW_MS = parseInt(process.env.ACTIVE_CONVERSATION_WINDOW_MS || '900000', 10); // a human turn within 15min ⇒ "actively conversing"
 export const MAX_CONCURRENT_CONTAINERS = Math.max(1, parseInt(process.env.MAX_CONCURRENT_CONTAINERS || '5', 10) || 5);
-// Per-container resource caps, passed through to `docker run`. Default empty =
-// no flag added = today's unbounded behavior (don't OOM existing OSS workloads).
-// Operators opt in: CONTAINER_CPU_LIMIT=2, CONTAINER_MEMORY_LIMIT=8g.
-export const CONTAINER_CPU_LIMIT = process.env.CONTAINER_CPU_LIMIT || envConfig.CONTAINER_CPU_LIMIT || '';
-export const CONTAINER_MEMORY_LIMIT = process.env.CONTAINER_MEMORY_LIMIT || envConfig.CONTAINER_MEMORY_LIMIT || '';
+// Host-only resource policy. Group configuration cannot lift either limit.
+export const CONTAINER_CPU_LIMIT = process.env.CONTAINER_CPU_LIMIT || envConfig.CONTAINER_CPU_LIMIT || '2';
+export const CONTAINER_MEMORY_LIMIT = process.env.CONTAINER_MEMORY_LIMIT || envConfig.CONTAINER_MEMORY_LIMIT || '4g';
 
 // Fork-bomb backstop. cgroups v2 counts THREADS, not processes, and Chromium is
 // thread-hungry — a browsing agent with several tabs open runs into the high

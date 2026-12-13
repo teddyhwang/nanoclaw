@@ -243,13 +243,13 @@ design. Lockdown is **off by default**; opt in with
 
 ## Resource Limits
 
-Per-container CPU and memory caps are **opt-in and unset by default** — a runaway
-agent is not throttled unless the operator configures a limit:
+The host applies CPU and memory limits to new containers. Group settings cannot
+remove them. Use positive host overrides for workloads needing more capacity:
 
 | Env | Default | Meaning |
 | --- | --- | --- |
-| `CONTAINER_CPU_LIMIT` | *(empty — unbounded)* | Passed to `--cpus` when set (e.g. `2`). |
-| `CONTAINER_MEMORY_LIMIT` | *(empty — unbounded)* | Passed to `--memory` when set (e.g. `8g`). |
+| `CONTAINER_CPU_LIMIT` | `2` | CPU quota (`--cpus`). |
+| `CONTAINER_MEMORY_LIMIT` | `4g` | Memory limit (`--memory`). |
 
 Only `--memory` is a container-level cap; whether it's a *hard* cap depends on
 the host having no swap (a deployment concern). On a swapless host a runaway is

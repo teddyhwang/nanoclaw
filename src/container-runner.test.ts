@@ -381,15 +381,23 @@ describe('composeSessionSpec', () => {
     }
   });
 
-  it('leaves cpu and memory unset by default (unbounded, as today)', () => {
-    // Guards the knobs' own defaults: an accidental default cap would OOM-kill
-    // workloads that run fine now.
-    expect(CONTAINER_CPU_LIMIT).toBe('');
-    expect(CONTAINER_MEMORY_LIMIT).toBe('');
+  it('bounds CPU and memory at the host boundary by default', () => {
+    expect(CONTAINER_CPU_LIMIT).toBe('2');
+    expect(CONTAINER_MEMORY_LIMIT).toBe('4g');
     const spec = compose();
-    expect(spec.resources.cpus).toBeUndefined();
-    expect(spec.resources.memoryMb).toBeUndefined();
+    expect(spec.resources.cpus).toBe('2');
+    expect(spec.resources.memoryMb).toBe(4096);
     expect(spec.resources.shmSizeMb).toBe(1024);
+  });
+});
+
+describe('host resource limits', () => {
+  it('accepts explicit host limits and refuses unbounded or malformed choices', async () => {
+    const { containerResourceLimits } = await import('./container-runner.js');
+    expect(containerResourceLimits('1.5', '512m')).toEqual({ cpus: '1.5', memoryMb: 512 });
+    for (const cpu of ['', '0', '-1', 'NaN', '0.001']) expect(() => containerResourceLimits(cpu, '4g')).toThrow();
+    for (const memory of ['', '0', '0g', '0.1m', 'invalid'])
+      expect(() => containerResourceLimits('2', memory)).toThrow();
   });
 });
 
