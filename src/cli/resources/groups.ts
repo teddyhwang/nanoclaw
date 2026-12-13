@@ -17,6 +17,7 @@ import { getSession } from '../../db/sessions.js';
 import { writeSessionMessage } from '../../session-manager.js';
 import {
   getContainerConfig,
+  compareAndSwapSelfModConfig,
   updateContainerConfigScalars,
   updateContainerConfigJson,
 } from '../../db/container-configs.js';
@@ -547,7 +548,7 @@ registerResource({
           env: args.env === undefined ? undefined : JSON.parse(String(args.env)),
           headers: args.headers === undefined ? undefined : JSON.parse(String(args.headers)),
         });
-        await updateContainerConfigJson(id, 'mcp_servers', servers);
+        await updateContainerConfigJson(id, 'mcp_servers', servers, row);
 
         return { added: name, servers };
       },
@@ -575,7 +576,7 @@ registerResource({
           );
         }
         delete servers[name];
-        await updateContainerConfigJson(id, 'mcp_servers', servers);
+        await updateContainerConfigJson(id, 'mcp_servers', servers, row);
 
         return { removed: name };
       },
@@ -595,20 +596,14 @@ registerResource({
         const npm = args.npm as string | undefined;
         if (!apt && !npm) throw new Error('Provide --apt <pkg> or --npm <pkg>');
 
-        if (apt) {
-          const existing = JSON.parse(row.packages_apt) as string[];
-          if (!existing.includes(apt)) {
-            existing.push(apt);
-            await updateContainerConfigJson(id, 'packages_apt', existing);
-          }
-        }
-        if (npm) {
-          const existing = JSON.parse(row.packages_npm) as string[];
-          if (!existing.includes(npm)) {
-            existing.push(npm);
-            await updateContainerConfigJson(id, 'packages_npm', existing);
-          }
-        }
+        const packages = {
+          apt: JSON.parse(row.packages_apt) as string[],
+          npm: JSON.parse(row.packages_npm) as string[],
+        };
+        if (apt && !packages.apt.includes(apt)) packages.apt.push(apt);
+        if (npm && !packages.npm.includes(npm)) packages.npm.push(npm);
+        if (!(await compareAndSwapSelfModConfig(row, packages)))
+          throw new Error('Container configuration changed; review and retry.');
 
         return {
           added: { apt: apt || null, npm: npm || null },
@@ -631,16 +626,12 @@ registerResource({
         const npm = args.npm as string | undefined;
         if (!apt && !npm) throw new Error('Provide --apt <pkg> or --npm <pkg>');
 
-        if (apt) {
-          const existing = JSON.parse(row.packages_apt) as string[];
-          const filtered = existing.filter((p) => p !== apt);
-          await updateContainerConfigJson(id, 'packages_apt', filtered);
-        }
-        if (npm) {
-          const existing = JSON.parse(row.packages_npm) as string[];
-          const filtered = existing.filter((p) => p !== npm);
-          await updateContainerConfigJson(id, 'packages_npm', filtered);
-        }
+        const packages = {
+          apt: (JSON.parse(row.packages_apt) as string[]).filter((p) => p !== apt),
+          npm: (JSON.parse(row.packages_npm) as string[]).filter((p) => p !== npm),
+        };
+        if (!(await compareAndSwapSelfModConfig(row, packages)))
+          throw new Error('Container configuration changed; review and retry.');
 
         return {
           removed: { apt: apt || null, npm: npm || null },
@@ -710,7 +701,7 @@ registerResource({
         }
         if (updated) existing[at] = mount;
         else existing.push(mount);
-        await updateContainerConfigJson(id, 'additional_mounts', existing);
+        await updateContainerConfigJson(id, 'additional_mounts', existing, row);
         const note = readWrite
           ? `${rwGate} Run \`ncl groups restart --id ${id}\` to apply.`
           : `Run \`ncl groups restart --id ${id}\` for the mount to take effect.`;
@@ -735,7 +726,7 @@ registerResource({
 
         const existing = JSON.parse(row.additional_mounts) as AdditionalMountConfig[];
         const filtered = existing.filter((m) => !(m.hostPath === hostPath && m.containerPath === containerPath));
-        await updateContainerConfigJson(id, 'additional_mounts', filtered);
+        await updateContainerConfigJson(id, 'additional_mounts', filtered, row);
         return { removed: { hostPath, containerPath }, note: `Run \`ncl groups restart --id ${id}\` to apply.` };
       },
     },

@@ -321,7 +321,7 @@ export async function restampAgentFromTemplate(
     delete next[name];
     mcpDirty = true;
   }
-  if (mcpDirty) ops.push(async () => await updateContainerConfigJson(group.id, 'mcp_servers', next));
+  if (mcpDirty) ops.push(async () => await updateContainerConfigJson(group.id, 'mcp_servers', next, configRow));
 
   // --- tasks (matched by name slug; pause/resume state is operator-owned) --
   // Old-side tasks are keyed by SLUG — the identity live series carry. A rename

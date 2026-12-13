@@ -456,6 +456,8 @@ export async function writeSessionMessage(
 }
 
 export interface SessionMessageWriteOptions {
+  /** Current routed human user id. Synthetic writes get file-only handling. */
+  mediaPrincipal?: string;
   /**
    * Runs synchronously the moment the row is durable, inside the mailbox
    * session, before this write yields to any timer or I/O callback. A
@@ -506,7 +508,7 @@ async function writeLocked(
 
   // Process media before opening the mailbox write session: attachment I/O,
   // transcription, and video analysis may be slow and must not hold the key.
-  const content = await extractAttachmentFiles(agentGroupId, sessionId, message);
+  const content = await extractAttachmentFiles(agentGroupId, sessionId, message, options.mediaPrincipal);
 
   let inserted = false;
   let hookError: { err: unknown } | undefined;
@@ -605,6 +607,7 @@ async function extractAttachmentFiles(
   agentGroupId: string,
   sessionId: string,
   message: SessionMessageWrite,
+  mediaPrincipal?: string,
 ): Promise<string> {
   const { id: messageId, content: contentStr } = message;
   let parsed: Record<string, unknown>;
@@ -627,7 +630,7 @@ async function extractAttachmentFiles(
   }
 
   // Only routed, triggering platform chats qualify. Sender identity is the
-  // adapter's senderId, never display text or an attachment field. Access
+  // router's verified principal, never display text or an attachment field. Access
   // decisions remain upstream in the router.
   const kinds = attachments.map(mediaKind);
   const units = kinds.filter(Boolean).length;
@@ -647,14 +650,15 @@ async function extractAttachmentFiles(
       !message.sourceSessionId &&
       message.channelType &&
       message.platformId &&
-      typeof parsed.senderId === 'string'
+      mediaPrincipal?.startsWith(message.channelType + ':') &&
+      mediaPrincipal.length > message.channelType.length + 1
     ) {
       reserved = reserveMedia(DATA_DIR, {
         agentGroupId,
         sessionId,
         messageId,
         channelType: message.channelType,
-        senderId: parsed.senderId,
+        senderId: mediaPrincipal,
         units,
       });
     }

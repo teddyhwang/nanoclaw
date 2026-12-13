@@ -36,8 +36,14 @@ export function reserveMedia(dataDir: string, work: MediaWork): boolean {
   const root = path.join(dataDir, 'media-reservations');
   try {
     fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+    const parent = fs.lstatSync(root);
+    if (!parent.isDirectory() || parent.uid !== process.geteuid?.() || parent.mode & 0o077) return false;
     const db = new Database(path.join(root, 'claims.sqlite'), { timeout: 50 });
     try {
+      // Keep replay barriers instead of evicting them. At capacity new
+      // inputs still reach the mailbox but never trigger paid processing.
+      const pageSize = db.pragma('page_size', { simple: true }) as number;
+      db.pragma('max_page_count = ' + Math.floor((64 * 1024 * 1024) / pageSize));
       db.exec(`CREATE TABLE IF NOT EXISTS claims (id TEXT PRIMARY KEY) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS usage (sender TEXT, session TEXT, units INTEGER, expires TEXT);
         CREATE INDEX IF NOT EXISTS usage_expiry ON usage(expires);

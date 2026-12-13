@@ -151,7 +151,8 @@ describe('media reservations', () => {
       release = resolve;
     });
     vi.mocked(transcribeAudio).mockReturnValueOnce(pending);
-    const write = () => writeSessionMessageOnce(AG, SESS, media('same', [audio, video]));
+    const write = () =>
+      writeSessionMessageOnce(AG, SESS, media('same', [audio, video]), { mediaPrincipal: 'whatsapp:sender' });
     const first = write();
     await vi.waitFor(() => expect(transcribeAudio).toHaveBeenCalledOnce());
     const second = write();
@@ -166,19 +167,22 @@ describe('media reservations', () => {
 
   it('skips retained pre-ledger chats and never refunds failed processing after mailbox reset', async () => {
     await writeSessionMessage(AG, SESS, media('legacy', []));
-    await writeSessionMessage(AG, SESS, media('legacy'));
+    await writeSessionMessage(AG, SESS, media('legacy'), { mediaPrincipal: 'whatsapp:sender' });
     expect(transcribeAudio).not.toHaveBeenCalled();
     const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
     vi.mocked(transcribeAudio).mockRejectedValueOnce(new Error('private provider response'));
-    await writeSessionMessage(AG, SESS, media('failed'));
+    const options = { mediaPrincipal: 'whatsapp:sender' };
+    await writeSessionMessage(AG, SESS, media('failed'), options);
     fs.rmSync(sessionDir(AG, SESS), { recursive: true });
-    await writeSessionMessage(AG, SESS, media('failed'));
+    await writeSessionMessage(AG, SESS, media('failed'), options);
     expect(transcribeAudio).toHaveBeenCalledOnce();
     expect(JSON.stringify(warn.mock.calls)).not.toContain('private provider response');
   });
 
   it('delivers ordinary files for unsupported, silent, non-platform and over-budget messages', async () => {
-    await writeSessionMessage(AG, SESS, { ...media('silent'), trigger: false });
+    await writeSessionMessage(AG, SESS, media('no-host-identity'));
+    await writeSessionMessage(AG, SESS, media('wrong-channel'), { mediaPrincipal: 'other:sender' });
+    await writeSessionMessage(AG, SESS, { ...media('silent'), trigger: false }, { mediaPrincipal: 'whatsapp:sender' });
     await writeSessionMessage(AG, SESS, { ...media('system'), kind: 'system' });
     await writeSessionMessage(AG, SESS, { ...media('unknown'), content: JSON.stringify({ attachments: [audio] }) });
     await writeSessionMessage(
@@ -412,7 +416,7 @@ describe('media processing keeps the pinned inbox alive across awaits', () => {
     body.attachments[0].type = 'voice';
     body.attachments[0].mimeType = 'audio/ogg';
     msg.content = JSON.stringify(body);
-    await writeSessionMessage(AG, SESS, msg);
+    await writeSessionMessage(AG, SESS, msg, { mediaPrincipal: 'whatsapp:fixture-sender' });
 
     expect(transcribeAudio).toHaveBeenCalledTimes(1);
     expect(fs.readdirSync(outside)).toEqual([]);
@@ -456,7 +460,7 @@ describe('media processing keeps the pinned inbox alive across awaits', () => {
     body.attachments[0].type = 'video';
     body.attachments[0].mimeType = 'video/mp4';
     msg.content = JSON.stringify(body);
-    await writeSessionMessage(AG, SESS, msg);
+    await writeSessionMessage(AG, SESS, msg, { mediaPrincipal: 'whatsapp:fixture-sender' });
 
     expect(processVideo).toHaveBeenCalledTimes(1);
     expect(fs.readdirSync(outside)).toEqual([]);

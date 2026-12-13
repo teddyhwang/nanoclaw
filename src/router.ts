@@ -792,6 +792,8 @@ async function deliverToAgent(
         trigger: wake,
       },
       {
+        // The host router, never serialized content, selects the media budget actor.
+        mediaPrincipal: wake && !event.message.isBotMessage ? (userId ?? undefined) : undefined,
         onWritten: ({ content: persistedContent }) => {
           emitEngineEvent('inbound.written', {
             sessionId: session.id,

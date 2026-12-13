@@ -487,7 +487,9 @@ describe('restampAgentFromTemplate', () => {
       else {
         writeSkill(TPL, name, 'updated skill');
         fs.mkdirSync(path.join(TPL, 'skills', name, 'scripts'));
-        fs.writeFileSync(path.join(TPL, 'skills', name, 'scripts', 'run.sh'), '#!/bin/sh\n', { mode: 0o755 });
+        const script = path.join(TPL, 'skills', name, 'scripts', 'run.sh');
+        fs.writeFileSync(script, '#!/bin/sh\n');
+        fs.chmodSync(script, 0o755); // Explicit source mode, even under a private umask.
       }
       const outside = path.join(TEST_ROOT, 'outside-overlay');
       fs.mkdirSync(path.join(outside, 'widget'), { recursive: true });

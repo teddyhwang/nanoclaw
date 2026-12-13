@@ -59,7 +59,7 @@ it('limits sharp before resizing and preserves the original on failure', async (
   const timeout = vi.fn(() => {
     throw new Error('resize failed');
   });
-  vi.mocked(sharp).mockReturnValueOnce({ timeout } as unknown as sharp.Sharp);
+  vi.mocked(sharp).mockReturnValueOnce({ timeout } as unknown as ReturnType<typeof sharp>);
   expect(await maybeResizeImage(input, 'image/png')).toBe(input);
   expect(sharp).toHaveBeenCalledWith(input, { limitInputPixels: MAX_IMAGE_PIXELS, pages: 1 });
   expect(timeout).toHaveBeenCalledWith({ seconds: 10 });
