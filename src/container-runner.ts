@@ -66,6 +66,7 @@ import { getAgentMailbox } from './mailbox/index.js';
 import { AnchoredDir } from './anchored-dir.js';
 import { stopTypingRefresh } from './modules/typing/index.js';
 import { log } from './log.js';
+import { parseStoredPackages } from './package-policy.js';
 import { validateAdditionalMounts } from './modules/mount-security/index.js';
 import { resolveSharedGroups } from './shared-groups.js';
 // Provider contracts use a separate barrel so update-skills identity detection
@@ -2133,12 +2134,8 @@ async function refreshGroupImageNow(agentGroupId: string, derivedTag: string): P
       if (row?.image_tag !== derivedTag) return;
       // All packages removed but the pin kept: the build would refuse on every
       // agent image change, so the group keeps its image as before this check.
-      if (
-        (JSON.parse(row.packages_apt) as string[]).length === 0 &&
-        (JSON.parse(row.packages_npm) as string[]).length === 0
-      ) {
-        return;
-      }
+      const { apt, npm } = parseStoredPackages(row);
+      if (apt.length === 0 && npm.length === 0) return;
       const baseId = await inspectImage(CONTAINER_IMAGE, '{{.Id}}');
       if (!baseId) return;
       const builtOn = await inspectImage(derivedTag, `{{index .Config.Labels "${DERIVED_FROM_LABEL}"}}`);
@@ -2185,8 +2182,7 @@ async function buildAgentGroupImageNow(agentGroupId: string, { pin = true } = {}
 
   const configRow = await getContainerConfig(agentGroup.id);
   if (!configRow) throw new Error('Container config not found');
-  const aptPackages = JSON.parse(configRow.packages_apt) as string[];
-  const npmPackages = JSON.parse(configRow.packages_npm) as string[];
+  const { apt: aptPackages, npm: npmPackages } = parseStoredPackages(configRow);
   if (aptPackages.length === 0 && npmPackages.length === 0) {
     throw new Error('No packages to install. Use install_packages first.');
   }

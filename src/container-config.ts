@@ -19,6 +19,7 @@ import { resolveGroupDir } from './engine/paths.js';
 import { AnchoredDir } from './anchored-dir.js';
 import { isValidTimezone } from './timezone.js';
 import { log } from './log.js';
+import { parseStoredPackages } from './package-policy.js';
 import type { AgentGroup, ContainerConfigRow, ContainerSpeed } from './types.js';
 
 /**
@@ -426,10 +427,7 @@ export function parseSkillSelection(raw: string | undefined, groupName: string):
 export function configFromDb(row: ContainerConfigRow, group: AgentGroup): ContainerConfig {
   return {
     mcpServers: sanitizeStoredMcpServers(JSON.parse(row.mcp_servers), group.name),
-    packages: {
-      apt: JSON.parse(row.packages_apt) as string[],
-      npm: JSON.parse(row.packages_npm) as string[],
-    },
+    packages: parseStoredPackages(row),
     imageTag: row.image_tag ?? undefined,
     additionalMounts: JSON.parse(row.additional_mounts) as AdditionalMountConfig[],
     skills: parseSkillSelection(row.skills, group.name),

@@ -1,11 +1,6 @@
-/**
- * The per-group image build runs from DATA_DIR, which lives in the install
- * folder. A folder name with a space must reach docker as one argument.
- * A stub `docker` on PATH records the argv it receives, one argument per line.
- */
 import fs from 'fs';
 import path from 'path';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const fixture = await vi.hoisted(async () => {
   const { mkdtempSync } = await import('fs');
@@ -15,6 +10,10 @@ const fixture = await vi.hoisted(async () => {
   return { root, dataDir: join(root, 'My NanoClaw', 'data') };
 });
 
+vi.mock('child_process', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('child_process')>()),
+  execFile: vi.fn((_bin, _args, _options, done) => done(null, { stdout: 'sha256:fixture' })),
+}));
 vi.mock('./config.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./config.js')>()),
   DATA_DIR: fixture.dataDir,
@@ -25,7 +24,7 @@ vi.mock('./db/agent-groups.js', () => ({
   getAgentGroup: vi.fn(async (id: string) => ({ id })),
 }));
 vi.mock('./db/container-configs.js', () => ({
-  getContainerConfig: vi.fn(async () => ({ packages_apt: '["curl"]', packages_npm: '[]' })),
+  getContainerConfig: vi.fn(),
   updateContainerConfigScalars: vi.fn(async () => undefined),
 }));
 vi.mock('./drivers/index.js', async (importOriginal) => ({
@@ -36,43 +35,58 @@ vi.mock('./log.js', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn(), fatal: vi.fn() },
 }));
 
-import { buildAgentGroupImage } from './container-runner.js';
+import { execFile } from 'child_process';
+import { buildAgentGroupImage, refreshStaleGroupImage } from './container-runner.js';
+import { getContainerConfig, updateContainerConfigScalars } from './db/container-configs.js';
+import { log } from './log.js';
+import type { ContainerConfigRow } from './types.js';
 
-const binDir = path.join(fixture.root, 'bin');
-const callsDir = path.join(fixture.root, 'calls');
-const originalPath = process.env.PATH;
+const row = {
+  packages_apt: '["fixture-a+1","fixture-b"]',
+  packages_npm: '["@fixture/tool","fixture-cli"]',
+  image_tag: 'nanoclaw-agent:ag-1',
+} as ContainerConfigRow;
 
-beforeAll(() => {
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.mocked(getContainerConfig).mockResolvedValue(row);
   fs.mkdirSync(fixture.dataDir, { recursive: true });
-  fs.mkdirSync(binDir);
-  fs.mkdirSync(callsDir);
-  fs.writeFileSync(
-    path.join(binDir, 'docker'),
-    `#!/bin/sh\nn=$(ls "${callsDir}" | wc -l | tr -d ' ')\nprintf '%s\\n' "$@" > "${callsDir}/$n"\n` +
-      `[ "$1" = image ] && echo sha256:fixture\nexit 0\n`,
-    { mode: 0o755 },
-  );
-  process.env.PATH = `${binDir}${path.delimiter}${originalPath ?? ''}`;
 });
 
 afterAll(() => {
-  process.env.PATH = originalPath;
   fs.rmSync(fixture.root, { recursive: true, force: true });
 });
 
-function recordedCalls(): string[][] {
-  return fs
-    .readdirSync(callsDir)
-    .sort((a, b) => Number(a) - Number(b))
-    .map((name) => fs.readFileSync(path.join(callsDir, name), 'utf8').replace(/\n$/, '').split('\n'));
-}
+describe('buildAgentGroupImage package policy', () => {
+  it('keeps every package and passes a path containing spaces as one argument', async () => {
+    const write = vi.spyOn(fs, 'writeFileSync');
+    try {
+      await buildAgentGroupImage('ag-1');
+      const file = path.join(fixture.dataDir, 'Dockerfile.ag-1');
+      expect(write).toHaveBeenCalledWith(file, expect.stringContaining('apt-get install -y fixture-a+1 fixture-b '));
+      expect(write).toHaveBeenCalledWith(file, expect.stringContaining('pnpm install -g @fixture/tool fixture-cli\n'));
+      expect(vi.mocked(execFile).mock.calls.map((call) => call[1])).toEqual([
+        ['image', 'inspect', '--format', '{{.Id}}', 'nanoclaw-agent:fixture'],
+        ['build', '-t', 'nanoclaw-agent:ag-1', '-f', file, '.'],
+      ]);
+    } finally {
+      write.mockRestore();
+    }
+  });
 
-describe('buildAgentGroupImage', () => {
-  it('hands docker the Dockerfile path as one argument when the install folder has a space', async () => {
-    await buildAgentGroupImage('ag-1');
-    expect(recordedCalls()).toEqual([
-      ['image', 'inspect', '--format', '{{.Id}}', 'nanoclaw-agent:fixture'],
-      ['build', '-t', 'nanoclaw-agent:ag-1', '-f', path.join(fixture.dataDir, 'Dockerfile.ag-1'), '.'],
-    ]);
+  it.each([
+    { packages_apt: '["fixture-a","bad name"]' },
+    { packages_npm: '["@fixture/tool",null]' },
+    { packages_apt: '""' },
+    { packages_npm: '{' },
+    { packages_npm: JSON.stringify(Array(19).fill('fixture-cli')) },
+  ])('rejects invalid stored lists before image inspection, build or pinning: %j', async (invalid) => {
+    vi.mocked(getContainerConfig).mockResolvedValue({ ...row, ...invalid });
+    await expect(buildAgentGroupImage('ag-1')).rejects.toThrow(/Invalid package/);
+    await refreshStaleGroupImage('ag-1', row.image_tag);
+    expect(log.warn).toHaveBeenCalled();
+    expect(execFile).not.toHaveBeenCalled();
+    expect(updateContainerConfigScalars).not.toHaveBeenCalled();
+    expect(fs.readdirSync(fixture.dataDir)).toEqual([]);
   });
 });

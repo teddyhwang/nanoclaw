@@ -7,12 +7,67 @@
  *   2. An existing row is never overwritten (INSERT OR IGNORE), so enabling a
  *      non-claude default never retroactively flips existing groups.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+
+import type { ContainerConfigRow } from '../types.js';
+import * as connection from './connection.js';
 
 import { initTestDb, closeDb } from './connection.js';
 import { runMigrations } from './migrations/index.js';
 import { createAgentGroup } from './agent-groups.js';
-import { ensureContainerConfig, getContainerConfig, updateContainerConfigScalars } from './container-configs.js';
+import {
+  createContainerConfig,
+  ensureContainerConfig,
+  getContainerConfig,
+  updateContainerConfigJson,
+  updateContainerConfigScalars,
+} from './container-configs.js';
+
+describe('package policy on config writes', () => {
+  const row = { packages_apt: '["fixture-a"]', packages_npm: '["@fixture/tool"]' } as ContainerConfigRow;
+  const run = vi.fn(async () => ({ changes: 1 }));
+  const get = vi.fn(async () => row);
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.spyOn(connection, 'getDb').mockReturnValue({ get, run } as unknown as ReturnType<typeof connection.getDb>);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('checks both serialized lists before insert', async () => {
+    await expect(createContainerConfig({ ...row, packages_apt: '[' })).rejects.toThrow(/packages_apt/);
+    await expect(createContainerConfig({ ...row, packages_npm: '[false]' })).rejects.toThrow(/packages_npm/);
+    expect(run).not.toHaveBeenCalled();
+    await createContainerConfig(row);
+    expect(run).toHaveBeenCalledOnce();
+  });
+
+  it('rejects invalid replacements and checks the combined count against stored packages', async () => {
+    await expect(updateContainerConfigJson('ag', 'packages_npm', 'fixture')).rejects.toThrow(/packages_npm/);
+    await expect(updateContainerConfigJson('ag', 'packages_apt', ['fixture', 'bad name'])).rejects.toThrow(
+      /packages_apt/,
+    );
+    await expect(updateContainerConfigJson('ag', 'packages_npm', Array(20).fill('fixture'))).rejects.toThrow(/20/);
+    get.mockResolvedValueOnce({ ...row, packages_apt: 'null' });
+    await expect(updateContainerConfigJson('ag', 'packages_npm', [])).rejects.toThrow(/packages_apt/);
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it('conditions the write on the checked sibling list and reports conflicts', async () => {
+    await updateContainerConfigJson('ag', 'packages_npm', ['@fixture/new']);
+    expect(run).toHaveBeenCalledWith(
+      expect.stringContaining('AND packages_apt = ?'),
+      '["@fixture/new"]',
+      expect.any(String),
+      'ag',
+      row.packages_apt,
+    );
+    run.mockResolvedValueOnce({ changes: 0 });
+    await expect(updateContainerConfigJson('ag', 'packages_apt', [])).rejects.toThrow(/retry/);
+  });
+});
 
 async function makeGroup(id: string): Promise<void> {
   await createAgentGroup({ id, name: id, folder: id, agent_provider: null, created_at: new Date().toISOString() });

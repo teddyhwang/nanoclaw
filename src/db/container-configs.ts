@@ -1,4 +1,5 @@
 import { DEFAULT_AGENT_PROVIDER } from '../config.js';
+import { parseStoredPackages, validatePackageList } from '../package-policy.js';
 import type { ContainerConfigRow, SensitiveGateMode } from '../types.js';
 import { getDb } from './connection.js';
 
@@ -43,6 +44,7 @@ export async function getSensitiveGateMode(agentGroupId: string): Promise<Sensit
 
 /** Insert a new config row. Caller must supply all JSON fields (use defaults for empty). */
 export async function createContainerConfig(config: ContainerConfigRow): Promise<void> {
+  parseStoredPackages(config);
   await getDb().run(
     `INSERT INTO container_configs (
         agent_group_id, provider, model, effort, image_tag, assistant_name,
@@ -134,6 +136,23 @@ export async function updateContainerConfigJson(
   value: unknown,
 ): Promise<void> {
   if (!JSON_COLUMNS.has(column)) throw new Error(`Invalid JSON column: ${column}`);
+  if (column === 'packages_apt' || column === 'packages_npm') {
+    const encoded = JSON.stringify(validatePackageList(column, value));
+    const row = await getContainerConfig(agentGroupId);
+    if (!row) throw new Error('Container config not found');
+    parseStoredPackages({ ...row, [column]: encoded });
+    // A concurrent edit to the other list could invalidate the combined limit.
+    const other = column === 'packages_apt' ? 'packages_npm' : 'packages_apt';
+    const result = await getDb().run(
+      `UPDATE container_configs SET ${column} = ?, updated_at = ? WHERE agent_group_id = ? AND ${other} = ?`,
+      encoded,
+      new Date().toISOString(),
+      agentGroupId,
+      row[other],
+    );
+    if (!result.changes) throw new Error('Package configuration changed; retry the update');
+    return;
+  }
   const now = new Date().toISOString();
   await getDb().run(
     `UPDATE container_configs SET ${column} = ?, updated_at = ? WHERE agent_group_id = ?`,

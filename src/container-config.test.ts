@@ -25,7 +25,7 @@ import { closeDb, initTestDb } from './db/connection.js';
 import { ensureContainerConfig, getContainerConfig, updateContainerConfigScalars } from './db/container-configs.js';
 import { runMigrations } from './db/migrations/index.js';
 import { _resetEnginePathsForTests, setEnginePaths } from './engine/paths.js';
-import type { AgentGroup } from './types.js';
+import type { AgentGroup, ContainerConfigRow } from './types.js';
 
 const GROUP: AgentGroup = {
   id: 'ag-tz',
@@ -34,6 +34,21 @@ const GROUP: AgentGroup = {
   agent_provider: null,
   created_at: new Date().toISOString(),
 };
+
+describe('configFromDb package policy', () => {
+  it('refuses an invalid stored package instead of dropping it from the config', () => {
+    const row = {
+      mcp_servers: '{}',
+      additional_mounts: '[]',
+      packages_apt: '["fixture-a"]',
+      packages_npm: '["@fixture/tool"]',
+      skills: '"all"',
+    } as ContainerConfigRow;
+    expect(configFromDb(row, GROUP).packages).toEqual({ apt: ['fixture-a'], npm: ['@fixture/tool'] });
+    expect(() => configFromDb({ ...row, packages_npm: '["fixture",0]' }, GROUP)).toThrow(/packages_npm/);
+    expect(() => configFromDb({ ...row, packages_apt: '{}' }, GROUP)).toThrow(/packages_apt/);
+  });
+});
 
 describe('materializeContainerJson', () => {
   const root = '/tmp/nanoclaw-test-container-json';
