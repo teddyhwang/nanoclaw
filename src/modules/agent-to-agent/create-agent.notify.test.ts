@@ -31,6 +31,7 @@ vi.mock('../../db/agent-groups.js', () => ({
   getAgentGroupByFolder: () => undefined,
   createAgentGroup: vi.fn(),
 }));
+vi.mock('../../group-folder.js', () => ({ newGroupFolder: (name: string) => name }));
 vi.mock('../../group-init.js', () => ({ initGroupFilesystem: vi.fn() }));
 vi.mock('./write-destinations.js', () => ({ writeDestinations: vi.fn() }));
 vi.mock('./db/agent-destinations.js', () => ({

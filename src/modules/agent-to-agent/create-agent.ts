@@ -17,6 +17,8 @@
  * the same authorization (the grant is bound to the ref, ./guard.ts).
  */
 import { quoteForCard } from '../../card-text.js';
+import { cardQuestionTooLong } from '../../channels/ask-question.js';
+import { getDb } from '../../db/connection.js';
 import { createAgentGroup, getAgentGroup } from '../../db/agent-groups.js';
 import { getContainerConfig } from '../../db/container-configs.js';
 import { getSession } from '../../db/sessions.js';
@@ -51,9 +53,39 @@ function templateRef(content: Record<string, unknown>): string | undefined {
   return typeof content.template === 'string' && content.template ? content.template : undefined;
 }
 
+const MAX_NAME_BYTES = 128;
+const MAX_INSTRUCTIONS_BYTES = 1024;
+const MAX_REQUEST_BYTES = 4096;
+
+// Count the entire delivery object, including unknown fields and JSON escaping,
+// before projecting it onto the smaller approval payload.
+function fitsRequest(content: Record<string, unknown>): boolean {
+  try {
+    return Buffer.byteLength(JSON.stringify(content)) <= MAX_REQUEST_BYTES;
+  } catch (err) {
+    if (err instanceof RangeError || err instanceof TypeError) return false;
+    throw err;
+  }
+}
+
 /** Guard precheck: malformed requests are answered without ever creating a hold. */
 export async function validateCreateAgent(content: Record<string, unknown>, session: Session): Promise<boolean> {
   const name = typeof content.name === 'string' ? content.name : '';
+  if (
+    Buffer.byteLength(name) > MAX_NAME_BYTES ||
+    (typeof content.instructions === 'string' && Buffer.byteLength(content.instructions) > MAX_INSTRUCTIONS_BYTES) ||
+    !fitsRequest(content)
+  ) {
+    await notifyAgent(
+      session,
+      `create_agent failed: byte limits are ${MAX_NAME_BYTES} for name, ${MAX_INSTRUCTIONS_BYTES} for instructions and ${MAX_REQUEST_BYTES} for the request.`,
+    );
+    return false;
+  }
+  if (content.instructions != null && typeof content.instructions !== 'string') {
+    await notifyAgent(session, 'create_agent failed: instructions must be text.');
+    return false;
+  }
   if (!name) {
     await notifyAgent(session, 'create_agent failed: name is required.');
     return false;
@@ -110,11 +142,12 @@ async function folderFor(
  * instructions because the template replaces them. Wrappers (slack-agent-flow)
  * add their own fields on top.
  */
-export function createAgentHoldPayload(content: Record<string, unknown>): Record<string, unknown> {
+export function createAgentHoldPayload(content: Record<string, unknown>) {
   const name = typeof content.name === 'string' ? content.name : '';
   const template = templateRef(content);
   if (template) return { name, instructions: null, template };
-  return { name, instructions: typeof content.instructions === 'string' ? content.instructions : null };
+  // The persona reader trims both ends and treats blank text as absent.
+  return { name, instructions: typeof content.instructions === 'string' ? content.instructions.trim() || null : null };
 }
 
 /** The approval card's template sentence: which template, and whether approving downloads it. */
@@ -125,20 +158,66 @@ export function templateApprovalNote(content: Record<string, unknown>): string {
   return ` It will be built from the template "${template}" (${source}).`;
 }
 
+const MAX_GROUP_HOLDS = 4;
+const MAX_SESSION_HOLDS = 2;
+// Match the create guard's live-grant window. Module holds identify the source
+// via session_id, not pending_approvals.agent_group_id.
+const HOLD_WINDOW_MS = 15 * 60_000;
+
+// Reserve before reading pending rows. On the single host this closes the gap
+// between checking pending rows and requestApproval persisting its row.
+const sending = new Map<string, Map<string, string>>();
+
 /** Guard hold: card the requesting group's admin chain. */
 export async function requestCreateAgentHold(content: Record<string, unknown>, session: Session): Promise<void> {
-  const name = typeof content.name === 'string' ? content.name : '';
   const sourceGroup = await getAgentGroup(session.agent_group_id);
   if (!sourceGroup) return;
+  const payload = createAgentHoldPayload(content);
+  const name = quoteForCard(payload.name);
+  const detail =
+    templateApprovalNote(payload) ||
+    ` Instructions: ${payload.instructions ? quoteForCard(payload.instructions) : '(none)'}.`;
+  const title = `Create agent: ${name}`;
+  const question = `Agent ${quoteForCard(sourceGroup.name)} wants to create a new sub-agent ${name} (a new agent group with its own workspace and container).${detail} Approve?`;
+  const tooLong = cardQuestionTooLong(title, question);
+  if (tooLong) return notifyAgent(session, `create_agent failed: ${tooLong}.`);
 
-  await requestApproval({
-    session,
-    agentName: sourceGroup.name,
-    action: 'create_agent',
-    payload: createAgentHoldPayload(content),
-    title: `Create agent: ${quoteForCard(name)}`,
-    question: `Agent ${quoteForCard(sourceGroup.name)} wants to create a new sub-agent ${quoteForCard(name)} (a new agent group with its own workspace and container).${templateApprovalNote(content)} Approve?`,
-  });
+  const key = JSON.stringify(payload);
+  const active = sending.get(sourceGroup.id) ?? new Map<string, string>();
+  const groupCount = active.size;
+  const sessionCount = [...active.values()].filter((id) => id === session.id).length;
+  const duplicate = () => notifyAgent(session, 'create_agent: this proposal is already awaiting approval.');
+  const full = () => notifyAgent(session, 'create_agent: too many pending proposals. Try again later.');
+  if (active.has(key)) return duplicate();
+  if (groupCount >= MAX_GROUP_HOLDS || sessionCount >= MAX_SESSION_HOLDS) return full();
+  active.set(key, session.id);
+  sending.set(sourceGroup.id, active);
+  try {
+    const now = Date.now();
+    const pending = await getDb().all<{ session_id: string; payload: string }>(
+      `SELECT p.session_id, p.payload FROM pending_approvals p
+       JOIN sessions s ON s.id = p.session_id
+       WHERE s.agent_group_id = ? AND p.action = 'create_agent'
+         AND p.status IN ('pending', 'awaiting_reason') AND p.created_at >= ?
+         AND (p.expires_at IS NULL OR p.expires_at > ?) LIMIT ?`,
+      sourceGroup.id,
+      new Date(now - HOLD_WINDOW_MS).toISOString(),
+      new Date(now).toISOString(),
+      MAX_GROUP_HOLDS,
+    );
+    // Ignore delivery metadata when matching a retry against a stored hold.
+    if (pending.some((row) => JSON.stringify(createAgentHoldPayload(JSON.parse(row.payload))) === key))
+      return duplicate();
+    if (
+      pending.length + groupCount >= MAX_GROUP_HOLDS ||
+      pending.filter((row) => row.session_id === session.id).length + sessionCount >= MAX_SESSION_HOLDS
+    )
+      return full();
+    await requestApproval({ session, agentName: sourceGroup.name, action: 'create_agent', payload, title, question });
+  } finally {
+    active.delete(key);
+    if (!active.size) sending.delete(sourceGroup.id);
+  }
 }
 
 export interface CreateAgentOptions {
@@ -158,9 +237,7 @@ export async function createAgent(
   session: Session,
   options?: CreateAgentOptions,
 ): Promise<void> {
-  const name = typeof content.name === 'string' ? content.name : '';
-  const instructions = typeof content.instructions === 'string' ? content.instructions : null;
-  const template = templateRef(content);
+  const { name, instructions, template } = createAgentHoldPayload(content);
   const sourceGroup = await getAgentGroup(session.agent_group_id);
   if (!name || !sourceGroup) return; // precheck already answered the requester
 

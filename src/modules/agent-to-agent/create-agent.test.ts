@@ -11,7 +11,7 @@
  */
 import fs from 'fs';
 import path from 'path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { PendingApproval, Session } from '../../types.js';
 
@@ -23,10 +23,14 @@ vi.mock('../permissions/db/user-roles.js', async (orig) => ({
   ...(await orig<typeof import('../permissions/db/user-roles.js')>()),
   hasAdminPrivilege: adminCheck,
 }));
-const A2A_TEST_ROOT = '/tmp/nanoclaw-test-a2a-create-agent';
+const A2A_TEST_ROOT = await vi.hoisted(async () => {
+  const { mkdtempSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  return mkdtempSync(`${tmpdir()}/a2a-create-`);
+});
 vi.mock('../../config.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../config.js')>()),
-  GROUPS_DIR: '/tmp/nanoclaw-test-a2a-create-agent/groups',
+  GROUPS_DIR: `${A2A_TEST_ROOT}/groups`,
 }));
 
 // Mocks for the collaborators the branch decides between / depends on.
@@ -111,6 +115,8 @@ vi.mock('../../templates/create-agent.js', async (importOriginal) => ({
 vi.mock('../../container-runner.js', () => ({
   wakeContainer: vi.fn().mockResolvedValue(undefined),
 }));
+const pendingRows = vi.hoisted(() => vi.fn());
+vi.mock('../../db/connection.js', () => ({ getDb: () => ({ all: pendingRows }) }));
 vi.mock('../../db/sessions.js', () => ({
   getSession: (id: string) => ({ id, agent_group_id: 'ag-1' }),
   getPendingApproval: (id: string) => liveApprovals.get(id),
@@ -157,6 +163,7 @@ function liveGrant(approvalId: string, payload: Record<string, unknown>): Pendin
 beforeEach(() => {
   vi.clearAllMocks();
   liveApprovals.clear();
+  pendingRows.mockResolvedValue([]);
   mockEnsureTemplateLocal.mockResolvedValue({ dir: '/tmp/templates/sales/sdr', fetched: true, commit: 'c0ffee' });
   mockCreateAgentFromTemplate.mockResolvedValue({ group: { id: 'ag-sdr', name: 'SDR', folder: 'sdr' }, report: [] });
 });
@@ -165,8 +172,104 @@ function notifyTexts(): string[] {
   return mockNotifyWrite.mock.calls.map((c) => JSON.parse((c[2] as { content: string }).content).text as string);
 }
 
+afterAll(() => {
+  fs.rmSync(A2A_TEST_ROOT, { recursive: true, force: true });
+});
+
 afterEach(() => {
   vi.restoreAllMocks();
+});
+
+describe('create_agent — proposal limits and approval content', () => {
+  beforeEach(() => {
+    mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
+  });
+
+  it.each([
+    { name: 'S' + 'é'.repeat(64) },
+    { name: 'Scout', instructions: 'é'.repeat(512) + ' ' },
+    { name: 'Scout', template: 'sales/sdr', instructions: 'x'.repeat(1025) },
+    { name: 'Scout', extra: { value: 'é'.repeat(2048) } },
+  ])('refuses over-budget request %# before consulting the guard', async (content) => {
+    await runCreateAgent(content);
+    expect(mockGetContainerConfig).not.toHaveBeenCalled();
+    expect(mockRequestApproval).not.toHaveBeenCalled();
+    expect(mockCreateAgentGroup).not.toHaveBeenCalled();
+    expect(notifyTexts().at(-1)).toContain('byte limits');
+  });
+
+  it('accepts the exact UTF-8 limits, including serialized extra fields', async () => {
+    const content = { name: 'A' + 'é'.repeat(63) + 'B', instructions: 'é'.repeat(512), extra: '' };
+    content.extra = 'x'.repeat(4096 - Buffer.byteLength(JSON.stringify(content)));
+    await runCreateAgent(content);
+    expect(mockRequestApproval).toHaveBeenCalledTimes(1);
+    expect(mockRequestApproval.mock.calls[0][0].question).toContain(content.instructions);
+    await runCreateAgent({ ...content, extra: content.extra + 'x' });
+    expect(mockGetContainerConfig).toHaveBeenCalledTimes(1);
+    expect(mockRequestApproval).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows and replays the same complete, normalized instructions', async () => {
+    const instructions = 'Plan\n`review`\u200b then finish';
+    await runCreateAgent({ name: 'Scout', instructions: '  ' + instructions + '\n' });
+    const { payload, question } = mockRequestApproval.mock.calls[0][0];
+    expect(payload).toEqual({ name: 'Scout', instructions });
+    expect(question).toContain('Instructions: "Plan\\n\\u0060review\\u0060\\u200b then finish"');
+    await approvalHandlers.get('create_agent')!({
+      session: SESSION,
+      payload,
+      approval: liveGrant('approved', payload),
+      userId: 'telegram:admin',
+      notify: vi.fn(),
+    });
+    expect(mockInitGroupFilesystem).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ instructions }));
+  });
+
+  it('refuses rather than truncating a card expanded by escaping', async () => {
+    await runCreateAgent({ name: 'Scout', instructions: '`'.repeat(400) });
+    expect(mockRequestApproval).not.toHaveBeenCalled();
+    expect(notifyTexts().at(-1)).toContain('too long to show in full');
+  });
+
+  it('deduplicates normalized proposals during dispatch and from stored rows', async () => {
+    const proposal = { name: 'Scout', instructions: 'help' };
+    await Promise.all([runCreateAgent(proposal), runCreateAgent({ ...proposal, instructions: ' help ' })]);
+    expect(mockRequestApproval).toHaveBeenCalledTimes(1);
+    pendingRows.mockResolvedValue([
+      { session_id: SESSION.id, payload: JSON.stringify({ ...proposal, __deliveryMessageId: 'prior' }) },
+    ]);
+    await runCreateAgent(proposal);
+    expect(mockRequestApproval).toHaveBeenCalledTimes(1);
+    await runCreateAgent({ ...proposal, instructions: 'different' });
+    expect(mockRequestApproval).toHaveBeenCalledTimes(2);
+  });
+
+  it('bounds pending proposals per session and across sessions of the same source group', async () => {
+    const rows = (ids: string[]) =>
+      ids.map((session_id, i) => ({ session_id, payload: JSON.stringify({ name: 'Other' + i }) }));
+    pendingRows
+      .mockResolvedValueOnce(rows([SESSION.id, SESSION.id]))
+      .mockResolvedValueOnce(rows(['a', 'b', 'c', 'd']))
+      .mockResolvedValueOnce(rows(['a', 'b', 'c']));
+    for (const count of [0, 0, 1]) {
+      await runCreateAgent({ name: 'Scout' });
+      expect(mockRequestApproval).toHaveBeenCalledTimes(count);
+    }
+    expect(pendingRows).toHaveBeenCalledWith(
+      expect.stringContaining('s.agent_group_id = ?'),
+      SESSION.agent_group_id,
+      expect.any(String),
+      expect.any(String),
+      4,
+    );
+  });
+
+  it('bounds concurrent distinct proposals and releases reservations after delivery', async () => {
+    await Promise.all(['One', 'Two', 'Three'].map((name) => runCreateAgent({ name })));
+    expect(mockRequestApproval).toHaveBeenCalledTimes(2);
+    await runCreateAgent({ name: 'Three' });
+    expect(mockRequestApproval).toHaveBeenCalledTimes(3);
+  });
 });
 
 describe('create_agent — guard-based authorization (wrapped delivery action)', () => {
