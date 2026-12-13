@@ -17,13 +17,12 @@
  */
 import { randomUUID } from 'crypto';
 
-import { formatResponse } from './format.js';
+import { escapeTerminalValue, formatClientTransportError, formatResponse } from './format.js';
 import type { RequestFrame } from './frame.js';
 import { parseArgv } from './parse-argv.js';
 import { SocketTransport } from './socket-client.js';
 import { readStdinJsonArgs, StdinJsonInputError } from './stdin-json.js';
 import type { Transport } from './transport.js';
-import { formatTransportError } from './transport-errors.js';
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
@@ -51,7 +50,7 @@ async function main(): Promise<void> {
       requestArgs = await readStdinJsonArgs(process.stdin, args);
     } catch (err) {
       if (!(err instanceof StdinJsonInputError)) throw err;
-      process.stderr.write(`ncl: ${err.message}\n`);
+      process.stderr.write(`ncl: ${escapeTerminalValue(err.message)}\n`);
       process.exit(2);
     }
   }
@@ -64,14 +63,11 @@ async function main(): Promise<void> {
   try {
     res = await transport.sendFrame(req);
   } catch (e) {
-    process.stderr.write(formatTransportError(e));
+    process.stderr.write(formatClientTransportError(e));
     process.exit(2);
   }
 
-  const output =
-    !json && res.ok && res.human !== undefined
-      ? res.human + '\n' // server-rendered view — print verbatim
-      : formatResponse(res, json ? 'json' : 'human');
+  const output = formatResponse(res, json ? 'json' : 'human');
   // Exit only after stdout drains: process.exit() discards buffered pipe
   // writes, silently truncating any response past the 64KB pipe buffer
   // (bit `ncl sessions list --json` at scale).
@@ -96,6 +92,8 @@ function printUsage(): void {
 }
 
 main().catch((err) => {
-  process.stderr.write(`ncl: unexpected error: ${err instanceof Error ? err.message : String(err)}\n`);
+  process.stderr.write(
+    `ncl: unexpected error: ${escapeTerminalValue(err instanceof Error ? err.message : String(err))}\n`,
+  );
   process.exit(2);
 });
