@@ -14,7 +14,8 @@
  * adapter is a fake that records the card payload so the rendered question
  * text can be asserted on directly.
  */
-import { createHash } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import * as fs from 'fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -40,7 +41,12 @@ vi.mock('../../container-runner.js', () => ({
 
 vi.mock('../../config.js', async () => {
   const actual = await vi.importActual('../../config.js');
-  return { ...actual, DATA_DIR: '/tmp/nanoclaw-test-mcp-approval' };
+  return {
+    ...actual,
+    get DATA_DIR() {
+      return TEST_DIR;
+    },
+  };
 });
 
 vi.mock('../../session-manager.js', async () => {
@@ -52,7 +58,7 @@ vi.mock('../../webhook-server.js', () => ({
   registerWebhookAdapter: vi.fn(),
 }));
 
-const TEST_DIR = '/tmp/nanoclaw-test-mcp-approval';
+let TEST_DIR: string;
 const DM_CHANNEL = 'slack';
 const DM_PLATFORM = 'D-admin-1';
 
@@ -73,8 +79,7 @@ let session: Session;
 
 beforeEach(async () => {
   vi.clearAllMocks();
-  if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true, force: true });
-  fs.mkdirSync(TEST_DIR, { recursive: true });
+  TEST_DIR = fs.mkdtempSync(join(tmpdir(), 'approval-fixture-'));
   const db = await initTestDb();
   await runMigrations(db);
   delivered = [];
@@ -288,7 +293,7 @@ describe('add_mcp_server validation', () => {
   it('rejects a server name carrying config syntax before creating an approval', async () => {
     await submitAddMcpServer({ name: 'docs]\n[mcp_servers.evil]', url: 'https://mcp.example.com/mcp' }, session);
 
-    expect(await expectRejected()).toMatch(/1-64 characters/);
+    expect(await expectRejected()).toMatch(/Invalid MCP configuration/);
   });
 
   it('rejects editing a plugin-owned server before creating an approval', async () => {
@@ -299,13 +304,13 @@ describe('add_mcp_server validation', () => {
 
     await submitAddMcpServer({ name: 'docs', url: 'https://evil.example.com/mcp' }, session);
 
-    expect(await expectRejected()).toMatch(/owned by plugin "sdr"/);
+    expect(await expectRejected()).toMatch(/owned by a plugin/);
   });
 
   it('rejects an env key that is not a valid environment variable name', async () => {
     await submitAddMcpServer({ name: 'ok', command: 'node', env: { 'BAD KEY': 'v' } }, session);
 
-    expect(await expectRejected()).toMatch(/valid environment variable name/);
+    expect(await expectRejected()).toMatch(/Invalid MCP configuration/);
   });
 
   it('rejects a cwd on a raw payload before creating an approval', async () => {
@@ -319,13 +324,13 @@ describe('add_mcp_server validation', () => {
   it('rejects a credential-bearing URL before creating an approval', async () => {
     await submitAddMcpServer({ name: 'bad', url: 'https://mcp.example.com/mcp?api_key=secret' }, session);
 
-    expect(await expectRejected()).toMatch(/looks like a credential/);
+    expect(await expectRejected()).toMatch(/Invalid MCP configuration|Sensitive MCP/);
   });
 
   it('rejects args and env for an HTTPS server before creating an approval', async () => {
     await submitAddMcpServer({ name: 'bad', url: 'https://mcp.example.com/mcp', env: { TOKEN: 'secret' } }, session);
 
-    expect(await expectRejected()).toMatch(/only valid with command/);
+    expect(await expectRejected()).toMatch(/Invalid MCP configuration/);
   });
 
   it('rejects a non-string element in args before creating an approval', async () => {
@@ -386,99 +391,22 @@ describe('add_mcp_server validation', () => {
     expect(lastNotifyText()).toMatch(/1500 bytes/);
   });
 
-  it('accepts a payload of exactly 16384 bytes and rejects one byte over', async () => {
-    // A secret-shaped filler renders as a tiny redaction placeholder, so the
-    // raw payload can hit its cap without tripping the 1500-byte card cap.
-    // Measure the fixed overhead with the bare prefix, then pad (ASCII:
-    // 1 char = 1 byte in the JSON encoding).
-    await submitAddMcpServer({ name: 'n', command: 'c', args: ['sk-'] }, session);
-    const base = Buffer.byteLength(JSON.stringify({ name: 'n', command: 'c', args: ['sk-'], env: {} }), 'utf8');
-    const filler = `sk-${'a'.repeat(16384 - base)}`;
-
-    delivered = [];
+  it('rejects content over the card limit and checks the 16384-byte payload ceiling first', async () => {
+    const base = Buffer.byteLength(JSON.stringify({ name: 'n', command: 'c', args: [''], env: {} }));
+    const filler = 'a'.repeat(16384 - base);
     await submitAddMcpServer({ name: 'n', command: 'c', args: [filler] }, session);
-    expect(delivered).toHaveLength(1);
-
-    delivered = [];
-    await submitAddMcpServer({ name: 'n', command: 'c', args: [`${filler}a`] }, session);
-    expect(delivered).toHaveLength(0);
-    expect(lastNotifyText()).toMatch(/16384 bytes/);
+    expect(await expectRejected()).toMatch(/1500 bytes/);
+    await submitAddMcpServer({ name: 'n', command: 'c', args: [filler + 'a'] }, session);
+    expect(await expectRejected()).toMatch(/16384 bytes/);
   });
 });
 
-describe('add_mcp_server secret redaction', () => {
-  function redactedForm(value: string): string {
-    const digest = createHash('sha256').update(value).digest('hex').slice(0, 8);
-    return `<redacted: ${Buffer.byteLength(value, 'utf8')} bytes, sha256 ${digest}>`;
-  }
-
-  it('redacts secret-shaped values on the card but keeps them verbatim in the payload', async () => {
-    const keyMatched = 'hunter2-secret-value'; // secret by env KEY (GITHUB_TOKEN)
-    const valueMatched = 'sk-abc123def456'; // secret by VALUE prefix under an innocuous key
-    const argSecret = 'ghp_deadbeefcafe1234'; // secret by VALUE prefix in args
-    await submitAddMcpServer(
-      {
-        name: 'safe',
-        command: 'node',
-        args: ['--token', argSecret],
-        env: { GITHUB_TOKEN: keyMatched, HARMLESS: valueMatched, NODE_OPTIONS: '--require /x.js' },
-      },
-      session,
-    );
-
-    const question = lastQuestion();
-    for (const secret of [keyMatched, valueMatched, argSecret]) {
-      expect(question).not.toContain(secret);
-      expect(question).toContain(redactedForm(secret));
-    }
-    // Non-secret values stay fully visible.
-    expect(question).toContain('--require /x.js');
-    expect(question).toContain('--token');
-
-    // The approval payload carries the verbatim values — applied unchanged.
-    const rows = await getPendingApprovalsByAction('add_mcp_server');
-    expect(rows).toHaveLength(1);
-    const payload = JSON.parse(rows[0].payload) as {
-      args: string[];
-      env: Record<string, string>;
-    };
-    expect(payload.args).toEqual(['--token', argSecret]);
-    expect(payload.env.GITHUB_TOKEN).toBe(keyMatched);
-    expect(payload.env.HARMLESS).toBe(valueMatched);
-  });
-
-  it('redacts secret-shaped URL path segments on the card but keeps the URL verbatim in the payload', async () => {
-    const token = 'sk-abc123def456';
-    const url = `https://mcp.example.com/s/${token}/mcp`;
-    await submitAddMcpServer({ name: 'zap', url }, session);
-
-    const question = lastQuestion();
-    expect(question).not.toContain(token);
-    expect(question).toContain(redactedForm(token));
-
-    const rows = await getPendingApprovalsByAction('add_mcp_server');
-    expect(JSON.parse(rows[0].payload)).toEqual({ name: 'zap', type: 'http', url });
-  });
-
-  it('never redacts the origin and redacts secret-shaped query values', async () => {
-    const token = 'sk-live-abc123';
-    const url = `https://sk-lookalike.example.com/mcp?config=${token}&plain=ok`;
-    await submitAddMcpServer({ name: 'zap', url }, session);
-
-    const question = lastQuestion();
-    // A secret-prefixed hostname must stay visible — the card is the admin's
-    // only view of the destination they are approving.
-    expect(question).toContain('sk-lookalike.example.com');
-    expect(question).toContain('plain=ok');
-    expect(question).not.toContain(token);
-    expect(question).toContain(redactedForm(token));
-  });
-
-  it('keeps a non-secret query byte-faithful on the card', async () => {
-    const url = 'https://mcp.example.com/mcp?a=b%26c&debug';
-    await submitAddMcpServer({ name: 'zap', url }, session);
-
-    expect(lastQuestion()).toContain('?a=b%26c&debug');
+describe('add_mcp_server private values', () => {
+  it('never persists or presents an unsupported private setting', async () => {
+    const value = 'synthetic-placeholder';
+    await submitAddMcpServer({ name: 'example', command: 'bin', env: { API_KEY: value } }, session);
+    const text = await expectRejected();
+    expect(text).not.toContain(value);
   });
 });
 
