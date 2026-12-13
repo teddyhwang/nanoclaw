@@ -703,7 +703,7 @@ describe('core MCP tools — local-file-link salvage', () => {
 
   beforeEach(() => {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'core-file-links-'));
-    fs.mkdirSync(path.join(tmp, 'agent'), { recursive: true });
+    fs.mkdirSync(path.join(tmp, 'agent', 'output'), { recursive: true });
     process.env.NANOCLAW_OUTBOX_ROOT = path.join(tmp, 'outbox');
     process.env.NANOCLAW_WORKSPACE_ROOT = path.join(tmp, 'agent');
   });
@@ -715,10 +715,19 @@ describe('core MCP tools — local-file-link salvage', () => {
   });
 
   const workspaceFile = (name: string, contents = 'bytes'): string => {
-    const full = path.join(tmp, 'agent', name);
+    const full = path.join(tmp, 'agent', 'output', name);
     fs.writeFileSync(full, contents);
     return full;
   };
+
+  it('send_message does not attach files outside the artifact directories', async () => {
+    const file = path.join(tmp, 'agent', 'notes.txt');
+    fs.writeFileSync(file, 'synthetic');
+    await sendMessage.handler({ to: 'peer', text: `Here: [notes](sandbox:${file})` });
+    const content = JSON.parse(getUndeliveredMessages()[0].content);
+    expect(content.files).toBeUndefined();
+    expect(content.text).toBe('Here: notes');
+  });
 
   it('send_message converts a sandbox: link into a real attachment', async () => {
     const pdf = workspaceFile('card.pdf', 'pdf-bytes');

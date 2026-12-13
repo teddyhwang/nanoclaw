@@ -2218,7 +2218,7 @@ describe('dispatchResultText — local-file-link salvage', () => {
 
   beforeEach(() => {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'poll-loop-file-links-'));
-    fs.mkdirSync(path.join(tmp, 'agent'), { recursive: true });
+    fs.mkdirSync(path.join(tmp, 'agent', 'output'), { recursive: true });
     process.env.NANOCLAW_OUTBOX_ROOT = path.join(tmp, 'outbox');
     process.env.NANOCLAW_WORKSPACE_ROOT = path.join(tmp, 'agent');
     getInboundDb()
@@ -2236,7 +2236,7 @@ describe('dispatchResultText — local-file-link salvage', () => {
   });
 
   const workspaceFile = (name: string, contents = 'bytes'): string => {
-    const full = path.join(tmp, 'agent', name);
+    const full = path.join(tmp, 'agent', 'output', name);
     fs.writeFileSync(full, contents);
     return full;
   };
