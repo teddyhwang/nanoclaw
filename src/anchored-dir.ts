@@ -24,11 +24,28 @@ import { isSafeAttachmentName } from './attachment-safety.js';
 
 const { O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_WRONLY } = fs.constants;
 
-/**
- * Caps the nested directories one recursive remove pins. The container picks
- * the depth, and each level holds a descriptor and a stack frame.
- */
+// Bound pinned descriptors, names buffered per directory and total reads
+// (including EOF and names that disappear) across one removal.
 const MAX_REMOVE_DEPTH = 64;
+const MAX_REMOVE_ENTRIES = 4096;
+const MAX_REMOVE_WORK = 16384;
+const DOT = Buffer.from('.');
+const DOT_DOT = Buffer.from('..');
+
+interface RemovalFrame {
+  path: Buffer;
+  dir: AnchoredDir;
+  prefix: Buffer;
+  entries: Buffer[];
+}
+
+function unlessMissing<T>(operation: () => T): T | undefined {
+  try {
+    return operation();
+  } catch (err) {
+    if (errno(err) !== 'ENOENT') throw err;
+  }
+}
 
 function errno(err: unknown): string | undefined {
   return (err as NodeJS.ErrnoException | null)?.code;
@@ -292,20 +309,7 @@ export class AnchoredDir {
    * not an error.
    */
   removeTree(name: string): void {
-    const st = this.lstatExact(name);
-    if (!st) return;
-    if (!st.isDirectory()) {
-      this.unlink(name);
-      return;
-    }
-    const child = this.openDir(name);
-    if (!child) return;
-    try {
-      for (const entry of child.entries()) child.removeTree(entry);
-    } finally {
-      child.close();
-    }
-    this.rmdir(name);
+    this.remove(name, true);
   }
 
   /** The target of the symlink `name`, without following it. */
@@ -324,34 +328,82 @@ export class AnchoredDir {
 
   /** Pin each directory before descending so removal never follows a symlink. Missing entries are ignored. */
   remove(name: string, recursive = false): void {
-    this.removeEntry(Buffer.from(this.entryPath(name)), recursive, 1);
-  }
+    const root = Buffer.from(this.entryPath(name));
+    if (!recursive) {
+      unlessMissing(() => fs.unlinkSync(root));
+      return;
+    }
 
-  // `path` is `<alias>/<component>` as raw bytes; lstat/unlink/rmdir never
-  // follow the final component and the O_DIRECTORY|O_NOFOLLOW open refuses a
-  // swapped-in link, so the walk stays inside the pinned tree. Children come
-  // from a byte-mode readdir so a non-UTF8 or backslash filename is deleted by
-  // its real name, not re-encoded into a miss that would strand it.
-  private removeEntry(path: Buffer, recursive: boolean, depth: number): void {
-    try {
-      if (recursive && fs.lstatSync(path).isDirectory()) {
-        if (depth > MAX_REMOVE_DEPTH) throw new Error('directory tree too deep to remove safely');
-        const fd = fs.openSync(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
-        const dir = AnchoredDir.fromFd(fd);
-        try {
-          const prefix = Buffer.from(`${dir.alias}/`);
-          for (const entry of fs.readdirSync(dir.alias, { encoding: 'buffer' })) {
-            dir.removeEntry(Buffer.concat([prefix, entry]), true, depth + 1);
-          }
-        } finally {
-          dir.close();
-        }
-        fs.rmdirSync(path);
-      } else {
-        fs.unlinkSync(path);
+    const stack: RemovalFrame[] = [];
+    let remaining = MAX_REMOVE_WORK;
+    const visit = (path: Buffer): void => {
+      const stat = unlessMissing(() => fs.lstatSync(path));
+      if (!stat) return;
+      if (!stat.isDirectory()) {
+        unlessMissing(() => fs.unlinkSync(path));
+        return;
       }
-    } catch (err) {
-      if (errno(err) !== 'ENOENT') throw err;
+      if (stack.length >= MAX_REMOVE_DEPTH) throw new Error('directory tree too deep to remove safely');
+      const fd = unlessMissing(() => fs.openSync(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW));
+      if (fd === undefined) return;
+      const dir = AnchoredDir.fromFd(fd);
+      const entries: Buffer[] = [];
+      stack.push({ path, dir, prefix: Buffer.from(`${dir.alias}/`), entries });
+
+      // Finish a bounded listing before mutating it. Never decode a child name
+      // or fall back to the original path if the descriptor alias fails.
+      const listing = fs.opendirSync(dir.alias, { encoding: 'buffer', bufferSize: 1 });
+      try {
+        for (;;) {
+          if (remaining-- === 0) throw new Error('directory removal work limit exceeded');
+          const entry = listing.readSync();
+          if (!entry) break;
+          if (entries.length >= MAX_REMOVE_ENTRIES) throw new Error('too many entries to remove safely');
+          const raw: unknown = entry.name;
+          if (
+            !Buffer.isBuffer(raw) ||
+            !raw.length ||
+            raw.includes(0) ||
+            raw.includes('/') ||
+            raw.equals(DOT) ||
+            raw.equals(DOT_DOT)
+          ) {
+            throw new Error('refusing unsafe directory entry');
+          }
+          entries.push(raw);
+        }
+      } finally {
+        listing.closeSync();
+      }
+    };
+
+    try {
+      visit(root);
+      while (stack.length) {
+        const frame = stack[stack.length - 1];
+        const child = frame.entries.pop();
+        if (child) {
+          visit(Buffer.concat([frame.prefix, child]));
+        } else {
+          stack.pop();
+          frame.dir.close();
+          unlessMissing(() => fs.rmdirSync(frame.path));
+        }
+      }
+    } catch (error) {
+      // Release every remaining anchor even if a close itself fails.
+      const failures = [error];
+      while (stack.length) {
+        try {
+          stack.pop()!.dir.close();
+        } catch (closeError) {
+          failures.push(closeError);
+        }
+      }
+      if (failures.length > 1) {
+        throw new AggregateError(failures, 'directory removal and close failed', { cause: error });
+      }
+      throw error;
     }
   }
 

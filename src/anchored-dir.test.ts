@@ -366,7 +366,24 @@ describe('operations stay on the opened directory', () => {
     expect(fs.readFileSync(path.join(outside, 'keep'), 'utf-8')).toBe('keep');
   });
 
-  it('removes children whose on-disk names carry odd or non-UTF8 bytes', () => {
+  it('keeps nonrecursive removal leaf-only and validates both recursive entry points', () => {
+    nestDirs('tree', 1);
+    const dir = openOrThrow([]);
+    try {
+      expect(() => dir.remove('tree')).toThrow();
+      expect(() => dir.removeTree('../tree')).toThrow(/unsafe entry name/);
+      expect(() => dir.remove('.', true)).toThrow(/unsafe entry name/);
+      expect(fs.existsSync(path.join(root, 'tree', 'file'))).toBe(true);
+      dir.remove('missing');
+      dir.removeTree('tree');
+      dir.removeTree('tree');
+      expect(dir.entries()).toEqual([]);
+    } finally {
+      dir.close();
+    }
+  });
+
+  it.each(['remove', 'removeTree'] as const)('%s preserves odd and non-UTF8 child names', (method) => {
     // Filenames are raw bytes on Unix; the recursive walk must delete each one
     // by its real name, not abort partway and strand the rest.
     fs.mkdirSync(path.join(root, 'skill'));
@@ -376,12 +393,14 @@ describe('operations stay on the opened directory', () => {
     // filesystems (APFS) — exercise it where the platform allows, skip where not.
     try {
       fs.writeFileSync(Buffer.concat([Buffer.from(path.join(root, 'skill') + '/'), Buffer.from([0xff])]), 'raw');
-    } catch {
-      /* filesystem rejects non-UTF8 names */
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'EINVAL' && code !== 'EILSEQ') throw error;
     }
     const dir = openOrThrow([]);
     try {
-      dir.remove('skill', true);
+      if (method === 'removeTree') dir.removeTree('skill');
+      else dir.remove('skill', true);
       expect(dir.entries()).toEqual([]);
     } finally {
       dir.close();
@@ -422,15 +441,15 @@ describe('operations stay on the opened directory', () => {
     let outer = 'tree';
     let inner = 'c';
     let listings = 0;
-    const readdirSync = fs.readdirSync;
-    vi.spyOn(fs, 'readdirSync').mockImplementation(((dirPath: fs.PathLike, options?: unknown) => {
+    const opendirSync = fs.opendirSync;
+    vi.spyOn(fs, 'opendirSync').mockImplementation((dirPath, options) => {
       if (listings++ > 0 && listings <= 100) {
         fs.renameSync(path.join(root, outer, inner), path.join(root, inner));
         fs.renameSync(path.join(root, outer), path.join(root, inner, outer));
         [outer, inner] = [inner, outer];
       }
-      return readdirSync(dirPath, options as never);
-    }) as typeof fs.readdirSync);
+      return opendirSync(dirPath, options);
+    });
     const fds = trackDescriptors();
     const dir = openOrThrow([]);
     try {
@@ -440,6 +459,44 @@ describe('operations stay on the opened directory', () => {
     }
     expect(listings).toBe(64);
     expect(fds.open.size).toBe(0);
+  });
+
+  it.each([
+    { width: 4097, reads: 4097, levels: 1, error: /too many entries/ },
+    { width: 4096, reads: 16384, levels: 4, error: /work limit/ },
+  ])('bounds listings across $levels levels and releases streams and pins', ({ width, reads, levels, error }) => {
+    nestDirs('tree', levels);
+    const dir = openOrThrow([]);
+    const fds = trackDescriptors();
+    const opendir = fs.opendirSync;
+    let count = 0;
+    let closed = 0;
+    // Repeat the single real dirent to exercise the ceilings without creating
+    // thousands of files. Each completed listing descends into its last name.
+    vi.spyOn(fs, 'opendirSync').mockImplementation((alias, options) => {
+      const listing = opendir(alias, options);
+      const entry = listing.readSync();
+      let emitted = 0;
+      const close = listing.closeSync.bind(listing);
+      vi.spyOn(listing, 'readSync').mockImplementation(() => {
+        count++;
+        return emitted++ < width ? entry : null;
+      });
+      vi.spyOn(listing, 'closeSync').mockImplementation(() => {
+        close();
+        closed++;
+      });
+      return listing;
+    });
+    try {
+      expect(() => dir.removeTree('tree')).toThrow(error);
+      expect(count).toBe(reads);
+      expect(closed).toBe(levels);
+      expect(fds.open.size).toBe(0);
+      expect(dir.entries()).toEqual(['tree']);
+    } finally {
+      dir.close();
+    }
   });
 
   it('copies only the supplied file tree into the pinned directory and preserves executable permissions', () => {
