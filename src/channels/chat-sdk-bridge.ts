@@ -598,6 +598,8 @@ export interface ChatSdkBridgeConfig {
    */
   instance?: string;
   concurrency?: ConcurrencyStrategy;
+  /** After inbound policy, gate direct and quoted bytes together. Denial or failure keeps metadata only. */
+  allowAttachmentHydration?: (platformId: string, senderId: string) => boolean | Promise<boolean>;
   /** Bot token for authenticating forwarded Gateway events (required for interaction handling). */
   botToken?: string;
   /**
@@ -1560,7 +1562,7 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
   let setupConfig: ChannelSetup;
   // Keep fetchers out of serialized content. Only the policy's continuation
   // can hydrate a message; drops leave no pending entry strongly reachable.
-  const pendingHydration = new WeakMap<object, () => Promise<void>>();
+  const pendingHydration = new WeakMap<object, (platformId: string) => Promise<void>>();
   let gatewayAbort: AbortController | null = null;
   let localWebhook: ReturnType<typeof startLocalWebhookServer> | undefined;
   let gatewayRetry: ReturnType<typeof setTimeout> | undefined;
@@ -1666,7 +1668,7 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
       }
     }
 
-    pendingHydration.set(serialized, async () => {
+    pendingHydration.set(serialized, async (platformId) => {
       const raw = message.raw as Record<string, unknown> | undefined;
       if (direct.length || (config.extractReplyContext && raw)) {
         await withHydrationSlot(async () => {
@@ -1679,6 +1681,15 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
               direct.push(...quoted);
               entries.push(...quoted.map(attachmentMetadata));
               serialized.attachments = entries;
+            }
+          }
+          if (!direct.length) return;
+          if (config.allowAttachmentHydration) {
+            try {
+              if ((await config.allowAttachmentHydration(platformId, message.author.userId)) !== true) return;
+              // eslint-disable-next-line no-catch-all/no-catch-all -- keep metadata without logging sender or error details
+            } catch {
+              return;
             }
           }
           return hydrateAttachments(direct, entries);
@@ -1801,7 +1812,7 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
           if (content && typeof content === 'object') {
             const hydrate = pendingHydration.get(content);
             pendingHydration.delete(content);
-            await hydrate?.();
+            await hydrate?.(platformId);
           }
           return hostConfig.onInbound(platformId, threadId, inbound);
         },

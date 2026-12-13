@@ -150,7 +150,13 @@ describe('registerBridgeInboundPolicy', () => {
     const fetchData = vi.fn(async () => Buffer.from('ok'));
     const media = { type: 'file' as const, size: 2, fetchData };
     const extractReplyContext = vi.fn(() => ({ sender: 'parent', text: 'quote', attachments: [media, media] }));
-    const bridge = createChatSdkBridge({ adapter, supportsThreads: true, extractReplyContext });
+    const allowAttachmentHydration = vi.fn(async () => true);
+    const bridge = createChatSdkBridge({
+      adapter,
+      supportsThreads: true,
+      extractReplyContext,
+      allowAttachmentHydration,
+    });
     await bridge.setup(hostConfig);
     const send = (text: string) =>
       chat().processMessage(adapter, 'slack:C1:T1', {
@@ -162,7 +168,9 @@ describe('registerBridgeInboundPolicy', () => {
       await send('BLOCK');
       expect(extractReplyContext).not.toHaveBeenCalled();
       expect(fetchData).not.toHaveBeenCalled();
+      expect(allowAttachmentHydration).not.toHaveBeenCalled();
       await send('caption');
+      expect(allowAttachmentHydration).toHaveBeenCalledExactlyOnceWith('slack:C1', 'U123');
       expect(fetchData).toHaveBeenCalledTimes(10);
       expect(calls).toHaveLength(1);
       expect(calls[0].message.content).toMatchObject({
@@ -171,6 +179,57 @@ describe('registerBridgeInboundPolicy', () => {
         policyTag: 'wrapped:slack',
       });
       expect((calls[0].message.content as { attachments: unknown[] }).attachments).toHaveLength(10);
+    } finally {
+      await bridge.teardown();
+    }
+  });
+
+  it.each([
+    { scenario: 'denied', decide: () => false },
+    { scenario: 'rejected', decide: async () => Promise.reject(new Error('unavailable')) },
+    {
+      scenario: 'thrown',
+      decide: () => {
+        throw new Error('unavailable');
+      },
+    },
+  ])('keeps metadata and routing when hydration is $scenario', async ({ decide }) => {
+    const { adapter, chat } = makeStubAdapter('slack');
+    const { hostConfig, calls } = makeHostConfig();
+    const fetchData = vi.fn(async () => Buffer.from('ok'));
+    const media = { type: 'file' as const, size: 2, fetchData };
+    const allowAttachmentHydration = vi.fn(decide);
+    const bridge = createChatSdkBridge({
+      adapter,
+      supportsThreads: true,
+      allowAttachmentHydration,
+      extractReplyContext: () => ({
+        sender: 'parent',
+        text: 'quote',
+        attachments: [{ ...media, name: 'quoted' }],
+      }),
+    });
+    await bridge.setup(hostConfig);
+    try {
+      await chat().processMessage(adapter, 'slack:C1:T1', makeMessage('plain'));
+      expect(allowAttachmentHydration).not.toHaveBeenCalled();
+      for (const attachments of [[], [{ ...media, name: 'direct' }]]) {
+        await chat().processMessage(adapter, 'slack:C1:T1', {
+          ...makeMessage('caption'),
+          author: { userId: 'sdk-sender', isBot: false, isMe: false },
+          raw: {},
+          attachments,
+        });
+        expect(allowAttachmentHydration).toHaveBeenCalledExactlyOnceWith('slack:C1', 'sdk-sender');
+        allowAttachmentHydration.mockClear();
+        expect(fetchData).not.toHaveBeenCalled();
+        expect(calls.at(-1)?.message.content).toMatchObject({
+          text: 'caption',
+          senderId: 'U123',
+          replyTo: { sender: 'parent', text: 'quote' },
+          attachments: [...attachments.map(({ name }) => ({ name, size: 2 })), { name: 'quoted', size: 2 }],
+        });
+      }
     } finally {
       await bridge.teardown();
     }
