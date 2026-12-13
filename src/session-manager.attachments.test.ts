@@ -29,7 +29,13 @@ vi.mock('./config.js', async () => {
 
 import { initTestDb, closeDb, runMigrations, createAgentGroup } from './db/index.js';
 import { createSession } from './db/sessions.js';
-import { initSessionFolder, sessionDir, writeSessionMessage, withMailboxSession } from './session-manager.js';
+import {
+  initSessionFolder,
+  sessionDir,
+  writeSessionMessage,
+  writeSessionMessageOnce,
+  withMailboxSession,
+} from './session-manager.js';
 import type { Session } from './types.js';
 import { log } from './log.js';
 
@@ -126,10 +132,73 @@ function attachmentMessage(id: string, names: string[]) {
     threadId: null,
     content: JSON.stringify({
       text: 'see attached',
+      senderId: 'fixture-sender',
       attachments: names.map((name) => ({ name, data: Buffer.from(`bytes-${name}`).toString('base64') })),
     }),
   };
 }
+
+describe('media reservations', () => {
+  const audio = { type: 'voice', mimeType: 'audio/ogg', name: 'voice.ogg', data: 'YQ==' };
+  const video = { type: 'video', mimeType: 'video/mp4', name: 'clip.mp4', data: 'Yg==' };
+  function media(id: string, attachments: unknown[] = [audio]) {
+    return { ...attachmentMessage(id, []), content: JSON.stringify({ senderId: 'sender', attachments }) };
+  }
+
+  it('keeps concurrent retries behind the enriched insert and does not repeat either pass', async () => {
+    let release!: (text: string) => void;
+    const pending = new Promise<string>((resolve) => {
+      release = resolve;
+    });
+    vi.mocked(transcribeAudio).mockReturnValueOnce(pending);
+    const write = () => writeSessionMessageOnce(AG, SESS, media('same', [audio, video]));
+    const first = write();
+    await vi.waitFor(() => expect(transcribeAudio).toHaveBeenCalledOnce());
+    const second = write();
+    release('first');
+    const [winner, retry] = await Promise.all([first, second]);
+    expect(winner.inserted).toBe(true);
+    expect(JSON.parse(winner.content).attachments[0].transcript).toBe('first');
+    expect(retry.inserted).toBe(false);
+    expect(transcribeAudio).toHaveBeenCalledOnce();
+    expect(processVideo).toHaveBeenCalledOnce();
+  });
+
+  it('skips retained pre-ledger chats and never refunds failed processing after mailbox reset', async () => {
+    await writeSessionMessage(AG, SESS, media('legacy', []));
+    await writeSessionMessage(AG, SESS, media('legacy'));
+    expect(transcribeAudio).not.toHaveBeenCalled();
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
+    vi.mocked(transcribeAudio).mockRejectedValueOnce(new Error('private provider response'));
+    await writeSessionMessage(AG, SESS, media('failed'));
+    fs.rmSync(sessionDir(AG, SESS), { recursive: true });
+    await writeSessionMessage(AG, SESS, media('failed'));
+    expect(transcribeAudio).toHaveBeenCalledOnce();
+    expect(JSON.stringify(warn.mock.calls)).not.toContain('private provider response');
+  });
+
+  it('delivers ordinary files for unsupported, silent, non-platform and over-budget messages', async () => {
+    await writeSessionMessage(AG, SESS, { ...media('silent'), trigger: false });
+    await writeSessionMessage(AG, SESS, { ...media('system'), kind: 'system' });
+    await writeSessionMessage(AG, SESS, { ...media('unknown'), content: JSON.stringify({ attachments: [audio] }) });
+    await writeSessionMessage(
+      AG,
+      SESS,
+      media('mixed', [
+        { ...audio, mimeType: 'video/mp4' },
+        { ...video, mimeType: 'video/unknown' },
+      ]),
+    );
+    const saved = JSON.parse(
+      await writeSessionMessage(AG, SESS, { ...media('many', Array(17).fill(audio)), kind: 'chat-sdk' }),
+    ).attachments;
+    expect(saved).toHaveLength(16);
+    expect(saved[0].localPath).toBe('inbox/many/voice.ogg');
+    expect(saved[0].data).toBeUndefined();
+    expect(transcribeAudio).not.toHaveBeenCalled();
+    expect(processVideo).not.toHaveBeenCalled();
+  });
+});
 
 describe('inbound attachment budget', () => {
   it('drops excess data before media processing but still saves later files that fit', async () => {
@@ -139,12 +208,13 @@ describe('inbound attachment budget', () => {
       const msg = attachmentMessage('budget', []);
       msg.content = JSON.stringify({
         text: 'keep',
+        senderId: 'fixture-sender',
         attachments: [
-          { name: 'large', type: 'voice', size: 1, data: 'YWJjZGU=' },
+          { name: 'large', type: 'voice', mimeType: 'audio/ogg', size: 1, data: 'YWJjZGU=' },
           { name: 'first', data: 'YWJjZA==' },
-          { name: 'extra', type: 'video', data: 'YWJj' },
+          { name: 'extra', type: 'video', mimeType: 'video/mp4', data: 'YWJj' },
           { name: 'last', data: 'YWI=' },
-          { name: 'overflow', type: 'voice', data: 'YQ==' },
+          { name: 'overflow', type: 'voice', mimeType: 'audio/ogg', data: 'YQ==' },
         ],
       });
       const saved = JSON.parse(await writeSessionMessage(AG, SESS, msg));
@@ -340,6 +410,7 @@ describe('media processing keeps the pinned inbox alive across awaits', () => {
     const msg = attachmentMessage('voice-race', ['voice.ogg']);
     const body = JSON.parse(msg.content);
     body.attachments[0].type = 'voice';
+    body.attachments[0].mimeType = 'audio/ogg';
     msg.content = JSON.stringify(body);
     await writeSessionMessage(AG, SESS, msg);
 
@@ -383,6 +454,7 @@ describe('media processing keeps the pinned inbox alive across awaits', () => {
     const msg = attachmentMessage('video-race', ['clip.mp4']);
     const body = JSON.parse(msg.content);
     body.attachments[0].type = 'video';
+    body.attachments[0].mimeType = 'video/mp4';
     msg.content = JSON.stringify(body);
     await writeSessionMessage(AG, SESS, msg);
 
@@ -406,6 +478,7 @@ describe('media processing keeps the pinned inbox alive across awaits', () => {
     const msg = attachmentMessage('blocked-media', ['clip.mp4']);
     const body = JSON.parse(msg.content);
     body.attachments[0].type = 'video';
+    body.attachments[0].mimeType = 'video/mp4';
     msg.content = JSON.stringify(body);
     await writeSessionMessage(AG, SESS, msg);
     expect(processVideo).not.toHaveBeenCalled();

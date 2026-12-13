@@ -13,6 +13,7 @@ import { inboxFolderName, isSafeAttachmentName } from './attachment-safety.js';
 import type { OutboundFile } from './channels/adapter.js';
 import { DATA_DIR } from './config.js';
 import { getPlatformCredentialReader } from './engine/platform-credentials.js';
+import { reserveMedia } from './media/reservation.js';
 import { transcribeAudio } from './media/transcription.js';
 import { formatVideoMarker, processVideo } from './media/video.js';
 import { getMessagingGroup } from './db/messaging-groups.js';
@@ -79,20 +80,22 @@ function generateId(): string {
 
 const sessionCreationLocks = new Map<string, Promise<void>>();
 
-async function withSessionCreationLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
-  const previous = sessionCreationLocks.get(key) ?? Promise.resolve();
+const messageWriteLocks = new Map<string, Promise<void>>();
+
+async function withKeyLock<T>(locks: Map<string, Promise<void>>, key: string, fn: () => Promise<T>): Promise<T> {
+  const previous = locks.get(key) ?? Promise.resolve();
   let release!: () => void;
   const current = new Promise<void>((resolve) => {
     release = resolve;
   });
   const tail = previous.then(() => current);
-  sessionCreationLocks.set(key, tail);
+  locks.set(key, tail);
   await previous;
   try {
     return await fn();
   } finally {
     release();
-    if (sessionCreationLocks.get(key) === tail) sessionCreationLocks.delete(key);
+    if (locks.get(key) === tail) locks.delete(key);
   }
 }
 
@@ -186,7 +189,7 @@ export async function resolveSession(
   sessionMode: 'shared' | 'per-thread' | 'agent-shared',
 ): Promise<{ session: Session; created: boolean }> {
   const key = sessionCreationKey(agentGroupId, messagingGroupId, threadId, sessionMode);
-  return withSessionCreationLock(key, async () => {
+  return withKeyLock(sessionCreationLocks, key, async () => {
     const lookupThreadId = sessionMode === 'per-thread' ? threadId : null;
     // A concurrent creator can win with an unbound agent-shared session.
     // Use the same lookup and routing projection on both resolution paths.
@@ -248,7 +251,7 @@ export async function resolveTaskSession(
   seriesId: string,
 ): Promise<{ session: Session; created: boolean }> {
   const threadId = taskThreadId(seriesId);
-  return withSessionCreationLock(`system\0${agentGroupId}\0${threadId}`, async () => {
+  return withKeyLock(sessionCreationLocks, `system\0${agentGroupId}\0${threadId}`, async () => {
     const existing = await findSystemSession(agentGroupId, threadId);
     if (existing) return { session: existing, created: false };
 
@@ -481,6 +484,18 @@ export async function writeSessionMessageOnce(
   message: SessionMessageWrite,
   options: SessionMessageWriteOptions = {},
 ): Promise<{ content: string; inserted: boolean }> {
+  // A duplicate must not insert a plain row while the winner awaits media.
+  // Serialize only identical ids, through insertion, not the whole mailbox.
+  const key = JSON.stringify([agentGroupId, sessionId, message.id]);
+  return withKeyLock(messageWriteLocks, key, () => writeLocked(agentGroupId, sessionId, message, options));
+}
+
+async function writeLocked(
+  agentGroupId: string,
+  sessionId: string,
+  message: SessionMessageWrite,
+  options: SessionMessageWriteOptions,
+) {
   // Documented reset: operators `rm -rf` a session folder to clear a stuck
   // session. The sessions row survives, so the next message takes the
   // existing-session path and lands here with a missing mailbox — the open
@@ -491,7 +506,7 @@ export async function writeSessionMessageOnce(
 
   // Process media before opening the mailbox write session: attachment I/O,
   // transcription, and video analysis may be slow and must not hold the key.
-  const content = await extractAttachmentFiles(agentGroupId, sessionId, message.id, message.content);
+  const content = await extractAttachmentFiles(agentGroupId, sessionId, message);
 
   let inserted = false;
   let hookError: { err: unknown } | undefined;
@@ -589,9 +604,9 @@ function isMediaOrFileAttachment(att: Record<string, unknown>): boolean {
 async function extractAttachmentFiles(
   agentGroupId: string,
   sessionId: string,
-  messageId: string,
-  contentStr: string,
+  message: SessionMessageWrite,
 ): Promise<string> {
+  const { id: messageId, content: contentStr } = message;
   let parsed: Record<string, unknown>;
   try {
     parsed = JSON.parse(contentStr);
@@ -611,6 +626,40 @@ async function extractAttachmentFiles(
     return changed ? JSON.stringify(parsed) : contentStr;
   }
 
+  // Only routed, triggering platform chats qualify. Sender identity is the
+  // adapter's senderId, never display text or an attachment field. Access
+  // decisions remain upstream in the router.
+  const kinds = attachments.map(mediaKind);
+  const units = kinds.filter(Boolean).length;
+  let reserved = false;
+  if (units && (message.kind === 'chat' || message.kind === 'chat-sdk')) {
+    // Covers retained rows from before the ledger existed, including silent
+    // or completed chats. Never hold this mailbox session over provider I/O.
+    const seen = await withMailboxSession(agentGroupId, sessionId, (mailbox) =>
+      mailbox.hasUserConversationMessages([messageId]),
+    );
+    if (seen) {
+      for (const att of attachments) delete att.data;
+      return JSON.stringify(parsed);
+    }
+    if (
+      message.trigger !== false &&
+      !message.sourceSessionId &&
+      message.channelType &&
+      message.platformId &&
+      typeof parsed.senderId === 'string'
+    ) {
+      reserved = reserveMedia(DATA_DIR, {
+        agentGroupId,
+        sessionId,
+        messageId,
+        channelType: message.channelType,
+        senderId: parsed.senderId,
+        units,
+      });
+    }
+  }
+
   // Opened lazily on the first attachment that actually carries bytes, so a
   // message whose attachments have no inline `data` never creates an inbox dir.
   let inbox: AnchoredDir | null | undefined;
@@ -626,7 +675,7 @@ async function extractAttachmentFiles(
     for (const att of attachments) {
       if (typeof att.name === 'string' && typeof att.localPath === 'string') usedNames.add(att.name);
     }
-    for (const att of attachments) {
+    for (const [index, att] of attachments.entries()) {
       if (typeof att.data !== 'string') continue;
 
       const rawName = deriveAttachmentName(att);
@@ -658,16 +707,9 @@ async function extractAttachmentFiles(
       // single voice message.
       const buffer = Buffer.from(att.data as string, 'base64');
 
-      // Transcription pass — audio attachments get a host-side
-      // transcript stamped onto `att.transcript` before the file lands
-      // on disk. Channel-agnostic: every adapter that emits an audio
-      // attachment with `data` (post-S367 WhatsApp + chat-sdk-bridge
-      // channels) gets transcribed once here. Adapters MUST NOT
-      // transcribe inline anymore — the engine owns the single site.
-      //
-      // Failures fall through to the file-write below: the agent still
-      // sees the attachment marker; only the transcript text is missing.
-      if (isVoiceAttachment(att)) {
+      // Only the claim owner invokes providers. Failures still deliver the
+      // original file; never log provider messages (may contain user data).
+      if (reserved && kinds[index] === 'audio' && buffer.length) {
         const reader = getPlatformCredentialReader();
         try {
           const transcript = await transcribeAudio(buffer, {
@@ -677,12 +719,9 @@ async function extractAttachmentFiles(
           });
           att.transcript = transcript;
           changed = true;
-        } catch (err) {
-          log.warn('Voice transcription threw — continuing without transcript', {
-            messageId,
-            filename,
-            err: err instanceof Error ? err.message : String(err),
-          });
+          // eslint-disable-next-line no-catch-all/no-catch-all -- optional enrichment, retain the file
+        } catch {
+          log.warn('Voice transcription failed — continuing without transcript');
         }
       }
 
@@ -692,7 +731,7 @@ async function extractAttachmentFiles(
       // formatter, and queues the keyframes as synthetic `type:'image'`
       // attachments so they ride the container's existing vision rail. Failures
       // fall through: the agent still sees the `[video: …]` marker.
-      if (isVideoAttachment(att)) {
+      if (reserved && kinds[index] === 'video' && buffer.length) {
         const reader = getPlatformCredentialReader();
         try {
           const result = await processVideo(buffer, {
@@ -717,12 +756,9 @@ async function extractAttachmentFiles(
             }
             changed = true;
           }
-        } catch (err) {
-          log.warn('Video processing threw — continuing without transcript/frames', {
-            messageId,
-            filename,
-            err: err instanceof Error ? err.message : String(err),
-          });
+          // eslint-disable-next-line no-catch-all/no-catch-all -- optional enrichment, retain the file
+        } catch {
+          log.warn('Video processing failed — continuing without transcript/frames');
         }
       }
 
@@ -801,25 +837,23 @@ export function uniqueAttachmentName(name: string, used: ReadonlySet<string>): s
   }
 }
 
-/** Identify audio/voice attachments by semantic type or MIME. */
-function isVoiceAttachment(att: Record<string, unknown>): boolean {
-  const type = typeof att.type === 'string' ? att.type : '';
-  if (type === 'audio' || type === 'voice') return true;
-  const mime = typeof att.mimeType === 'string' ? att.mimeType : '';
-  return mime.startsWith('audio/');
-}
-
-/**
- * Identify video attachments for the host-side processing pass. Matches the
- * `video` type tag AND any `video/` mimeType. Excludes the gifv/animated case
- * that chat-sdk-bridge already rewrote to `type:'image'` (image/gif) before
- * the engine sees it — those carry `image/*` mimeTypes and a non-video type.
- */
-function isVideoAttachment(att: Record<string, unknown>): boolean {
-  const type = typeof att.type === 'string' ? att.type : '';
-  const mime = typeof att.mimeType === 'string' ? att.mimeType : '';
-  if (type === 'video') return true;
-  return mime.startsWith('video/');
+/** Ambiguous declarations remain ordinary files; never dispatch both passes. */
+function mediaKind(att: Record<string, unknown>): 'audio' | 'video' | undefined {
+  if (typeof att.data !== 'string' || !att.data || typeof att.mimeType !== 'string') return;
+  // Buffer.from tolerates junk and partial encodings. Require standard,
+  // padded base64 for paid work without allocating another decoded copy.
+  const data = att.data;
+  if (data.length % 4 !== 0 || /[^a-zA-Z0-9+/=]/.test(data)) return;
+  const padding = data.indexOf('=');
+  if (padding !== -1 && padding !== data.length - (data.endsWith('==') ? 2 : 1)) return;
+  const mime = att.mimeType.split(';', 1)[0].trim().toLowerCase();
+  const generic = att.type === undefined || att.type === 'file' || att.type === 'document';
+  if (
+    (generic || att.type === 'audio' || att.type === 'voice') &&
+    /^audio\/(ogg|mpeg|mp4|wav|webm|aac|flac|x-m4a)$/.test(mime)
+  )
+    return 'audio';
+  if ((generic || att.type === 'video') && /^video\/(mp4|webm|quicktime)$/.test(mime)) return 'video';
 }
 /**
  * Detects same-key session() nesting, which is forbidden: implementations may
