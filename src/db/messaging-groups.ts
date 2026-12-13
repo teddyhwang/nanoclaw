@@ -27,14 +27,46 @@ export async function createMessagingGroup(group: MessagingGroup): Promise<void>
 }
 
 /** Router-only idempotent insert for concurrent first messages. */
-export async function createMessagingGroupIfAbsent(group: MessagingGroup): Promise<boolean> {
-  const result = await getDb().run(
-    `INSERT INTO messaging_groups (id, channel_type, platform_id, instance, name, is_group, unknown_sender_policy, created_at)
+export async function createMessagingGroupIfAbsent(
+  group: MessagingGroup,
+  receivingBotUserId?: string,
+): Promise<boolean> {
+  const db = getDb();
+  const instance = group.instance ?? group.channel_type;
+  const insert = async () => {
+    const result = await db.run(
+      `INSERT INTO messaging_groups (id, channel_type, platform_id, instance, name, is_group, unknown_sender_policy, created_at)
        VALUES (@id, @channel_type, @platform_id, @instance, @name, @is_group, @unknown_sender_policy, @created_at)
        ON CONFLICT (channel_type, platform_id, instance) DO NOTHING`,
-    { ...group, instance: group.instance ?? group.channel_type },
-  );
-  return result.changes > 0;
+      { ...group, instance },
+    );
+    return result.changes > 0;
+  };
+
+  if (
+    group.channel_type !== 'telegram' ||
+    instance !== 'telegram' ||
+    typeof receivingBotUserId !== 'string' ||
+    !/^[1-9][0-9]{0,19}$/.test(receivingBotUserId)
+  ) {
+    return insert();
+  }
+
+  // Historical origin only. Never claim an existing row, even on a first-message race.
+  return db.transaction(async () => {
+    if (!(await insert())) return false;
+    await db.run(
+      `INSERT INTO messaging_group_origins
+         (messaging_group_id, channel_type, instance, platform_id, receiving_bot_user_id)
+       VALUES (?, ?, ?, ?, ?)`,
+      group.id,
+      group.channel_type,
+      instance,
+      group.platform_id,
+      receivingBotUserId,
+    );
+    return true;
+  });
 }
 
 export async function getMessagingGroup(id: string): Promise<MessagingGroup | undefined> {

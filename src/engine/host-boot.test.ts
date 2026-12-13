@@ -53,7 +53,10 @@ vi.mock('../host-sweep.js', () => ({
   startHostSweep: () => order.push('sweep-start'),
   stopHostSweep: () => order.push('sweep-stop'),
 }));
-vi.mock('../router.js', () => ({ routeInbound: async (event: unknown) => routed(event) }));
+vi.mock('../router.js', () => ({
+  routeInbound: async (event: unknown) => routed(event),
+  routeAdapterInbound: async (event: unknown, receiver?: string) => routed(event, receiver),
+}));
 vi.mock('../channels/channel-registry.js', () => ({
   initChannelAdapters: async (factory: (adapter: ChannelAdapter) => ChannelSetup) => {
     const setup = factory({ channelType: 'discord', instance: 'bot-one' } as ChannelAdapter);
@@ -64,6 +67,27 @@ vi.mock('../channels/channel-registry.js', () => ({
       content: { text: 'hello' },
       timestamp: '2026-09-25T12:00:00Z',
       isBackfill: true,
+      receivingBotUserId: '123',
+    });
+    const telegram = factory({ channelType: 'telegram' } as ChannelAdapter);
+    void telegram.onInbound('room', null, {
+      id: 'm2',
+      kind: 'chat-sdk',
+      content: { receivingBotUserId: '999' },
+      timestamp: '2026-09-25T12:00:00Z',
+      receivingBotUserId: '123',
+    });
+    void telegram.onInboundEvent({
+      channelType: 'telegram',
+      platformId: 'room',
+      threadId: null,
+      message: {
+        id: 'm3',
+        kind: 'chat-sdk',
+        timestamp: '2026-09-25T12:00:00Z',
+        content: '{}',
+        ...{ receivingBotUserId: '999' },
+      },
     });
     await Promise.resolve();
     expect(routed).not.toHaveBeenCalled();
@@ -108,7 +132,11 @@ it('the embedded boot owns a durable lease before adoption and releases it after
   ]);
   expect(routed).toHaveBeenCalledWith(
     expect.objectContaining({ instance: 'bot-one', message: expect.objectContaining({ isBackfill: true }) }),
+    undefined,
   );
+  expect(routed.mock.calls[1][0].message).not.toHaveProperty('receivingBotUserId');
+  expect(routed).toHaveBeenCalledWith(expect.objectContaining({ channelType: 'telegram' }), '123');
+  expect(routed).toHaveBeenCalledWith(expect.objectContaining({ message: expect.objectContaining({ id: 'm3' }) }));
   // The click's outcome reaches the bridge, so it can show what the host did.
   responses.mockResolvedValueOnce('accepted');
   await expect(

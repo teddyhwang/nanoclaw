@@ -30,7 +30,7 @@ import { getGatewayProvider } from '../gateway-providers/index.js';
 import { getSessionDriver } from '../drivers/index.js';
 import { startActiveDeliveryPoll, startSweepDeliveryPoll, setDeliveryAdapter, stopDeliveryPolls } from '../delivery.js';
 import { startHostSweep, stopHostSweep } from '../host-sweep.js';
-import { routeInbound } from '../router.js';
+import { routeAdapterInbound, routeInbound } from '../router.js';
 import { log } from '../log.js';
 import { logId } from '../log-id.js';
 import { getAgentMailbox } from '../mailbox/index.js';
@@ -98,25 +98,33 @@ export async function _bootForHost(opts: { managedSignals: boolean }): Promise<v
   await initChannelAdapters((adapter: ChannelAdapter): ChannelSetup => {
     return {
       onInbound(platformId, threadId, message) {
+        const instance = adapter.instance ?? adapter.channelType;
+        const receiver =
+          adapter.channelType === 'telegram' && instance === 'telegram' && message.kind === 'chat-sdk'
+            ? message.receivingBotUserId
+            : undefined;
         inboundReady
           .then(() =>
-            routeInbound({
-              channelType: adapter.channelType,
-              instance: adapter.instance ?? adapter.channelType,
-              platformId,
-              threadId,
-              message: {
-                id: message.id,
-                kind: message.kind,
-                content: JSON.stringify(message.content),
-                timestamp: message.timestamp,
-                isMention: message.isMention,
-                isGroup: message.isGroup,
-                isBotMessage: message.isBotMessage,
-                isSelfMessage: message.isSelfMessage,
-                isBackfill: message.isBackfill,
+            routeAdapterInbound(
+              {
+                channelType: adapter.channelType,
+                instance,
+                platformId,
+                threadId,
+                message: {
+                  id: message.id,
+                  kind: message.kind,
+                  content: JSON.stringify(message.content),
+                  timestamp: message.timestamp,
+                  isMention: message.isMention,
+                  isGroup: message.isGroup,
+                  isBotMessage: message.isBotMessage,
+                  isSelfMessage: message.isSelfMessage,
+                  isBackfill: message.isBackfill,
+                },
               },
-            }),
+              receiver,
+            ),
           )
           .catch((err) => {
             log.error('Failed to route inbound message', { channelType: adapter.channelType, err });

@@ -274,7 +274,12 @@ function safeParseContent(raw: string): { text?: string; sender?: string; sender
  * Route an inbound message from a channel adapter to the correct session.
  * Creates messaging group + session if they don't exist yet.
  */
-export async function routeInbound(event: InboundEvent): Promise<void> {
+export function routeInbound(event: InboundEvent): Promise<void> {
+  return routeAdapterInbound(event);
+}
+
+/** @internal Receiver history comes only from live adapter setup, never the event envelope. */
+export async function routeAdapterInbound(event: InboundEvent, receivingBotUserId?: string): Promise<void> {
   // A reply a host prompt already consumed never reached any session's
   // inbound.db, so session dedup can't catch a recovered (startup/reconnect
   // backfill) or redelivered copy. Drop it before anything else sees it.
@@ -355,7 +360,10 @@ export async function routeInbound(event: InboundEvent): Promise<void> {
       denied_at: null,
       created_at: new Date().toISOString(),
     };
-    const created = await createMessagingGroupIfAbsent(mg);
+    const created = await createMessagingGroupIfAbsent(
+      mg,
+      !isSelfEcho && event.message.kind === 'chat-sdk' ? receivingBotUserId : undefined,
+    );
     const resolved = await getMessagingGroupWithAgentCount(
       event.channelType,
       event.platformId,

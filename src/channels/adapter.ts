@@ -156,6 +156,8 @@ export interface InboundEvent {
 
 /** Inbound message from adapter to host. */
 export interface InboundMessage {
+  /** Public Telegram bot user ID from live getMe, never from message content. */
+  receivingBotUserId?: string;
   id: string;
   /**
    * `'reaction'` carries an emoji reaction a user added to / removed from a
