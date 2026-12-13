@@ -52,6 +52,8 @@ import path from 'node:path';
 
 import * as p from '@clack/prompts';
 
+import { upsertEnvVars } from '../setup/set-env.js';
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
@@ -607,14 +609,9 @@ export function upsertEnv(existing: string, kv: Record<string, string>): string 
   return result;
 }
 
-function writeEnv(envPath: string, kv: Record<string, string>): void {
-  let existing = '';
-  try {
-    existing = fs.readFileSync(envPath, 'utf-8');
-  } catch {
-    existing = '';
-  }
-  fs.writeFileSync(envPath, upsertEnv(existing, kv), { mode: 0o600 });
+function writeEnv(kv: Record<string, string>): void {
+  // The atomic writer restricts the replacement before publication.
+  upsertEnvVars(kv);
 }
 
 interface StoredAuth {
@@ -884,7 +881,7 @@ async function runSetup(args: Args, fetchFn: FetchFn = fetch, deps: SetupDeps = 
       return 1;
     }
   }
-  writeEnv(path.join(process.cwd(), '.env'), { PHOTON_PROJECT_ID: projectId, PHOTON_PROJECT_SECRET: secret });
+  writeEnv({ PHOTON_PROJECT_ID: projectId, PHOTON_PROJECT_SECRET: secret });
   saveAuth({ project_id: projectId, name: args.projectName });
   p.log.info(`Saved PHOTON_PROJECT_ID + PHOTON_PROJECT_SECRET to .env (project id ${projectId})`);
 

@@ -458,6 +458,26 @@ describe('photon setup flow (mocked API)', () => {
 
   const noSleep = { sleepFn: async () => {} };
 
+  it.skipIf(process.platform === 'win32').each([
+    [0o644, 0o600],
+    [0o400, 0o400],
+    [0o440, 0o400],
+  ])('atomically replaces .env with owner-only permissions (%i → %i)', async (initial, expected) => {
+    const envPath = path.join(tempDir, '.env');
+    fs.writeFileSync(envPath, '# keep\nOTHER=value\nPHOTON_PROJECT_ID=old\n PHOTON_PROJECT_ID = stale\n');
+    fs.chmodSync(envPath, initial);
+    const before = fs.statSync(envPath);
+    const { fetchFn } = makeMockFetch({ existingProject: true });
+    expect(await main(['setup', '--no-browser', '--non-interactive'], fetchFn, noSleep)).toBe(0);
+
+    const after = fs.statSync(envPath);
+    expect(after.ino).not.toBe(before.ino);
+    expect(after.mode & 0o777).toBe(expected);
+    expect(fs.readFileSync(envPath, 'utf8')).toBe(
+      '# keep\nOTHER=value\nPHOTON_PROJECT_ID=proj-existing\nPHOTON_PROJECT_SECRET=existing-secret-value\n',
+    );
+  });
+
   it('provisions a brand-new project, creates the user, waits for the opt-in, and writes creds to .env', async () => {
     // The row flips to opted in on the third list poll, as if the operator
     // texted the assigned line while the wizard waited.
@@ -472,6 +492,7 @@ describe('photon setup flow (mocked API)', () => {
     const env = fs.readFileSync(path.join(tempDir, '.env'), 'utf-8');
     expect(env).toContain('PHOTON_PROJECT_ID=proj-created');
     expect(env).toContain('PHOTON_PROJECT_SECRET=super-secret-value');
+    if (process.platform !== 'win32') expect(fs.statSync(path.join(tempDir, '.env')).mode & 0o777).toBe(0o600);
 
     const auth = JSON.parse(fs.readFileSync(path.join(tempDir, 'data', 'photon-auth.json'), 'utf-8'));
     expect(auth.access_token).toBe('device-bearer-token');
