@@ -6,6 +6,7 @@ import type { OutboundReadBudget } from '../undelivered.js';
 import { log } from '../../log.js';
 import { CONTAINER_MAILBOX_PATH, sessionReadonlyMailboxDir, sessionMailboxPath } from './paths.js';
 import { retryWhileBusy } from './busy.js';
+import { getPeerReceipt, insertPeerMessage } from './peer-receipt.js';
 export { inboundDbPath, legacyInboundDbPath, outboundDbPath, sessionMailboxDir, sessionMailboxPath } from './paths.js';
 import {
   destroySessionFiles,
@@ -229,7 +230,13 @@ export function wrapSqliteInbound(db: Database.Database, nextSequence = () => ne
       ),
     // Async writes retry a container-held lock without blocking the event
     // loop (busy.ts); each attempt commits fully or not at all.
-    insertMessage: (message) => retryWhileBusy(() => insertMessage(db, message, nextSequence())),
+    insertMessage: (message, receipt) =>
+      retryWhileBusy(() =>
+        receipt === undefined
+          ? insertMessage(db, message, nextSequence())
+          : insertPeerMessage(db, message, receipt, nextSequence),
+      ),
+    getPeerReceipt: (key) => getPeerReceipt(db, key),
     countDueMessages: () => countDueMessages(db),
     getDueTasks: () => getDueTaskRows(db).map((row) => ({ id: row.id, seriesId: row.series_id, content: row.content })),
     getRecentPendingTriggeringChats: (since) =>

@@ -128,11 +128,25 @@ export interface MailboxTimelineMessage {
 /** Host-visible inbound mailbox behavior. Storage layout and lifecycle are implementation-private. */
 export type WakeEvidence = 'woken' | 'chatter' | 'none';
 
+/** Host-only emission identity, separate from the runner's message model. */
+export interface PeerReceiptInput {
+  key: string;
+  digest: string;
+}
+
+export interface PeerReceipt {
+  messageId: string;
+  digest: string;
+  sourceSessionId: string;
+  sourceGroupId: string;
+}
+
 export interface InboundMailbox {
   setRouting(routing: SessionRouting): void;
   replaceDestinations(entries: Destination[]): void;
-  /** Resolves true when this call inserted the row; false when a row with that id already existed (nothing written). */
-  insertMessage(message: InboundMessage): Promise<boolean>;
+  /** False for duplicate ids, or with a receipt, only for a matching emission. Conflicts reject. */
+  insertMessage(message: InboundMessage, receipt?: PeerReceiptInput): Promise<boolean>;
+  getPeerReceipt(key: string): PeerReceipt | undefined;
   countDueMessages(): number;
   getDueTasks(): DueTask[];
   getRecentPendingTriggeringChats(since: string): InboundMessage[];
