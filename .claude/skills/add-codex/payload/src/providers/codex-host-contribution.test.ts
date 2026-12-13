@@ -57,16 +57,13 @@ function codexMounts(mounts: readonly MountShape[]): MountShape[] {
 }
 
 function expectedCodexMounts(groupDir: string, codexShared: string): MountShape[] {
-  const agentsDir = path.join(groupDir, '.agents');
+  const canonicalGroup = fs.realpathSync(groupDir);
+  const agentsDir = path.join(canonicalGroup, '.agents');
   return [
     { containerPath: '/home/node/.codex', hostPath: codexShared, readonly: false },
     { containerPath: '/workspace/agent/.agents', hostPath: agentsDir, readonly: true },
     { containerPath: '/home/node/.agents', hostPath: agentsDir, readonly: true },
-    {
-      containerPath: '/workspace/agent/AGENTS.md',
-      hostPath: path.join(fs.realpathSync(groupDir), 'AGENTS.md'),
-      readonly: true,
-    },
+    { containerPath: '/workspace/agent/AGENTS.md', hostPath: path.join(canonicalGroup, 'AGENTS.md'), readonly: true },
   ];
 }
 

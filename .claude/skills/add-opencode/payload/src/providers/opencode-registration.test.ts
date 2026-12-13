@@ -7,7 +7,7 @@ vi.mock('../config.js', async (original) => {
   const fs = await import('fs');
   const os = await import('os');
   const path = await import('path');
-  fixture.root = fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-host-'));
+  fixture.root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-host-')));
   return {
     ...(await original<typeof import('../config.js')>()),
     DATA_DIR: fixture.root,
