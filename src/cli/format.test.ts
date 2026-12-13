@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { escapeTerminalValue, formatResponse } from './format.js';
+import { escapeTerminalValue, formatClientTransportError, formatResponse } from './format.js';
 
 vi.mock('../config.js', () => ({ TIMEZONE: 'UTC' }));
 
@@ -29,6 +29,16 @@ describe('human formatting', () => {
 
   it('retains pretty-print layout but escapes nested keys and values', () => {
     expect(human({ 'a\u2069': ['b\x9c\nc'] })).toBe('{\n  "a\\u2069": [\n    "b\\u009c\\nc"\n  ]\n}\n');
+  });
+
+  it('treats a server-provided human view as one value without changing the JSON frame', () => {
+    const frame = { id: 'test', ok: true, data: [], human: 'a\n\nb\r\n\x1b[0m\u2069\n' } as const;
+    expect(formatResponse(frame, 'human')).toBe('a\\n\\nb\\r\\n\\u001b[0m\\u2069\\n\n');
+    expect(formatResponse(frame, 'json')).toBe(JSON.stringify(frame, null, 2) + '\n');
+  });
+
+  it('keeps the client transport formatter safe through its existing export', () => {
+    expect(formatClientTransportError('a\nb')).toBe('ncl: transport error: a\\nb\n');
   });
 
   it('keeps response errors on one line and preserves their JSON', () => {

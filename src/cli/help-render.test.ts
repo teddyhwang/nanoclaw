@@ -48,6 +48,27 @@ describe('renderVerbHelp — custom operation', () => {
     expect(out).toContain('ncl widgets ping --target prod --count 3');
   });
 
+  it('escapes interpolated help text before joining usage, flags and examples', () => {
+    const op = res.customOperations!.ping;
+    const out = renderVerbHelp(
+      {
+        ...res,
+        plural: 'widgets\nextra',
+        customOperations: {
+          ping: {
+            ...op,
+            description: 'first\nsecond\u202e',
+            args: [{ name: 'target', type: 'string', description: 'Where.', default: 'a\rb' }],
+            examples: ['one\ntwo\x1b[0m', 'three'],
+          },
+        },
+      },
+      'ping',
+    );
+    expect(out).toContain('ncl widgets\\nextra ping\n\nfirst\\nsecond\\u202e\n\nFlags:');
+    expect(out).toContain('(default: a\\rb)\n\nExamples:\n  one\\ntwo\\u001b[0m\n  three');
+  });
+
   it('tags non-open access on the usage line', () => {
     const gated: ResourceDef = {
       ...res,

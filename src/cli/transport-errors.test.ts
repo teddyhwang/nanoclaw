@@ -1,9 +1,28 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 
 import { getLaunchdLabel, getSystemdUnit } from '../install-slug.js';
 import { formatTransportError } from './transport-errors.js';
 
 describe('formatTransportError', () => {
+  it('escapes generic failures from errors and strings', () => {
+    const text = 'a\r\nb\x9b0m\u202e';
+    for (const error of [text, new Error(text)]) {
+      expect(formatTransportError(error)).toBe('ncl: transport error: a\\r\\nb\\u009b0m\\u202e\n');
+    }
+  });
+
+  it('keeps only renderer-generated line breaks in service guidance', () => {
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue('/test\nfolder\u2066');
+    try {
+      const out = formatTransportError(new Error('ENOENT\nmissing\x1b[0m'));
+      expect(out.split('\n')).toHaveLength(7);
+      expect(out).toContain('(ENOENT\\nmissing\\u001b[0m).\nIs the host running?');
+      expect(out).toContain('(from /test\\nfolder\\u2066)\n');
+    } finally {
+      cwd.mockRestore();
+    }
+  });
+
   it('renders per-install service names on ENOENT, not the bare v1 names', () => {
     const out = formatTransportError(new Error('connect ENOENT /tmp/nanoclaw.sock'));
 

@@ -11,7 +11,10 @@
 import { TIMEZONE } from '../config.js';
 import { formatLocalStamp } from '../timezone.js';
 import type { ResponseFrame } from './frame.js';
-import { formatTransportError } from './transport-errors.js';
+import { escapeTerminalValue } from './terminal-text.js';
+
+export { escapeTerminalValue } from './terminal-text.js';
+export { formatTransportError as formatClientTransportError } from './transport-errors.js';
 
 export type FormatMode = 'human' | 'json';
 
@@ -39,40 +42,14 @@ export function localizeIsoTimestamps(value: unknown): unknown {
   return value;
 }
 
-// Escape control and formatting characters, including bidi controls, as
-// visible text. Only already-rendered layouts may supply line breaks.
-export function escapeTerminalValue(value: string): string {
-  return value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (char) => {
-    if (char === '\n') return '\\n';
-    if (char === '\r') return '\\r';
-    if (char === '\t') return '\\t';
-    const hex = char.codePointAt(0)!.toString(16);
-    return hex.length > 4 ? '\\u{' + hex + '}' : '\\u' + hex.padStart(4, '0');
-  });
-}
-
-function escapeLayout(text: string): string {
-  return text.split('\n').map(escapeTerminalValue).join('\n');
-}
-
-export function formatClientTransportError(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error);
-  // The transport formatter adds help lines and interpolates the working
-  // directory. Escape both values without flattening those help lines.
-  const rendered = formatTransportError(escapeTerminalValue(message));
-  const cwd = process.cwd();
-  return rendered.replaceAll(cwd, () => escapeTerminalValue(cwd));
-}
-
 export function formatResponse(res: ResponseFrame, mode: FormatMode): string {
   if (mode === 'json') return JSON.stringify(res, null, 2) + '\n';
 
   if (!res.ok) {
     return `error (${escapeTerminalValue(res.error.code)}): ${escapeTerminalValue(res.error.message)}\n`;
   }
-  // Server views have already joined their lines; their renderers own
-  // escaping newlines in individual fields before composing the layout.
-  if (res.human !== undefined) return escapeLayout(res.human) + '\n';
+  // Wire text has no provenance for individual line breaks.
+  if (res.human !== undefined) return escapeTerminalValue(res.human) + '\n';
   return formatHuman(res.data) + '\n';
 }
 
@@ -83,7 +60,8 @@ function formatHuman(rawData: unknown): string {
   if (Array.isArray(data) && data.every(isFlatRecord)) {
     return renderTable(data as Record<string, unknown>[]);
   }
-  return escapeLayout(JSON.stringify(data, null, 2));
+  // JSON.stringify already escaped embedded newlines; only indentation remains.
+  return JSON.stringify(data, null, 2).split('\n').map(escapeTerminalValue).join('\n');
 }
 
 function isFlatRecord(x: unknown): x is Record<string, unknown> {

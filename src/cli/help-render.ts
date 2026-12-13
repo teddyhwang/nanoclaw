@@ -9,6 +9,7 @@
  * runtime without a cycle.
  */
 import type { ColumnDef, CustomOperation, ResourceDef } from './crud.js';
+import { escapeTerminalValue } from './terminal-text.js';
 
 const GENERIC_VERBS = ['list', 'get', 'create', 'update', 'delete'] as const;
 type GenericVerb = (typeof GENERIC_VERBS)[number];
@@ -109,7 +110,7 @@ export function renderVerbHelp(res: ResourceDef, verb: string): string | undefin
   if (op?.examples?.length) {
     lines.push('');
     lines.push('Examples:');
-    for (const ex of op.examples) lines.push(indent(ex, '  '));
+    for (const ex of op.examples) lines.push(`  ${ex}`);
   }
-  return lines.join('\n');
+  return lines.map(escapeTerminalValue).join('\n');
 }
