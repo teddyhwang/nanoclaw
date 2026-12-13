@@ -512,7 +512,9 @@ async function drainSession(session: Session): Promise<void> {
         // Paged, so held rows at the head never hide later ones (system
         // rows such as identity_turn_begin above all): readUndelivered. A
         // parked row's send may still land, so it is never sent again.
-        pending: readUndelivered(mailbox, delivered).filter((candidate) => !parked.has(candidate.id)),
+        pending: readUndelivered(mailbox, delivered, { markOversizedDue: true }).filter(
+          (candidate) => !parked.has(candidate.id),
+        ),
       };
     });
     if (!existing) return;

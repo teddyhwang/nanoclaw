@@ -2,6 +2,7 @@ import type Database from 'better-sqlite3';
 import path from 'path';
 
 import { DATA_DIR } from '../../config.js';
+import type { OutboundReadBudget } from '../undelivered.js';
 import { log } from '../../log.js';
 import { CONTAINER_MAILBOX_PATH, sessionReadonlyMailboxDir, sessionMailboxPath } from './paths.js';
 import { retryWhileBusy } from './busy.js';
@@ -486,13 +487,16 @@ export function wrapSqliteOutbound(
         toolStartedAt: record.toolStartedAt,
       };
     },
-    getDueMessages: (excludeIds, options) =>
+    getDueMessages: (
+      excludeIds,
+      options?: Parameters<OutboundMailbox['getDueMessages']>[1] & { budget?: OutboundReadBudget },
+    ) =>
       getDueOutboundMessages(
         readable(),
         options?.includeNotYetDue === true,
         excludeIds,
         options?.limit ?? (options?.ids ? Math.max(options.ids.size, 1) : undefined),
-        { ids: options?.ids, destinationless: options?.destinationless, after: options?.after },
+        options,
       )
         .filter((row) => !excludeIds?.has(String(row.id)))
         .map((row) => {

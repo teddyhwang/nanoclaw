@@ -16,23 +16,63 @@
  */
 import type { MailboxSession, OutboundMessage } from './types.js';
 
-/** Default page cap: 25 pages of 200 = 5000 rows per read. */
+/** Up to 5000 general rows, then 5000 destinationless rows. */
 export const UNDELIVERED_MAX_PAGES = 25;
+export const OUTBOUND_PAGE_ROWS = 200;
+export const OUTBOUND_ROW_BYTES = 1024 * 1024;
+export const OUTBOUND_PASS_BYTES = 16 * OUTBOUND_ROW_BYTES;
+
+/** Shared by SQLite pages, including the destinationless tail. Reserve enough
+ * for a 1 KiB row in every remaining slot so held large rows can't consume
+ * the entire pass. Deferring a row also defers its destination (delivery FIFO).
+ * Oversized rows are terminal only at dispatch, never on an inspection read. */
+export class OutboundReadBudget {
+  remainingBytes = OUTBOUND_PASS_BYTES;
+  remainingRows = 2 * UNDELIVERED_MAX_PAGES * OUTBOUND_PAGE_ROWS;
+  lastScanned?: string;
+  readonly oversizedDue: string[] = [];
+  private readonly deferred = new Set<string>();
+
+  admit(id: string, bytes: number, destination: string | null, due: boolean): boolean {
+    this.lastScanned = id;
+    this.remainingRows--;
+    if (bytes > OUTBOUND_ROW_BYTES) {
+      if (due) this.oversizedDue.push(id);
+      return false;
+    }
+    if (destination !== null && this.deferred.has(destination)) return false;
+    if (bytes > this.remainingBytes - this.remainingRows * 1024) {
+      if (destination !== null) this.deferred.add(destination);
+      return false;
+    }
+    this.remainingBytes -= bytes;
+    return true;
+  }
+}
 
 export function readUndelivered(
-  mailbox: Pick<MailboxSession, 'getDueMessages'>,
+  mailbox: Pick<MailboxSession, 'getDueMessages'> & Partial<Pick<MailboxSession, 'markDeliveryFailed'>>,
   delivered: ReadonlySet<string>,
-  options: { includeNotYetDue?: boolean; maxPages?: number } = {},
+  options: { includeNotYetDue?: boolean; maxPages?: number; markOversizedDue?: boolean } = {},
 ): OutboundMessage[] {
-  const maxPages = options.maxPages ?? UNDELIVERED_MAX_PAGES;
+  const maxPages = Math.min(options.maxPages ?? UNDELIVERED_MAX_PAGES, UNDELIVERED_MAX_PAGES);
+  const budget = new OutboundReadBudget();
   const out: OutboundMessage[] = [];
   let after: string | undefined;
   const page = (extra: { destinationless?: boolean }) => {
-    const batch = mailbox
-      .getDueMessages(delivered, { includeNotYetDue: options.includeNotYetDue, after, ...extra })
-      .filter((row) => !delivered.has(row.id));
-    if (batch.length === 0) return false;
-    after = batch[batch.length - 1]!.id;
+    budget.lastScanned = undefined;
+    const request = { includeNotYetDue: options.includeNotYetDue, after, ...extra, budget };
+    const batch = mailbox.getDueMessages(delivered, request).filter((row) => !delivered.has(row.id));
+    if (options.markOversizedDue) {
+      for (const id of budget.oversizedDue) {
+        if (!delivered.has(id)) mailbox.markDeliveryFailed?.(id);
+      }
+    }
+    budget.oversizedDue.length = 0;
+    // Even an entirely skipped SQLite page advances. Other mailbox drivers
+    // retain their existing cursor contract.
+    after = budget.lastScanned ?? batch.at(-1)?.id;
+    if (after === undefined) return false;
     out.push(...batch);
     return true;
   };
