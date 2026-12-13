@@ -349,6 +349,10 @@ async function performAgentRoute(
     // read the bytes — they live in a session dir it doesn't mount.
     if (attempt > 1 && !sendBudget.reserve(session.agent_group_id, targetAgentGroupId, snapshot.length > 0))
       throw new GuardDenyError('Agent message retry budget exhausted');
+    // Holds don't wake peers. Reserve on actual routing (including approved
+    // replays and retries), before even a running target can poll the copy.
+    if (!sendBudget.peerWakes.reserve(session.agent_group_id, targetAgentGroupId))
+      throw new GuardDenyError('Agent peer wake circuit open');
     const forwardedContent = forwardFileAttachments(msg, a2aMsgId, snapshot, targetAgentGroupId, targetSession.id);
 
     await writeSessionMessage(targetAgentGroupId, targetSession.id, {

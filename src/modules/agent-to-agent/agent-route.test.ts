@@ -6,6 +6,7 @@ import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest';
 import { sendBudget } from './send-budget.js';
 import { buildGateQuestion, forwardAttachedFiles, isSafeAttachmentName, routeAgentMessage } from './agent-route.js';
 import { log } from '../../log.js';
+import { requestWake } from '../../request-wake.js';
 import { createDestination } from './db/agent-destinations.js';
 import { initTestDb, closeDb, runMigrations, createAgentGroup, getDb } from '../../db/index.js';
 import * as sessionsDb from '../../db/sessions.js';
@@ -21,12 +22,14 @@ vi.mock('../../container-runner.js', () => ({
   killContainer: vi.fn(),
 }));
 
+vi.mock('../../request-wake.js', () => ({ requestWake: vi.fn() }));
+
+const TEST_DIR = vi.hoisted(() => `/tmp/nanoclaw-test-a2a-route-${crypto.randomUUID()}`);
+
 vi.mock('../../config.js', async () => {
   const actual = await vi.importActual('../../config.js');
-  return { ...actual, DATA_DIR: '/tmp/nanoclaw-test-a2a-route' };
+  return { ...actual, DATA_DIR: TEST_DIR };
 });
-
-const TEST_DIR = '/tmp/nanoclaw-test-a2a-route';
 
 function now(): string {
   return new Date().toISOString();
@@ -494,6 +497,29 @@ describe('routeAgentMessage return-path', () => {
     const s2Rows = readInbound(A, S2.id);
     expect(s2Rows).toHaveLength(1);
     expect(JSON.parse(s2Rows[0].content).text).toBe('self-note');
+  });
+
+  it('stops alternating wakes across sessions without a peer notice or a target copy', async () => {
+    vi.mocked(requestWake).mockClear();
+    for (const [i, source] of [S1, SB, S2, SB].entries()) {
+      await routeAgentMessage(
+        { id: `hop-${i}`, platform_id: source === SB ? A : B, content: 'handoff', in_reply_to: null },
+        source,
+      );
+    }
+    expect(requestWake).toHaveBeenCalledTimes(4);
+    const outbound = {
+      id: 'blocked',
+      platform_id: B,
+      content: JSON.stringify({ text: 'another hop', failureNotice: true }),
+      in_reply_to: 'unrelated',
+      depth: 0,
+    };
+    await expect(routeAgentMessage(outbound, S1)).rejects.toThrow(/peer wake circuit/);
+    expect(requestWake).toHaveBeenCalledTimes(4);
+    expect(readInbound(B, SB.id)).toHaveLength(2);
+    expect(readInbound(A, S1.id)).toHaveLength(1);
+    expect(readInbound(A, S2.id)).toHaveLength(1);
   });
 
   it('keeps caller depth out of handoffs and charges the normal edge budget', async () => {
