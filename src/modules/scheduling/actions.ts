@@ -14,6 +14,7 @@
  * the agent-group schedule. Host sweep materializes a due occurrence into a
  * mailbox separately at fire time.
  */
+import { resolveGroupTimezone } from '../../container-config.js';
 import { wakeContainer } from '../../container-runner.js';
 import { getSession } from '../../db/sessions.js';
 import { emitEngineEvent } from '../../engine/events.js';
@@ -21,6 +22,7 @@ import { log } from '../../log.js';
 import { logId } from '../../log-id.js';
 import { writeSessionMessage } from '../../session-manager.js';
 import type { Session } from '../../types.js';
+import { validateActionRecurrence } from './create.js';
 import {
   cancelSeries,
   openScheduleDb,
@@ -36,7 +38,10 @@ export async function handleScheduleTask(content: Record<string, unknown>, sessi
   const prompt = content.prompt as string;
   const script = content.script as string | null;
   const processAfter = content.processAfter as string;
-  const recurrence = (content.recurrence as string) || null;
+  const recurrence =
+    content.recurrence == null
+      ? null
+      : validateActionRecurrence(content.recurrence, await resolveGroupTimezone(session.agent_group_id));
   const expiresAt = typeof content.expiresAt === 'string' ? content.expiresAt : null;
   // Optional dashboard-account id the agent captured from sender-identity
   // at schedule-time. Plugins use this at task.fired-time to stamp a
@@ -118,8 +123,11 @@ export async function handleUpdateTask(content: Record<string, unknown>, session
   const update: SeriesUpdate = {};
   if (typeof content.prompt === 'string') update.prompt = content.prompt;
   if (typeof content.processAfter === 'string') update.processAfter = content.processAfter;
-  if (content.recurrence === null || typeof content.recurrence === 'string') {
-    update.recurrence = content.recurrence as string | null;
+  if (content.recurrence !== undefined) {
+    update.recurrence =
+      content.recurrence === null
+        ? null
+        : validateActionRecurrence(content.recurrence, await resolveGroupTimezone(session.agent_group_id));
   }
   if (content.script === null || typeof content.script === 'string') {
     update.script = content.script as string | null;

@@ -83,6 +83,46 @@ export function validateRecurrence(value: string | null | undefined, tz: string 
   }
 }
 
+/** Delivery actions cannot opt into the trusted script or CLI exceptions. */
+export function validateActionRecurrence(value: unknown, tz: string): string {
+  if (typeof value !== 'string' || value.length > 512) throw new Error('invalid recurrence');
+  const expression = value.trim();
+  // Require complete fields (or a parser-defined alias). Hashed times can
+  // change when the scheduler parses the expression again.
+  if (!/^@[a-z]+$/.test(expression) && (![5, 6].includes(expression.split(/\s+/).length) || /\bH/i.test(expression))) {
+    throw new Error('invalid recurrence');
+  }
+  let fields: ReturnType<typeof CronExpressionParser.parse>['fields'];
+  try {
+    const cron = CronExpressionParser.parse(expression, { tz });
+    cron.next(); // Also reject impossible dates before persisting the definition.
+    fields = cron.fields;
+  } catch (err) {
+    throw new Error('invalid recurrence', { cause: err });
+  }
+
+  // Every matching calendar day uses the same clock grid. Counting that
+  // grid catches sparse schedules even when today has no occurrences.
+  const hours = fields.hour.values;
+  const minutes = fields.minute.values;
+  const seconds = fields.second.values;
+  if (hours.length * minutes.length * seconds.length > MAX_DAILY_FIRES) {
+    throw new Error(`recurrence exceeds ${MAX_DAILY_FIRES} fires per day`);
+  }
+  const times: number[] = [];
+  for (const h of hours) {
+    for (const m of minutes) {
+      for (const s of seconds) times.push(h * 3600 + m * 60 + s);
+    }
+  }
+  times.sort((a, b) => a - b);
+  times.push(times[0] + 86400); // Include the gap across midnight.
+  if (times.some((time, i) => i > 0 && time - times[i - 1] < 15 * 60)) {
+    throw new Error('recurrence must be at least 15 minutes apart');
+  }
+  return expression;
+}
+
 export function enforceRecurrenceLimit(
   recurrence: string | null,
   override: boolean,
