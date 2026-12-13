@@ -27,7 +27,8 @@ describe('scripts/init-cli-agent.ts', () => {
 
   beforeEach(() => {
     cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoclaw-ica-'));
-    fs.mkdirSync(path.join(cwd, 'data'));
+    // The central DB layer requires an owner-only data dir.
+    fs.mkdirSync(path.join(cwd, 'data'), { mode: 0o700 });
   });
 
   afterEach(() => {

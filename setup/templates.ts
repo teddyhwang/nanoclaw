@@ -55,12 +55,36 @@ export interface TemplateAgentInstallOptions {
   confirmReplace: (plan: TemplateReplacePlan) => Promise<boolean>;
 }
 
+/** ncl's maximum `--limit` per list page. */
+export const NCL_LIST_PAGE_SIZE = 500;
+
+/**
+ * Read every row of an ncl list command in bounded pages. Rows are keyed by
+ * `id`: a row seen twice (the list shifted under an insert) is kept once, and a
+ * full page that adds nothing new fails instead of looping forever.
+ */
+async function listAllRows(runNcl: RunNcl, command: string, what: string): Promise<unknown[]> {
+  const rows = new Map<string, unknown>();
+  for (let offset = 0; ; offset += NCL_LIST_PAGE_SIZE) {
+    const page = await runNcl(command, { limit: NCL_LIST_PAGE_SIZE, offset });
+    if (!Array.isArray(page) || page.length > NCL_LIST_PAGE_SIZE) {
+      throw new Error(`ncl returned an invalid ${what} list`);
+    }
+    const before = rows.size;
+    for (const row of page) {
+      const id = (row as { id?: unknown } | null)?.id;
+      if (typeof id !== 'string' || !id) throw new Error(`ncl returned an invalid ${what} list`);
+      if (!rows.has(id)) rows.set(id, row);
+    }
+    if (page.length < NCL_LIST_PAGE_SIZE) return [...rows.values()];
+    if (rows.size === before) throw new Error(`ncl returned a repeating ${what} list`);
+  }
+}
+
 /** Resolve template agents and their wiring state through canonical ncl data. */
 export async function listTemplateAgents(ref: string, runNcl: RunNcl): Promise<SetupTemplateAgent[]> {
-  const groupRows = await runNcl('groups-list', { limit: Number.MAX_SAFE_INTEGER });
-  if (!Array.isArray(groupRows)) throw new Error('ncl returned an invalid agent group list');
-  const wiringRows = await runNcl('wirings-list', { limit: Number.MAX_SAFE_INTEGER });
-  if (!Array.isArray(wiringRows)) throw new Error('ncl returned an invalid wiring list');
+  const groupRows = await listAllRows(runNcl, 'groups-list', 'agent group');
+  const wiringRows = await listAllRows(runNcl, 'wirings-list', 'wiring');
 
   const wiredAgentIds = new Set(wiringRows.map(parseWiringAgentGroupId));
   const groups = await groupsCarryingPlugin(ref, groupRows.map(parseAgentGroup));

@@ -21,6 +21,17 @@ function tempRoot(): string {
   return root;
 }
 
+// The central DB layer requires an owner-only data dir and DB file; build the
+// fixtures the way a real install leaves them.
+function privateDataDir(projectRoot: string): void {
+  fs.mkdirSync(path.join(projectRoot, 'data'), { mode: 0o700 });
+}
+
+function privateDb(file: string): Database.Database {
+  fs.writeFileSync(file, '', { mode: 0o600, flag: 'wx' });
+  return new Database(file);
+}
+
 describe('setup central-DB inspection', () => {
   it('returns empty state without creating a missing SQLite database', async () => {
     const projectRoot = tempRoot();
@@ -35,9 +46,9 @@ describe('setup central-DB inspection', () => {
 
   it('reads setup state without changing the SQLite journal mode', async () => {
     const projectRoot = tempRoot();
-    fs.mkdirSync(path.join(projectRoot, 'data'));
+    privateDataDir(projectRoot);
     const dbPath = path.join(projectRoot, 'data', 'v2.db');
-    const raw = new Database(dbPath);
+    const raw = privateDb(dbPath);
     raw.pragma('journal_mode = DELETE');
     raw.exec(`
       CREATE TABLE users (id TEXT PRIMARY KEY, display_name TEXT);
@@ -65,8 +76,8 @@ describe('setup central-DB inspection', () => {
 
   it('reports when each channel was last wired, without cli', async () => {
     const projectRoot = tempRoot();
-    fs.mkdirSync(path.join(projectRoot, 'data'));
-    const raw = new Database(path.join(projectRoot, 'data', 'v2.db'));
+    privateDataDir(projectRoot);
+    const raw = privateDb(path.join(projectRoot, 'data', 'v2.db'));
     raw.exec(`
       CREATE TABLE messaging_groups (id TEXT PRIMARY KEY, channel_type TEXT);
       CREATE TABLE messaging_group_agents (id TEXT PRIMARY KEY, messaging_group_id TEXT, agent_group_id TEXT, created_at TEXT);
@@ -82,8 +93,8 @@ describe('setup central-DB inspection', () => {
 
   it('counts only the default adapter instance as wired', async () => {
     const projectRoot = tempRoot();
-    fs.mkdirSync(path.join(projectRoot, 'data'));
-    const raw = new Database(path.join(projectRoot, 'data', 'v2.db'));
+    privateDataDir(projectRoot);
+    const raw = privateDb(path.join(projectRoot, 'data', 'v2.db'));
     raw.exec(`
       CREATE TABLE messaging_groups (id TEXT PRIMARY KEY, channel_type TEXT, instance TEXT NOT NULL);
       CREATE TABLE messaging_group_agents (id TEXT PRIMARY KEY, messaging_group_id TEXT, agent_group_id TEXT, created_at TEXT);
@@ -98,9 +109,9 @@ describe('setup central-DB inspection', () => {
 
   it('finds the newest active session of an agent group by folder', async () => {
     const projectRoot = tempRoot();
-    fs.mkdirSync(path.join(projectRoot, 'data'));
+    privateDataDir(projectRoot);
     expect(await inspectAgentSession(projectRoot, 'ping_test')).toBeNull();
-    const raw = new Database(path.join(projectRoot, 'data', 'v2.db'));
+    const raw = privateDb(path.join(projectRoot, 'data', 'v2.db'));
     raw.exec(`
       CREATE TABLE agent_groups (id TEXT PRIMARY KEY, folder TEXT);
       CREATE TABLE sessions (id TEXT PRIMARY KEY, agent_group_id TEXT, status TEXT, container_status TEXT, created_at TEXT);

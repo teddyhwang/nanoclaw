@@ -22,9 +22,16 @@ describe('environment detection', () => {
 describe('detectRegisteredGroups', () => {
   let tempDir: string;
 
+  // The central DB layer requires an owner-only data dir and DB file; build
+  // the fixtures the way a real install leaves them.
+  const privateDb = (file: string): Database.Database => {
+    fs.writeFileSync(file, '', { mode: 0o600, flag: 'wx' });
+    return new Database(file);
+  };
+
   beforeEach(() => {
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoclaw-env-test-'));
-    fs.mkdirSync(path.join(tempDir, 'data'), { recursive: true });
+    fs.mkdirSync(path.join(tempDir, 'data'), { recursive: true, mode: 0o700 });
   });
 
   afterEach(() => {
@@ -44,7 +51,7 @@ describe('detectRegisteredGroups', () => {
 
   it('returns false for an empty v2 central DB', async () => {
     const { detectRegisteredGroups } = await import('./environment.js');
-    const db = new Database(path.join(tempDir, 'data', 'v2.db'));
+    const db = privateDb(path.join(tempDir, 'data', 'v2.db'));
     db.exec(`
       CREATE TABLE agent_groups (id TEXT PRIMARY KEY);
       CREATE TABLE messaging_group_agents (
@@ -60,7 +67,7 @@ describe('detectRegisteredGroups', () => {
 
   it('detects wired agent groups in the v2 central DB', async () => {
     const { detectRegisteredGroups } = await import('./environment.js');
-    const db = new Database(path.join(tempDir, 'data', 'v2.db'));
+    const db = privateDb(path.join(tempDir, 'data', 'v2.db'));
     db.exec(`
       CREATE TABLE agent_groups (id TEXT PRIMARY KEY);
       CREATE TABLE messaging_group_agents (

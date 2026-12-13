@@ -52,7 +52,8 @@ describe('scripts/init-first-agent.ts', () => {
 
   beforeEach(async () => {
     cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoclaw-ifa-'));
-    fs.mkdirSync(path.join(cwd, 'data'));
+    // The central DB layer requires an owner-only data dir.
+    fs.mkdirSync(path.join(cwd, 'data'), { mode: 0o700 });
     server = net.createServer((socket) => {
       let buf = '';
       socket.on('data', (chunk) => {

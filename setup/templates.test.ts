@@ -33,6 +33,7 @@ vi.mock('../src/log.js', () => ({
 
 import {
   closeDb,
+  createAgentGroup,
   createMessagingGroup,
   createMessagingGroupAgent,
   initTestDb,
@@ -285,6 +286,84 @@ describe('setup templates ncl contract (real dispatch)', () => {
     expect(rerun).toMatchObject({ status: 'updated', group: { id: fresh.group.id } });
     expect(plan?.group.id).toBe(fresh.group.id);
     expect(plan?.changes.length).toBeGreaterThan(0);
+  });
+
+  it('lists more than one ncl page of agents and wirings in bounded pages', async () => {
+    const total = 1203; // more than two full 500-row pages
+    const ids: string[] = [];
+    for (let i = 0; i < total; i++) {
+      const id = `ag-page-${String(i).padStart(4, '0')}`;
+      ids.push(id);
+      await createAgentGroup({
+        id,
+        name: `Agent ${i}`,
+        folder: `page-${i}`,
+        agent_provider: null,
+        created_at: '2026-01-01T00:00:00.000Z',
+      });
+      // Only every other group carries the template's plugin.
+      if (i % 2 === 0) {
+        const pluginDir = path.join(CONTRACT_ROOT, 'groups', `page-${i}`, 'plugins', 'sdr');
+        fs.mkdirSync(pluginDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(pluginDir, 'plugin.json'),
+          JSON.stringify({ $schema: PLUGIN_SCHEMA_URL, name: 'sdr' }),
+        );
+      }
+    }
+    await createMessagingGroup({
+      id: 'mg-page-test',
+      channel_type: 'test',
+      platform_id: 'test:pages',
+      name: 'Pages',
+      is_group: 1,
+      unknown_sender_policy: 'strict',
+      created_at: '2026-01-03T00:00:00.000Z',
+    });
+    // Leave carriers with index % 4 === 2 below 1000 unwired; wire the rest,
+    // so the wiring list also spans multiple pages and its last page matters.
+    const wired = new Set(ids.filter((_, i) => i % 4 !== 2 || i >= 1000));
+    expect(wired.size).toBeGreaterThan(500);
+    for (const id of wired) {
+      await createMessagingGroupAgent({
+        id: `mga-${id}`,
+        messaging_group_id: 'mg-page-test',
+        agent_group_id: id,
+        engage_mode: 'mention',
+        engage_pattern: null,
+        sender_scope: 'all',
+        ignored_message_policy: 'drop',
+        session_mode: 'shared',
+        priority: 0,
+        created_at: '2026-01-03T00:00:00.000Z',
+      });
+    }
+
+    const calls: Array<{ command: string; args: Record<string, unknown> }> = [];
+    const recordingNcl = async (command: string, args: Record<string, unknown>) => {
+      calls.push({ command, args });
+      return runNcl(command, args);
+    };
+    const carriers = await listTemplateAgents('sales/sdr', recordingNcl);
+
+    const expected = new Map(ids.filter((_, i) => i % 2 === 0).map((id) => [id, wired.has(id)]));
+    expect(carriers).toHaveLength(expected.size);
+    expect(new Map(carriers.map((group) => [group.id, group.isWired]))).toEqual(expected);
+    // Every page request stays within ncl's bound; pages advance by offset.
+    expect(calls.every(({ args }) => args.limit === 500)).toBe(true);
+    expect(calls.filter((c) => c.command === 'groups-list').map((c) => c.args.offset)).toEqual([0, 500, 1000]);
+    expect(calls.filter((c) => c.command === 'wirings-list').map((c) => c.args.offset)).toEqual([0, 500]);
+  });
+
+  it('rejects an ncl list whose full pages never add new rows', async () => {
+    const page = Array.from({ length: 500 }, (_, i) => ({ id: `same-${i}` }));
+    let calls = 0;
+    const looping = async () => {
+      calls++;
+      return page;
+    };
+    await expect(listTemplateAgents('sales/sdr', looping)).rejects.toThrow('repeating agent group list');
+    expect(calls).toBe(2);
   });
 
   it('lists every matching agent with wiring state so setup can connect, restamp, or create another', async () => {
