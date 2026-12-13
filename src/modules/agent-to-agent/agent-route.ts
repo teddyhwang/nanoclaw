@@ -130,6 +130,9 @@ export interface RoutableAgentMessage {
    * container's formatter sets this from the first inbound in the batch
    * (`container/agent-runner/src/formatter.ts`). Used here to route the
    * reply back to the originating session — see `resolveTargetSession`.
+   * This is a container-selected routing hint, even on approval replay.
+   * Neither it nor peer affinity binds this send to a triggering turn.
+   * Causal depth requires that binding from the host; missing is not depth zero.
    */
   in_reply_to: string | null;
 }

@@ -150,9 +150,10 @@ describe('routeAgentMessage return-path', () => {
     await createAgentGroup({ id: A, name: 'A', folder: 'a', agent_provider: null, created_at: now() });
     await createAgentGroup({ id: B, name: 'B', folder: 'b', agent_provider: null, created_at: now() });
 
-    // S1 (older), S2 (newer) — both active sessions on A.
+    // S1 is the originating chat; S2 is A's sole agent-shared fallback.
     S1 = {
       id: 'sess-A-old',
+      session_mode: 'shared',
       agent_group_id: A,
       messaging_group_id: null,
       thread_id: 'test:old',
@@ -164,9 +165,10 @@ describe('routeAgentMessage return-path', () => {
     };
     S2 = {
       id: 'sess-A-new',
+      session_mode: 'agent-shared',
       agent_group_id: A,
       messaging_group_id: null,
-      thread_id: 'test:new',
+      thread_id: null,
       agent_provider: null,
       status: 'active',
       container_status: 'stopped',
@@ -175,6 +177,7 @@ describe('routeAgentMessage return-path', () => {
     };
     SB = {
       id: 'sess-B',
+      session_mode: 'agent-shared',
       agent_group_id: B,
       messaging_group_id: null,
       thread_id: null,
@@ -405,6 +408,7 @@ describe('routeAgentMessage return-path', () => {
     await createAgentGroup({ id: C, name: 'C', folder: 'c', agent_provider: null, created_at: now() });
     const SC: Session = {
       id: 'sess-C',
+      session_mode: 'agent-shared',
       agent_group_id: C,
       messaging_group_id: null,
       thread_id: null,
@@ -492,11 +496,14 @@ describe('routeAgentMessage return-path', () => {
     expect(JSON.parse(s2Rows[0].content).text).toBe('self-note');
   });
 
-  it('bounds repeated messages on one edge without notifying the peer', async () => {
-    const send = (id: string) =>
-      routeAgentMessage({ id, platform_id: B, content: JSON.stringify({ text: 'hello' }), in_reply_to: null }, S1);
-    for (let i = 0; i < 8; i++) await send('message-' + i);
-    await expect(send('extra')).rejects.toThrow(/budget/);
+  it('keeps caller depth out of handoffs and charges the normal edge budget', async () => {
+    const msg = { id: 'handoff', platform_id: B, content: JSON.stringify({ text: 'review' }), in_reply_to: null };
+    const outbound = { ...msg, depth: 0, causalDepth: 99 };
+    await routeAgentMessage(outbound, S1);
+    expect(JSON.parse(readInbound(B, SB.id)[0].content)).toEqual({ text: 'review' });
+
+    for (let i = 1; i < 8; i++) await routeAgentMessage({ ...msg, id: `follow-${i}` }, S1);
+    await expect(routeAgentMessage({ ...outbound, id: 'extra' }, S1)).rejects.toThrow(/budget/);
     expect(readInbound(B, SB.id)).toHaveLength(8);
     expect(readInbound(A, S1.id)).toHaveLength(0);
   });
@@ -516,6 +523,8 @@ describe('routeAgentMessage return-path', () => {
   );
   it('refuses sender-supplied metadata and oversized content before resolving attachments', async () => {
     for (const body of [
+      { text: 'hi', depth: 0 },
+      { text: 'hi', causalDepth: 1 },
       { text: 'hi', attachments: [] },
       { text: 'hi', localPath: 'ignored' },
       { text: 'hi', author: {} },
