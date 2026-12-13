@@ -112,7 +112,12 @@ describe('add_mcp_server approved replay', () => {
     payload: JSON.stringify({ ...server, __deliveryMessageId: 'row1' }),
     question: [
       'Agent "Agent" is attempting to add a new MCP server:',
-      '```', 'name: "docs"', 'command: "fixture"', 'args: []', 'env: {}', '```',
+      '```',
+      'name: "docs"',
+      'command: "fixture"',
+      'args: []',
+      'env: {}',
+      '```',
     ].join('\n'),
   } as PendingApproval;
 

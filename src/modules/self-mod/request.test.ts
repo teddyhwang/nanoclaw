@@ -163,12 +163,20 @@ async function expectRejected(): Promise<string> {
 
 describe('add_mcp_server approval card', () => {
   it('stores exactly the complete command preview, without delivery envelope fields', async () => {
-    await submitAddMcpServer({ action: 'add_mcp_server', name: 'docs', command: 'fixture', args: [], env: {} }, session);
+    await submitAddMcpServer(
+      { action: 'add_mcp_server', name: 'docs', command: 'fixture', args: [], env: {} },
+      session,
+    );
     const [row] = await getPendingApprovalsByAction('add_mcp_server');
     expect(JSON.parse(row.payload)).toEqual({ name: 'docs', command: 'fixture', args: [], env: {} });
     expect(row.question).toEqual(lastQuestion());
     expect(row.question.split('\n').slice(1)).toEqual([
-      '```', 'name: "docs"', 'command: "fixture"', 'args: []', 'env: {}', '```',
+      '```',
+      'name: "docs"',
+      'command: "fixture"',
+      'args: []',
+      'env: {}',
+      '```',
     ]);
   });
 
