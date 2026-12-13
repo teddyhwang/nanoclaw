@@ -15,7 +15,6 @@
 import fs from 'fs';
 import path from 'path';
 import { randomUUID } from 'node:crypto';
-import { buffer } from 'node:stream/consumers';
 
 import { log } from '../src/log.js';
 import { emitStatus } from './status.js';
@@ -104,7 +103,15 @@ async function readPrivateLine(): Promise<string> {
   if (process.stdin.isTTY) throw new Error('Pipe one private line to --stdin instead of typing at a terminal');
   let value: string;
   try {
-    value = new TextDecoder('utf-8', { fatal: true }).decode(await buffer(process.stdin)).replace(/\r?\n$/, '');
+    const bytes = Buffer.alloc(64 * 1024);
+    let length = 0;
+    for await (const part of process.stdin) {
+      const chunk = typeof part === 'string' ? Buffer.from(part) : part;
+      if (chunk.length > bytes.length - length) throw new Error('oversized input');
+      bytes.set(chunk, length);
+      length += chunk.length;
+    }
+    value = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, length)).replace(/\r?\n$/, '');
   } catch {
     // A stream error may contain input bytes. Never attach it to a public error.
     // eslint-disable-next-line preserve-caught-error

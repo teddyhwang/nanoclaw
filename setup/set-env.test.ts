@@ -56,6 +56,13 @@ describe('set-env input', () => {
     },
   );
 
+  it('bounds aggregate stdin bytes without writing a truncated value', async () => {
+    const stream = Readable.from([Buffer.alloc(65536, 97), Buffer.from('b')]);
+    vi.spyOn(process, 'stdin', 'get').mockReturnValue(stream as typeof process.stdin);
+    await expect(run(args)).rejects.toThrow(/stdin/);
+    expect(fs.readdirSync(root)).toEqual([]);
+  });
+
   it('does not expose the underlying stream error', async () => {
     pipe('');
     process.stdin.destroy(new Error('synthetic private input'));
