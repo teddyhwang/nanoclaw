@@ -68,6 +68,48 @@ beforeEach(() => {
   writeFileSync(join(root, 'package.json'), '{"name":"scratch"}');
 });
 
+describe('atomic env-set', () => {
+  beforeEach(() => {
+    writeFileSync(
+      join(skillDir, 'SKILL.md'),
+      '```nc:prompt answer secret\nValue?\n```\n```nc:env-set\nKEEP=ignored\nNEW=first\nEMPTY={{answer}}\n```\n',
+    );
+    writeFileSync(join(root, '.env'), 'KEEP=original\r\nEMPTY=\n');
+  });
+
+  it('plans without writing, fills blanks once and rolls back only its changes', async () => {
+    const env = () => readFileSync(join(root, '.env'), 'utf8');
+    expect(planSkill(skillDir, root).steps[1].detail).toBe('set NEW, EMPTY in .env');
+    expect(env()).toBe('KEEP=original\r\nEMPTY=\n');
+    const result = await applySkill(skillDir, root, { inputs: { answer: 'sample=value' } });
+    expect(env()).toBe('KEEP=original\r\nEMPTY=sample=value\nNEW=first\n');
+    expect(JSON.stringify(result)).not.toContain('sample=value');
+    expect((await applySkill(skillDir, root, {})).journal).toEqual([]);
+    await removeSkill(root, result.journal);
+    expect(env()).toBe('KEEP=original\r\nEMPTY=\n');
+  });
+
+  it.each(['\r', '\n', '\0'])('rejects %j without partial writes or value diagnostics', async (separator) => {
+    const events: ApplyEvent[] = [];
+    const result = await applySkill(skillDir, root, {
+      inputs: { answer: `sample-left${separator}sample-right` },
+      onEvent: (event) => void events.push(event),
+    });
+    expect(result.agentTasks).toMatchObject([{ kind: 'env-set', reason: expect.stringContaining('EMPTY') }]);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'step-end', ok: false }));
+    expect(JSON.stringify({ result, events })).not.toMatch(/sample-left|sample-right/);
+    expect(result.journal).toEqual([]);
+    expect(readFileSync(join(root, '.env'), 'utf8')).toBe('KEEP=original\r\nEMPTY=\n');
+  });
+
+  it('defers the entire block when a later input is unresolved', async () => {
+    const result = await applySkill(skillDir, root, {});
+    expect(result.deferred).toContain('unresolved {{answer}}');
+    expect(result.journal).toEqual([]);
+    expect(readFileSync(join(root, '.env'), 'utf8')).toBe('KEEP=original\r\nEMPTY=\n');
+  });
+});
+
 describe('apply engine lifecycle', () => {
   it('applies fs directives, captures the secret, and bounces the unknown step to an agent', async () => {
     const { exec } = recordingExec();

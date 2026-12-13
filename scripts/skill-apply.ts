@@ -35,6 +35,7 @@ import {
 } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { upsertEnvVars } from '../setup/set-env.js';
 import { gitFetchBranchCommand } from './git-fetch-branch.js';
 import { gitShowToFileCommand } from './git-show-to-file.js';
 import { parseDirectives, promptVar, type Directive } from './skill-directives.js';
@@ -149,7 +150,7 @@ function envKeySet(root: string, key: string): boolean {
   return read(join(root, '.env'))
     .split('\n')
     .some((l) => {
-      const m = l.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$/);
+      const m = l.trim().match(/^([A-Za-z_][A-Za-z0-9_]*)\s*=([\s\S]*)$/);
       return m !== null && m[1] === key && m[2].trim().length > 0;
     });
 }
@@ -206,6 +207,8 @@ function selfStatus(
       return { status: 'apply', detail: `${String(d.attrs.effect ?? 'run')}: ${d.body.join(' && ')}` };
     case 'env-set': {
       const keys = d.body.map((l) => l.split('=')[0].trim());
+      if (d.body.some((line, i) => !line.includes('=') || !/^[A-Z][A-Z0-9_]*$/.test(keys[i])))
+        return { status: 'agent', detail: 'invalid env assignment' };
       const missing = keys.filter((k) => !envKeySet(root, k));
       return missing.length
         ? { status: 'apply', detail: `set ${missing.join(', ')} in .env` }
@@ -280,7 +283,7 @@ export function planSkill(
 export type JournalEntry =
   | { op: 'wrote'; path: string }
   | { op: 'appended'; path: string; line: string }
-  | { op: 'set-env'; key: string }
+  | { op: 'set-env'; key: string; restoreEmpty?: boolean }
   | { op: 'json-merge'; path: string; key: string; value: unknown; previous?: unknown }
   | { op: 'ran'; cmd: string; undo?: string };
 
@@ -830,18 +833,20 @@ async function applyOne(
       break;
     }
     case 'env-set': {
-      const envPath = join(root, '.env');
+      const pending: Record<string, string> = {};
       for (const entry of d.body) {
         const eq = entry.indexOf('=');
         const key = entry.slice(0, eq).trim();
-        const value = substitute(entry.slice(eq + 1).trim(), vars); // throws if a {{var}} is unresolved
-        if (!envKeySet(root, key)) {
-          appendFileSync(
-            envPath,
-            (read(envPath).endsWith('\n') || read(envPath) === '' ? '' : '\n') + `${key}=${value}\n`,
-          );
-          journal.push({ op: 'set-env', key });
-        }
+        if (envKeySet(root, key) || Object.hasOwn(pending, key)) continue;
+        pending[key] = substitute(entry.slice(eq + 1).trim(), vars);
+      }
+      // The writer rejects CR, LF and NUL before committing the whole block.
+      // Journal only keys after success, including whether to restore a blank.
+      const keys = Object.keys(pending);
+      if (!keys.length) break;
+      const existed = upsertEnvVars(pending, root);
+      for (const key of keys) {
+        journal.push(existed.has(key) ? { op: 'set-env', key, restoreEmpty: true } : { op: 'set-env', key });
       }
       break;
     }
@@ -1115,6 +1120,10 @@ export async function removeSkill(
           .join('\n'),
       );
     } else if (e.op === 'set-env') {
+      if (e.restoreEmpty) {
+        upsertEnvVars({ [e.key]: '' }, root);
+        continue;
+      }
       const p = join(root, '.env');
       writeFileSync(
         p,
