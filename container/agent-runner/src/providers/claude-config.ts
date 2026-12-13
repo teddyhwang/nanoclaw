@@ -84,11 +84,10 @@ export function mcpAllowPattern(serverName: string): string {
  * they are the SDK surfaces that would bypass nanoclaw's scheduling or hang
  * a headless session.
  *
- * `settings` rides the SDK's flag-level settings, which outrank the group's
- * own settings files, so it holds for every group, existing ones included.
+ * `settings` rides the SDK's flag-level settings without group settings files.
  * Since 2.1.275 Claude Code syncs the skills and plugins enabled on the
  * signed-in claude.ai account into terminal sessions; the sync keys opt out,
- * so an agent gets the skills nanoclaw mounts, not the operator's own.
+ * independently of local skill discovery.
  */
 export function resolveClaudeExecutionPolicy(): {
   permissionMode: 'bypassPermissions';
@@ -141,8 +140,7 @@ export function resolveClaudeMcpServers(
 /**
  * NanoClaw owns persistent memory across providers: the session hook injects
  * the shared memory tree, and the SDK's own auto-memory stays disabled so the
- * two never diverge. The hook itself is file-carried (settings.json); this is
- * the runtime half of the same capability.
+ * two never diverge. The query registers the SDK callback directly.
  */
 export function resolveClaudeMemoryRuntime(): { CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' } {
   return { CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' };

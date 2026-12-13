@@ -1,10 +1,15 @@
-import { query as sdkQuery, type EffortLevel, type HookCallback, type PreCompactHookInput } from '@anthropic-ai/claude-agent-sdk';
+import {
+  query as sdkQuery,
+  type EffortLevel,
+  type HookCallback,
+  type PreCompactHookInput,
+} from '@anthropic-ai/claude-agent-sdk';
 
 import { isAwaitingSensitiveConfirmation, noteToolResult } from '../confirmation-gate-state.js';
 import { clearContainerToolInFlight, setContainerToolInFlight } from '../db/container-state.js';
 import { clearContinuationStartedAt, getContinuationStartedAt } from '../db/session-state.js';
 import { touchHeartbeat } from '../heartbeat.js';
-import type { MemorySessionHookRegistration } from '../memory/session-hook.js';
+import { memoryContextForSessionStart, type MemorySessionHookRegistration } from '../memory/session-hook.js';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -280,6 +285,15 @@ function createPreCompactHook(assistantName?: string): HookCallback {
   };
 }
 
+/** Supply shared memory directly, without loading command hooks from settings files. */
+const sessionStartHook: HookCallback = async (input) => {
+  if (input.hook_event_name !== 'SessionStart') return {};
+  const { source } = input;
+  if (source !== 'startup' && source !== 'clear' && source !== 'compact') return {};
+  const additionalContext = memoryContextForSessionStart(source);
+  return additionalContext ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } } : {};
+};
+
 // ── Provider ──
 
 /**
@@ -504,9 +518,7 @@ export class ClaudeProvider implements AgentProvider {
     if (!resolver || hasInitialInput) stream.push(input.prompt, input.imageBlocks);
 
     const instructions = input.systemContext?.instructions;
-    const readEffort = () => resolver
-      ? resolver(this.inference.model, this.inference.effort)
-      : this.inference.effort;
+    const readEffort = () => (resolver ? resolver(this.inference.model, this.inference.effort) : this.inference.effort);
     let currentEffort = readEffort();
     let inputFailure: unknown;
     let ended = false;
@@ -518,7 +530,9 @@ export class ClaudeProvider implements AgentProvider {
     let completeInput = () => {};
     let inputReady = Promise.resolve();
     const beginInput = () => {
-      inputReady = new Promise<void>((resolve) => { completeInput = resolve; });
+      inputReady = new Promise<void>((resolve) => {
+        completeInput = resolve;
+      });
     };
     if (resolver && hasInitialInput) beginInput();
 
@@ -560,7 +574,10 @@ export class ClaudeProvider implements AgentProvider {
         effort: currentEffort as any,
         permissionMode: this.executionPolicy.permissionMode,
         allowDangerouslySkipPermissions: this.executionPolicy.allowDangerouslySkipPermissions,
-        settingSources: ['project', 'user', 'local'],
+        // Never opt into writable settings to discover skills or plugins.
+        settingSources: [],
+        plugins: [],
+        strictMcpConfig: true,
         // Flag-level settings: `fastMode` only when the install turns it on,
         // then the execution policy's fixed keys, spread last so per-group
         // input can never override them. Both are Settings members rather
@@ -568,6 +585,7 @@ export class ClaudeProvider implements AgentProvider {
         settings: { ...this.inference.settings, ...this.executionPolicy.settings },
         mcpServers: this.mcp.mcpServers,
         hooks: {
+          SessionStart: [{ matcher: this.memorySessionHook.sources.join('|'), hooks: [sessionStartHook], timeout: 10 }],
           PreToolUse: [{ hooks: [preToolUseHook] }],
           PostToolUse: [{ hooks: [postToolUseHook] }],
           PostToolUseFailure: [{ hooks: [postToolUseHook] }],
@@ -729,22 +747,24 @@ export class ClaudeProvider implements AgentProvider {
         // Snapshot trusted configuration synchronously at this ordinary input.
         // Do not enqueue its prompt until the supported SDK control ACKs.
         const effort = readEffort();
-        pendingInputs = pendingInputs.then(async () => {
-          await inputReady;
-          if (aborted || inputFailure) return;
-          if (effort !== currentEffort) {
-            await sdkResult.applyFlagSettings({ effortLevel: (effort ?? null) as EffortLevel | null });
-            currentEffort = effort;
-          }
-          if (!aborted) {
-            beginInput();
-            stream.push(msg, imageBlocks);
-          }
-        }).catch((error) => {
-          inputFailure = error;
-          stream.end();
-          sdkResult.close();
-        });
+        pendingInputs = pendingInputs
+          .then(async () => {
+            await inputReady;
+            if (aborted || inputFailure) return;
+            if (effort !== currentEffort) {
+              await sdkResult.applyFlagSettings({ effortLevel: (effort ?? null) as EffortLevel | null });
+              currentEffort = effort;
+            }
+            if (!aborted) {
+              beginInput();
+              stream.push(msg, imageBlocks);
+            }
+          })
+          .catch((error) => {
+            inputFailure = error;
+            stream.end();
+            sdkResult.close();
+          });
       },
       end: () => {
         ended = true;
