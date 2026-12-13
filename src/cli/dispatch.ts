@@ -17,16 +17,25 @@ import { cardQuestionTooLong } from '../channels/ask-question.js';
 import { getContainerConfig } from '../db/container-configs.js';
 import { getAgentGroup } from '../db/agent-groups.js';
 import { getMessagingGroupAgentByPair } from '../db/messaging-groups.js';
-import { getSession } from '../db/sessions.js';
+import { getPendingApprovalsByAction, getSession } from '../db/sessions.js';
 import { guard, type GuardActor } from '../guard/index.js';
 import { registerApprovalHandler, requestApproval } from '../modules/approvals/index.js';
 import type { PendingApproval } from '../types.js';
 import type { CallerContext, ErrorCode, RequestFrame, ResponseFrame } from './frame.js';
+import { ApprovalAdmission, type Reservation } from './approval-admission.js';
 import { normalizeArgs } from './args.js';
 import { localizeIsoTimestamps } from './format.js';
 import { getResource, listLimit } from './crud.js';
 import { listVerbs, renderVerbHelp } from './help-render.js';
-import { commandGuard, listCommands, lookup } from './registry.js';
+import { commandGuard, listCommands, lookup, type CommandDef } from './registry.js';
+
+const admission = new ApprovalAdmission();
+
+function refused(id: string, reason: 'duplicate' | 'busy'): ResponseFrame {
+  return reason === 'duplicate'
+    ? err(id, 'approval-pending', 'An identical request is already in progress. No new request was created.')
+    : err(id, 'handler-error', 'Approval capacity reached. Retry later.');
+}
 
 const MAX_ID_LENGTH = 128;
 const MAX_COMMAND_LENGTH = 512; // Includes any dash-joined positional ID.
@@ -105,6 +114,26 @@ export async function dispatch(
     return err(req.id, 'unknown-command', unknownCommandMessage(req.command));
   }
 
+  // Reserve before the first await, but only charge actual creation attempts.
+  if (ctx.caller === 'agent' && cmd.access === 'approval' && !cmd.hostOnly && !opts.grant && req.args.help !== true) {
+    const slot = admission.reserve(ctx, req);
+    if (typeof slot === 'string') return refused(req.id, slot);
+    try {
+      return await dispatchResolved(req, ctx, opts, cmd, slot);
+    } finally {
+      slot.release();
+    }
+  }
+  return dispatchResolved(req, ctx, opts, cmd);
+}
+
+async function dispatchResolved(
+  req: RequestFrame,
+  ctx: CallerContext,
+  opts: DispatchOptions,
+  cmd: CommandDef,
+  slot?: Reservation,
+): Promise<ResponseFrame> {
   // Group-scope mechanics for agent callers (visibility, not policy — the
   // allow/hold/deny decisions live in the guard decision, cli/guard.ts).
   // Read once: the auto-fill and the post-handler filter must agree.
@@ -182,7 +211,7 @@ export async function dispatch(
   }
 
   if (decision.effect === 'hold') {
-    if (ctx.caller !== 'agent') {
+    if (ctx.caller !== 'agent' || !slot) {
       // Holds only arise for agent callers; anything else is a guard bug —
       // fail closed rather than card a ghost.
       return err(req.id, 'forbidden', decision.reason);
@@ -207,6 +236,9 @@ export async function dispatch(
     // carding a command that can't be shown in full.
     const tooLong = cardQuestionTooLong(title, question);
     if (tooLong) return err(req.id, 'invalid-args', `${tooLong}. Shorten the arguments and try again.`);
+
+    const status = slot.admit(req, await getPendingApprovalsByAction('cli_command'));
+    if (status !== 'ready') return refused(req.id, status);
 
     await requestApproval({
       session,

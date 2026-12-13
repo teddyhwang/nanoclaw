@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 // --- Mocks ---
 
@@ -48,8 +48,10 @@ vi.mock('../db/agent-groups.js', () => ({
 const mockGetSession = vi.fn();
 // The guard's grant check re-fetches the approval row to prove it's live.
 const mockGetPendingApproval = vi.fn();
+const mockOutstanding = vi.fn();
 vi.mock('../db/sessions.js', () => ({
   getSession: (...args: unknown[]) => mockGetSession(...args),
+  getPendingApprovalsByAction: (...args: unknown[]) => mockOutstanding(...args),
   getPendingApproval: (...args: unknown[]) => mockGetPendingApproval(...args),
 }));
 
@@ -273,8 +275,15 @@ import { MAX_CARD_QUESTION_LENGTH } from '../channels/ask-question.js';
 import { dispatch } from './dispatch.js';
 import type { CallerContext, RequestFrame } from './frame.js';
 
+let clock = 0;
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.spyOn(performance, 'now').mockReturnValue((clock += 61_000));
+  mockOutstanding.mockResolvedValue([]);
   approvalState.observedContexts.length = 0;
   approvalState.wiringUpdates.length = 0;
   mockGetMessagingGroupAgentByPair.mockReturnValue({ id: 'w-current', agent_group_id: 'g1' });
@@ -1251,6 +1260,73 @@ describe('formatHuman hook', () => {
 
     expect(resp.ok).toBe(true);
     if (resp.ok) expect(resp.human).toBeUndefined();
+  });
+});
+
+describe('CLI approval admission', () => {
+  const frame = { id: 'first', command: 'approval-context-command', args: { value: 1 } };
+  beforeEach(() => {
+    mockGetContainerConfig.mockReturnValue({ cli_scope: 'global' });
+    mockGetSession.mockReturnValue({ id: 's1', agent_group_id: 'g1' });
+    mockGetAgentGroup.mockReturnValue({ name: 'Group One' });
+  });
+
+  it('reserves before config lookup yields, without blocking host, help or approved replay', async () => {
+    const ctx = agentCtx();
+    const first = dispatch(frame, ctx);
+    const duplicate = dispatch({ ...frame, id: 'second' }, ctx);
+    const sibling = dispatch(frame, agentCtx({ sessionId: 's2' }));
+    expect(mockGetContainerConfig).toHaveBeenCalledTimes(1);
+    expect(await duplicate).toMatchObject({ id: 'second', ok: false, error: { code: 'approval-pending' } });
+    expect(await sibling).toMatchObject({ ok: false, error: { message: expect.stringMatching(/retry/i) } });
+    expect(await first).toMatchObject({ ok: false, error: { code: 'approval-pending' } });
+    expect(approvalState.requestApproval).toHaveBeenCalledTimes(1);
+    expect(approvalState.observedContexts).toEqual([]);
+
+    const payload = approvalState.requestApproval.mock.calls[0][0].payload;
+    expect(payload.frame.id).toBe('first');
+    const grant = { approval_id: 'synthetic', action: 'cli_command', payload: JSON.stringify(payload) };
+    mockGetPendingApproval.mockReturnValue(grant);
+    const busy = dispatch({ ...frame, args: { value: 2 } }, ctx);
+    const host = dispatch(frame, { caller: 'host' });
+    const help = dispatch({ ...frame, args: { help: true } }, ctx);
+    const replay = dispatch(frame, ctx, { grant: grant as never });
+    expect(await host).toMatchObject({ ok: true });
+    expect(await help).toMatchObject({ ok: true });
+    expect(await replay).toMatchObject({ ok: true });
+    await busy;
+    expect(approvalState.observedContexts).toEqual([{ caller: 'host' }, ctx]);
+    expect(approvalState.requestApproval).toHaveBeenCalledTimes(2);
+  });
+
+  it('coalesces a stored hold without replacing its original frame or executing', async () => {
+    const ctx = agentCtx();
+    const payload = JSON.stringify({ frame, callerContext: ctx });
+    mockOutstanding.mockResolvedValue([{ session_id: 's1', status: 'pending', payload }]);
+    const result = await dispatch({ ...frame, id: 'retry' }, ctx);
+    expect(mockOutstanding).toHaveBeenCalledWith('cli_command');
+    expect(result).toMatchObject({ id: 'retry', ok: false, error: { code: 'approval-pending' } });
+    expect(approvalState.requestApproval).not.toHaveBeenCalled();
+    expect(approvalState.observedContexts).toEqual([]);
+  });
+
+  it('refuses excess creations with a retry message, not a pending result', async () => {
+    for (let value = 0; value < 4; value++) {
+      await dispatch({ ...frame, args: { value } }, agentCtx());
+    }
+    expect(await dispatch({ ...frame, args: { value: 4 } }, agentCtx())).toMatchObject({
+      ok: false,
+      error: { code: 'handler-error', message: expect.stringMatching(/retry/i) },
+    });
+    expect(approvalState.requestApproval).toHaveBeenCalledTimes(4);
+    expect(approvalState.observedContexts).toEqual([]);
+  });
+
+  it('releases the reservation when creation throws', async () => {
+    approvalState.requestApproval.mockRejectedValueOnce(new Error('synthetic failure'));
+    await expect(dispatch(frame, agentCtx())).rejects.toThrow('synthetic failure');
+    await dispatch(frame, agentCtx());
+    expect(approvalState.requestApproval).toHaveBeenCalledTimes(2);
   });
 });
 
