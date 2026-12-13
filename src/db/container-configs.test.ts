@@ -16,6 +16,7 @@ import { initTestDb, closeDb } from './connection.js';
 import { runMigrations } from './migrations/index.js';
 import { createAgentGroup } from './agent-groups.js';
 import {
+  compareAndSwapSelfModConfig,
   createContainerConfig,
   ensureContainerConfig,
   getContainerConfig,
@@ -72,6 +73,43 @@ describe('package policy on config writes', () => {
 async function makeGroup(id: string): Promise<void> {
   await createAgentGroup({ id, name: id, folder: id, agent_provider: null, created_at: new Date().toISOString() });
 }
+
+describe('self-mod configuration compare-and-swap', () => {
+  beforeEach(async () => {
+    await runMigrations(await initTestDb());
+    await makeGroup('ag');
+    await ensureContainerConfig('ag');
+  });
+  afterEach(async () => {
+    await closeDb();
+  });
+
+  it.each(['packages_apt', 'packages_npm', 'mcp_servers'] as const)(
+    'rejects stale %s even with an identical timestamp',
+    async (column) => {
+      const prior = (await getContainerConfig('ag'))!;
+      const manual = column === 'mcp_servers' ? '{"docs":{"command":"manual"}}' : '["manual"]';
+      await connection.getDb().run(`UPDATE container_configs SET ${column} = ? WHERE agent_group_id = ?`, manual, 'ag');
+      expect(await compareAndSwapSelfModConfig(prior, { apt: ['new'], npm: ['tool'] })).toBe(false);
+      expect(await compareAndSwapSelfModConfig(prior, { servers: { docs: { command: 'new' } } })).toBe(false);
+      expect(await getContainerConfig('ag')).toEqual({ ...prior, [column]: manual });
+    },
+  );
+
+  it('compares the raw stored JSON and leaves unrelated settings untouched', async () => {
+    await connection
+      .getDb()
+      .run('UPDATE container_configs SET packages_apt = ? WHERE agent_group_id = ?', '[ "manual" ]', 'ag');
+    const prior = (await getContainerConfig('ag'))!;
+    await updateContainerConfigScalars('ag', { model: 'manual' });
+    expect(await compareAndSwapSelfModConfig(prior, { servers: { docs: { command: 'new' } } })).toBe(true);
+    expect(await getContainerConfig('ag')).toMatchObject({
+      model: 'manual',
+      packages_apt: prior.packages_apt,
+      mcp_servers: '{"docs":{"command":"new"}}',
+    });
+  });
+});
 
 describe('ensureContainerConfig provider stamping', () => {
   beforeEach(async () => {

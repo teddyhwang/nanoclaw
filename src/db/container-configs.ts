@@ -1,4 +1,5 @@
 import { DEFAULT_AGENT_PROVIDER } from '../config.js';
+import type { McpServerConfig } from '../container-config.js';
 import { parseStoredPackages, validatePackageList } from '../package-policy.js';
 import type { ContainerConfigRow, SensitiveGateMode } from '../types.js';
 import { getDb } from './connection.js';
@@ -127,6 +128,29 @@ export async function updateContainerConfigScalars(
   values.updated_at = new Date().toISOString();
 
   await getDb().run(`UPDATE container_configs SET ${fields.join(', ')} WHERE agent_group_id = @agent_group_id`, values);
+}
+
+/** One attempt only: never replay an approved merge over a newer manual edit.
+ * Compare the original serialized values, not a potentially shared timestamp. */
+export async function compareAndSwapSelfModConfig(
+  prior: ContainerConfigRow,
+  next: { apt: string[]; npm: string[] } | { servers: Record<string, McpServerConfig> },
+): Promise<boolean> {
+  const packages = 'apt' in next;
+  const apt = packages ? JSON.stringify(next.apt) : prior.packages_apt;
+  const npm = packages ? JSON.stringify(next.npm) : prior.packages_npm;
+  parseStoredPackages({ packages_apt: apt, packages_npm: npm });
+  const result = await getDb().run(
+    `UPDATE container_configs SET ${packages ? 'packages_apt = ?, packages_npm = ?' : 'mcp_servers = ?'}, updated_at = ?
+     WHERE agent_group_id = ? AND packages_apt = ? AND packages_npm = ? AND mcp_servers = ?`,
+    ...(packages ? [apt, npm] : [JSON.stringify(next.servers)]),
+    new Date().toISOString(),
+    prior.agent_group_id,
+    prior.packages_apt,
+    prior.packages_npm,
+    prior.mcp_servers,
+  );
+  return result.changes === 1;
 }
 
 /** Overwrite a JSON column wholesale. Used for skills, mcp_servers, packages_*, additional_mounts. */

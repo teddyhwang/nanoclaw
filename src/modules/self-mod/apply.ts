@@ -21,7 +21,8 @@ import { buildAgentGroupImage, killContainer } from '../../container-runner.js';
 import { requestWake } from '../../request-wake.js';
 import { getAgentGroup } from '../../db/agent-groups.js';
 import { setStopIntent, shadowWrite } from '../../db/coordination.js';
-import { getContainerConfig, updateContainerConfigJson } from '../../db/container-configs.js';
+import { compareAndSwapSelfModConfig, getContainerConfig } from '../../db/container-configs.js';
+import { parseStoredPackages, validatePackageList } from '../../package-policy.js';
 import { getSession } from '../../db/sessions.js';
 import { log } from '../../log.js';
 import { writeSessionMessage } from '../../session-manager.js';
@@ -52,26 +53,17 @@ export async function applyInstallPackages(payload: Record<string, unknown>, ses
     return;
   }
 
-  // Append new packages to existing lists in the DB (deduplicated)
-  if (payload.apt) {
-    const existing = JSON.parse(configRow.packages_apt) as string[];
-    for (const pkg of payload.apt as string[]) {
-      if (!existing.includes(pkg)) existing.push(pkg);
-    }
-    await updateContainerConfigJson(agentGroup.id, 'packages_apt', existing);
-  }
-  if (payload.npm) {
-    const existing = JSON.parse(configRow.packages_npm) as string[];
-    for (const pkg of payload.npm as string[]) {
-      if (!existing.includes(pkg)) existing.push(pkg);
-    }
-    await updateContainerConfigJson(agentGroup.id, 'packages_npm', existing);
+  const stored = parseStoredPackages(configRow);
+  const apt = validatePackageList('packages_apt', payload.apt === undefined ? [] : payload.apt);
+  const npm = validatePackageList('packages_npm', payload.npm === undefined ? [] : payload.npm);
+  for (const pkg of apt) if (!stored.apt.includes(pkg)) stored.apt.push(pkg);
+  for (const pkg of npm) if (!stored.npm.includes(pkg)) stored.npm.push(pkg);
+  if (!(await compareAndSwapSelfModConfig(configRow, stored))) {
+    await notifyAgent(session, 'install_packages not applied: container config changed. Review and request again.');
+    return;
   }
 
-  const pkgs = [
-    ...((payload.apt as string[] | undefined) || []),
-    ...((payload.npm as string[] | undefined) || []),
-  ].join(', ');
+  const pkgs = [...apt, ...npm].join(', ');
   log.info('Package install approved', { agentGroupId: session.agent_group_id });
   try {
     await buildAgentGroupImage(session.agent_group_id);
@@ -134,7 +126,18 @@ export async function applyAddMcpServer(payload: Record<string, unknown>, sessio
     );
     return;
   }
-  const servers = JSON.parse(configRow.mcp_servers) as Record<string, McpServerConfig>;
+  let servers: Record<string, McpServerConfig>;
+  try {
+    servers = JSON.parse(configRow.mcp_servers);
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
+    await notifyAgent(session, 'add_mcp_server not applied: invalid stored MCP configuration.');
+    return;
+  }
+  if (!servers || typeof servers !== 'object' || Array.isArray(servers)) {
+    await notifyAgent(session, 'add_mcp_server not applied: invalid stored MCP configuration.');
+    return;
+  }
   // Re-checked here (not only at request time): an approval can race a restamp
   // that stamped a plugin server under this name after the card went out.
   const owner = mcpServerPluginOwner(servers[name]);
@@ -147,7 +150,10 @@ export async function applyAddMcpServer(payload: Record<string, unknown>, sessio
     return;
   }
   servers[name] = serverConfig;
-  await updateContainerConfigJson(agentGroup.id, 'mcp_servers', servers);
+  if (!(await compareAndSwapSelfModConfig(configRow, { servers }))) {
+    await notifyAgent(session, 'add_mcp_server not applied: container config changed. Review and request again.');
+    return;
+  }
 
   await writeSessionMessage(session.agent_group_id, session.id, {
     id: `appr-note-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
