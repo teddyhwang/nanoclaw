@@ -46,8 +46,7 @@ it('creates a private store and SQLite creates private WAL files', async () => {
 it('tightens existing files before opening an embedded store without chmodding its directory', async () => {
   const dataDir = path.join(fixture.root, 'embedded');
   setEnginePaths({ dataDir });
-  fs.mkdirSync(dataDir);
-  fs.chmodSync(dataDir, 0o755);
+  fs.mkdirSync(dataDir, { mode: 0o700 });
   const target = path.join(dataDir, 'v2.db');
   const files = ['', '-wal', '-shm', '-journal'].map((suffix) => target + suffix);
   for (const file of files) {
@@ -59,12 +58,12 @@ it('tightens existing files before opening an embedded store without chmodding i
   await initDb(target, { role: 'host' });
   expect(chmod.mock.calls.map(([, bits]) => bits)).toEqual(files.map(() => 0o600));
   expect(mode(target)).toBe(0o600);
-  expect(mode(dataDir)).toBe(0o755);
+  expect(mode(dataDir)).toBe(0o700);
   expect(fs.existsSync(dir)).toBe(false);
 });
 
 it.each(['', '-wal', '-shm', '-journal'])('rejects symlinks at v2.db%s before changing files', async (suffix) => {
-  fs.mkdirSync(dir);
+  fs.mkdirSync(dir, { mode: 0o700 });
   const other = path.join(fixture.root, 'other');
   fs.writeFileSync(other, '');
   fs.chmodSync(other, 0o644);
@@ -75,7 +74,7 @@ it.each(['', '-wal', '-shm', '-journal'])('rejects symlinks at v2.db%s before ch
 });
 
 it('rejects hard links and non-regular files', async () => {
-  fs.mkdirSync(dir);
+  fs.mkdirSync(dir, { mode: 0o700 });
   fs.writeFileSync(db, '');
   fs.linkSync(db, `${db}-wal`);
   await expect(initDb()).rejects.toThrow('Unsafe central SQLite file');
@@ -84,8 +83,25 @@ it('rejects hard links and non-regular files', async () => {
   await expect(initDb()).rejects.toThrow('Unsafe central SQLite file');
 });
 
+it.each(['directory', 'database', 'sidecar'])('rejects a foreign %s owner before tightening files', async (kind) => {
+  fs.mkdirSync(dir, { mode: 0o700 });
+  fs.writeFileSync(db, '');
+  fs.chmodSync(db, 0o644);
+  const journal = `${db}-journal`;
+  fs.writeFileSync(journal, '');
+  const foreign = kind === 'directory' ? dir : kind === 'database' ? db : journal;
+  const lstat = fs.lstatSync;
+  vi.spyOn(fs, 'lstatSync').mockImplementation((file, options) => {
+    const stat = lstat(file, options);
+    if (file === foreign && stat) stat.uid = Number(stat.uid) + 1;
+    return stat;
+  });
+  await expect(initDb()).rejects.toThrow('Unsafe central SQLite');
+  expect(mode(db)).toBe(0o644);
+});
+
 it('checks descriptor ownership before chmod', async () => {
-  fs.mkdirSync(dir);
+  fs.mkdirSync(dir, { mode: 0o700 });
   fs.writeFileSync(db, '');
   fs.chmodSync(db, 0o644);
   const stat = fs.statSync(db);
@@ -111,9 +127,41 @@ it('does not create or chmod files for read-only tools', async () => {
   expect(fs.existsSync(dir)).toBe(false);
   await initDb();
   await closeDb();
-  fs.chmodSync(db, 0o644);
   await initDb(db, options);
+  await closeDb();
+  fs.chmodSync(db, 0o644);
+  await expect(initDb(db, options)).rejects.toThrow('Unsafe central SQLite file');
   expect(mode(db)).toBe(0o644);
+});
+
+it('protects custom install paths without modifying their ancestors', async () => {
+  const target = path.join(fixture.root, 'nested', 'store', 'custom.sqlite');
+  await initDb(target, { role: 'migration' });
+  expect(mode(path.dirname(target))).toBe(0o700);
+  expect(mode(target)).toBe(0o600);
+});
+
+it.each([0o750, 0o755, 0o777])('refuses a shared parent (%i) without chmod or creation', async (bits) => {
+  fs.mkdirSync(dir);
+  fs.chmodSync(dir, bits);
+  await expect(initDb()).rejects.toThrow('Unsafe central SQLite directory');
+  await expect(initDb(path.join(dir, 'custom.db'))).rejects.toThrow('Unsafe central SQLite directory');
+  expect(mode(dir)).toBe(bits);
+  expect(fs.readdirSync(dir)).toEqual([]);
+});
+
+it('refuses unsafe ancestors before creating the data directory', async () => {
+  const alias = path.join(fixture.root, 'alias');
+  fs.symlinkSync(fixture.root, alias);
+  await expect(initDb(path.join(alias, 'data', 'v2.db'))).rejects.toThrow('Unsafe central SQLite directory');
+  await expect(initDb(`${alias}/../data/v2.db`)).rejects.toThrow('Unsafe central SQLite path');
+  expect(fs.existsSync(dir)).toBe(false);
+});
+
+it('rejects an invalid effective owner before creation', async () => {
+  vi.spyOn(process, 'geteuid').mockReturnValue(-1);
+  await expect(initDb()).rejects.toThrow('Cannot verify central SQLite ownership');
+  expect(fs.existsSync(dir)).toBe(false);
 });
 
 it('leaves memory and caller-managed test databases alone', async () => {

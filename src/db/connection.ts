@@ -1,5 +1,4 @@
 import Database from 'better-sqlite3';
-import fs from 'fs';
 import path from 'path';
 
 import { CENTRAL_DB_PATH } from '../config.js';
@@ -9,6 +8,7 @@ import type { DbConfig, DbDriver, DbInitOptions } from './driver.js';
 import { createDbDriver } from './driver-registry.js';
 import { SqliteDriver } from './drivers/sqlite.js';
 import { runMigrations } from './migrations/index.js';
+import { preparePrivateFiles } from './private-files.js';
 
 import './compose.js';
 
@@ -23,56 +23,14 @@ function defaultConfig(): DbConfig {
   return { path: CENTRAL_DB_PATH };
 }
 
-function checkPrivateFile(file: string, stat: fs.Stats, uid: number): void {
-  if (!stat.isFile() || stat.uid !== uid || stat.nlink !== 1) {
-    throw new Error(`Unsafe central SQLite file: ${file}`);
+function preparePrivateStore(config: DbConfig, options: DbInitOptions): void {
+  if (config.url || config.path === ':memory:' || config.path === '') return;
+  // Only non-install test fixtures retain caller-managed permissions.
+  if (options.role === 'test') {
+    const db = path.resolve(config.path);
+    if (db !== path.resolve(CENTRAL_DB_PATH) && db !== path.resolve(getEnginePaths().dataDir, 'v2.db')) return;
   }
-}
-
-function preparePrivateStore(config: DbConfig, readonly: boolean): void {
-  if (config.url || config.path === ':memory:') return;
-  // Embedded hosts can set their data root after config was imported. Other
-  // database paths belong to the caller, not to this application's store.
-  const db = path.resolve(config.path);
-  if (db !== CENTRAL_DB_PATH && db !== path.resolve(getEnginePaths().dataDir, 'v2.db')) return;
-  if (config.path.split(path.sep).includes('..')) throw new Error('Unsafe central SQLite path');
-
-  const uid = process.geteuid?.();
-  if (uid === undefined) throw new Error('Cannot verify central SQLite ownership');
-  const dir = path.dirname(db);
-  if (!readonly) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const parent = fs.lstatSync(dir, { throwIfNoEntry: false });
-  if (!parent && readonly) return; // Preserve the driver's missing-database error.
-  if (!parent?.isDirectory() || parent.uid !== uid || (parent.mode & 0o022) !== 0) {
-    throw new Error(`Unsafe central SQLite directory: ${dir}`);
-  }
-
-  // Validate the whole set before modifying anything. SQLite derives new
-  // journal, WAL and SHM permissions from the main database on Unix.
-  const files = ['', '-wal', '-shm', '-journal'].map((suffix) => {
-    const file = db + suffix;
-    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-    if (stat) checkPrivateFile(file, stat, uid);
-    return { file, stat };
-  });
-  if (readonly) return;
-  const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK, O_CREAT, O_EXCL } = fs.constants;
-  for (const { file, stat } of files) {
-    if (!stat && file !== db) continue;
-    if (stat && (stat.mode & 0o7777) === 0o600) continue;
-    const flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | (stat ? 0 : O_CREAT | O_EXCL);
-    const fd = fs.openSync(file, flags, 0o600);
-    try {
-      const opened = fs.fstatSync(fd);
-      checkPrivateFile(file, opened, uid);
-      if (stat && (stat.dev !== opened.dev || stat.ino !== opened.ino)) {
-        throw new Error(`Central SQLite file changed: ${file}`);
-      }
-      fs.fchmodSync(fd, 0o600);
-    } finally {
-      fs.closeSync(fd);
-    }
-  }
+  config.path = preparePrivateFiles(config.path, !!options.readonly);
 }
 
 export async function initDb(
@@ -81,7 +39,7 @@ export async function initDb(
 ): Promise<DbDriver> {
   if (_db) throw new Error('Central DB is already initialized');
   const config = { ...defaultConfig(), ...(typeof target === 'string' ? { path: target } : target) };
-  preparePrivateStore(config, !!options.readonly);
+  preparePrivateStore(config, options);
   _db = await createDbDriver(config, options);
   if (options.role !== 'tool') {
     log.info('Central DB initialized', {
