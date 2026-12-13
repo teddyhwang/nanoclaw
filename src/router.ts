@@ -39,6 +39,7 @@ import { resolveSession, withExistingMailboxSession, writeSessionMessage } from 
 import { requestWake } from './request-wake.js';
 import { getSession } from './db/sessions.js';
 import { commandText, slashCommandName } from './slash-command.js';
+import { matchesTrigger } from './trigger-matcher.js';
 import type { AgentGroup, MessagingGroup, MessagingGroupAgent, Session } from './types.js';
 import type { InboundEvent } from './channels/adapter.js';
 
@@ -659,16 +660,8 @@ async function isReplyToOurBot(
 
 function evaluateEngage(agent: MessagingGroupAgent, text: string, isMention: boolean, isReplyToBot: boolean): boolean {
   switch (agent.engage_mode) {
-    case 'pattern': {
-      const pat = agent.engage_pattern ?? '.';
-      if (pat === '.') return true;
-      try {
-        return new RegExp(pat, 'i').test(text);
-      } catch {
-        // Bad regex: fail open so an admin sees the response and can repair it.
-        return true;
-      }
-    }
+    case 'pattern':
+      return matchesTrigger(agent.engage_pattern, text);
     case 'mention':
     case 'mention-sticky':
       // SDK subscription supplies real stickiness on threaded platforms.

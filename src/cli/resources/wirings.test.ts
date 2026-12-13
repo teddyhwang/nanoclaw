@@ -99,6 +99,34 @@ it('lets a group-scoped agent read the wiring of the conversation it serves', as
   });
 });
 
+describe('wiring trigger validation', () => {
+  it('rejects invalid explicit patterns before insert, including inactive patterns', async () => {
+    const pair = { messaging_group_id: 'mg-dm', agent_group_id: 'ag-1' };
+    await expect(create({ ...pair, engage_pattern: '[' })).rejects.toThrow(/--engage-pattern/);
+    await expect(create({ ...pair, engage_mode: 'mention', engage_pattern: 'bot+' })).rejects.toThrow(
+      /--engage-pattern/,
+    );
+    expect((await create(pair)).engage_pattern).toBe('hey Helper Bot!');
+  });
+
+  it('validates resolved channel defaults', async () => {
+    registerChannelAdapter('invaliddefault', {
+      factory: () => null,
+      defaults: { ...declared, dm: { ...declared.dm, engagePattern: '{name}+' } },
+    });
+    await mg('mg-invalid', 'invaliddefault', 0);
+    await expect(create({ messaging_group_id: 'mg-invalid', agent_group_id: 'ag-1' })).rejects.toThrow(
+      /--engage-pattern/,
+    );
+  });
+
+  it('leaves the prior trigger intact on rejected update', async () => {
+    const row = await create({ messaging_group_id: 'mg-dm', agent_group_id: 'ag-1' });
+    await expect(update({ id: row.id, engage_pattern: 'bot+' })).rejects.toThrow(/--engage-pattern/);
+    expect((await getMessagingGroupAgent(String(row.id)))!.engage_pattern).toBe('hey Helper Bot!');
+  });
+});
+
 describe('wirings-create — declaration-derived defaults', () => {
   it('fills DM defaults from the declaration with {name} substituted', async () => {
     const row = await create({ messaging_group_id: 'mg-dm', agent_group_id: 'ag-1' });

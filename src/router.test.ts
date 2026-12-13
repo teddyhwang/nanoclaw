@@ -46,9 +46,12 @@ describe('evaluateEngage — pattern mode', () => {
     expect(evaluateEngage(agent, '@someone-else hi', false, false)).toBe(false);
   });
 
-  it('a broken regex fails open so admin notices it', () => {
-    const agent = buildAgent({ engage_mode: 'pattern', engage_pattern: '[unterminated' });
-    expect(evaluateEngage(agent, 'anything', false, false)).toBe(true);
+  it.each(['[unterminated', '', 'bot+'])('does not engage for invalid stored pattern %j', (engage_pattern) => {
+    expect(evaluateEngage(buildAgent({ engage_pattern }), 'bot', true, true)).toBe(false);
+  });
+
+  it('keeps legacy NULL always-on even for empty text', () => {
+    expect(evaluateEngage(buildAgent({ engage_pattern: null }), '', false, false)).toBe(true);
   });
 });
 

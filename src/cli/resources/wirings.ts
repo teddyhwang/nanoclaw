@@ -15,6 +15,7 @@ import {
   getMessagingGroupByPlatform,
 } from '../../db/messaging-groups.js';
 import { log } from '../../log.js';
+import { MAX_TRIGGER_PATTERN, MAX_TRIGGER_TEXT, validateTriggerPattern } from '../../trigger-matcher.js';
 import type { MessagingGroup, MessagingGroupAgent } from '../../types.js';
 import { registerResource } from '../crud.js';
 import { projectDestinationsToSessions } from './destinations.js';
@@ -79,8 +80,7 @@ registerResource({
     {
       name: 'engage_pattern',
       type: 'string',
-      description:
-        'Regex for engage_mode=pattern. Required when mode is pattern. Use "." to match every message (always-on). Ignored for mention modes.',
+      description: `Required for pattern mode. Case-insensitive literals, classes, anchors, boundaries and flat alternatives; no groups or quantifiers. Max ${MAX_TRIGGER_PATTERN} UTF-16 units; messages over ${MAX_TRIGGER_TEXT} units do not match. Use "." for always-on regardless of length. Ignored for mention modes.`,
       updatable: true,
     },
     {
@@ -158,6 +158,9 @@ registerResource({
       merged.session_mode = undefined;
     }
     validateEngageAgainstChannel(merged, mg);
+    if (updates.engage_pattern !== undefined || updates.engage_mode === 'pattern') {
+      validateTriggerPattern(merged.engage_pattern);
+    }
     // Carry the sticky→mention coercion (if any) back into the update set.
     if (merged.engage_mode !== (updates.engage_mode ?? current.engage_mode)) {
       updates.engage_mode = merged.engage_mode;
@@ -247,6 +250,7 @@ registerResource({
         // May mutate values.engage_mode (mention-sticky→mention coercion) —
         // must run after declaration resolution and threads normalization.
         validateEngageAgainstChannel(values, mg);
+        if (values.engage_pattern !== undefined) validateTriggerPattern(values.engage_pattern);
 
         // Pass-3 parity: static defaults for whatever is still unset. threads
         // is intentionally left absent when omitted — column NULL = inherit
