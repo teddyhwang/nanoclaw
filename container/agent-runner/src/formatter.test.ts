@@ -25,6 +25,7 @@ import {
   isRunnerCommand,
   isSessionEcho,
   pickInReplyToMessage,
+  scopePromptRows,
   stripInternalTags,
   stripLegacyTaskContract,
 } from './formatter.js';
@@ -795,6 +796,50 @@ describe('pickInReplyToMessage', () => {
       const routing = extractRouting([first, { ...next, ...change }]);
       expect(routing.senderId).toBeUndefined();
       expect(routing.platformId).toBe(change.platform_id ?? next.platform_id);
+    }
+  });
+
+  it('uses the same sender and route boundary for prompt text and images', () => {
+    const context = (id: string, identity: object) => ({
+      ...row(id, 0, 2),
+      content: JSON.stringify({
+        ...identity,
+        text: id,
+        attachments: [{ type: 'image', name: 'a.png', mimeType: 'image/png', localPath: `inbox/${id}/a.png` }],
+      }),
+    });
+    const own = context('own', { author: { userId: 'one' } });
+    const wake = { ...row('wake', 1, 4), content: JSON.stringify({ senderId: 'discord:one', text: 'question' }) };
+    const hidden = [
+      context('other', { senderId: 'two' }),
+      context('unknown', { sender: 'one' }),
+      context('conflict', { senderId: 'one', author: { userId: 'two' } }),
+      context('invalid', { senderId: 1 }),
+      { ...own, thread_id: 'different' },
+      { ...own, platform_id: 'different' },
+      { ...own, source_session_id: 'remote' },
+      { ...own, channel_type: 'session-echo' },
+      { ...own, content: 'unstructured' },
+    ];
+    const visible = scopePromptRows([own, ...hidden, wake]);
+    expect(visible).toEqual([own, wake]);
+    expect(extractImageAttachments(visible).map((image) => image.messageId)).toEqual(['own']);
+    expect(scopePromptRows([own, { ...wake, content: '{}' }])).toHaveLength(1);
+  });
+
+  it('keeps non-personal context without adopting its sender', () => {
+    const ambient = { ...row('context', 0, 2), content: JSON.stringify({ senderId: 'one' }) };
+    const echo = { ...ambient, channel_type: 'session-echo' };
+    for (const trigger of [
+      row('task', 1, 4, 'task'),
+      row('reaction', 1, 4, 'reaction'),
+      { ...row('chief-nudge:note', 1, 4, 'chat'), content: ambient.content },
+      { ...row('system', 1, 4), content: JSON.stringify({ senderId: 'system' }) },
+      { ...echo, trigger: 1 as const },
+    ]) {
+      const rows = [ambient, echo, trigger];
+      expect(scopePromptRows(rows)).toEqual(rows);
+      expect(extractRouting(rows).senderId).toBeUndefined();
     }
   });
 

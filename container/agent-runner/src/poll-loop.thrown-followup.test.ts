@@ -4,7 +4,7 @@ import { getPendingMessages, markProcessing } from './db/messages-in.js';
 import { getUndeliveredMessages } from './db/messages-out.js';
 import { getCurrentReplyRoute, getContinuation, setContinuation } from './db/session-state.js';
 import { getAgentMailbox } from './mailbox/index.js';
-import { closeSessionDb, getInboundDb, initTestSessionDb } from './mailbox/sqlite/connection.js';
+import { closeSessionDb, getInboundDb, getOutboundDb, initTestSessionDb } from './mailbox/sqlite/connection.js';
 import { FAILED_TURN_KEY, type FailedTurnRecord } from './failed-turn-notice.js';
 import { processQuery, runPollLoop } from './poll-loop.js';
 import type { AgentProvider, ProviderEvent, ProviderExchange } from './providers/types.js';
@@ -67,6 +67,7 @@ async function runFailure(
   initialKind = 'chat',
   pressureRotationTokens?: number,
 ) {
+  const prompts: string[] = [];
   insertMessage('request-a', 'thread-a', initialKind);
   setContinuation('mock', 'previous-session');
   const controller = new AbortController();
@@ -84,12 +85,15 @@ async function runFailure(
       exchanges.push(exchange);
       if (exchange.status === 'error') controller.abort();
     },
-    query: () => ({
-      events: events(pushes, controller),
-      push: (prompt) => pushes.push(prompt),
-      end: () => {},
-      abort: () => {},
-    }),
+    query: ({ prompt }) => {
+      prompts.push(prompt);
+      return {
+        events: events(pushes, controller),
+        push: (text) => pushes.push(text),
+        end: () => {},
+        abort: () => {},
+      };
+    },
   };
   await runPollLoop({
     provider,
@@ -109,10 +113,39 @@ async function runFailure(
       .map((row) => row.content)
       .join('\n'),
   ).not.toContain(DIAGNOSTIC);
-  return recovered;
+  return { recovered, prompts, pushes, exchanges };
 }
 
 describe('provider throws with active or queued turns', () => {
+  it('consumes unrelated context without prompting or replaying it on either push', async () => {
+    function context(prefix: string) {
+      insertMessage(`${prefix}-own`, 'thread-a');
+      insertMessage(`${prefix}-other`, 'thread-a', 'chat', 'unrelated', 'slack:two');
+      insertMessage(`${prefix}-unknown`, 'thread-a', 'chat', 'unattributed', '');
+      getInboundDb().prepare('UPDATE messages_in SET trigger = 0 WHERE id LIKE ?').run(`${prefix}-%`);
+    }
+    context('early');
+    const { prompts, pushes, exchanges } = await runFailure(async function* (queued) {
+      yield { type: 'init', continuation: 'session' };
+      context('late');
+      insertMessage('follow', 'thread-a');
+      await waitFor(() => queued.length === 1);
+      throw new Error(DIAGNOSTIC);
+    });
+    expect(prompts[0]).toContain('early-own');
+    expect(pushes[0]).toContain('late-own');
+    for (const text of [...prompts, ...pushes, ...exchanges.map((e) => e.prompt)]) {
+      expect(text).not.toMatch(/unrelated|unattributed/);
+    }
+    const ack = getOutboundDb().prepare('SELECT status FROM processing_ack WHERE message_id = ?');
+    for (const id of ['early-other', 'early-unknown', 'late-other', 'late-unknown']) {
+      expect(ack.get(id)).toEqual({ status: 'completed' });
+    }
+    const replay = rememberedByThread()['thread-a'];
+    expect(replay).toContain('follow');
+    expect(replay).not.toMatch(/unrelated|unattributed|-own/);
+  });
+
   it('keeps separate requests for two senders behind one visible error in the same thread', async () => {
     insertMessage('first', 'shared');
     const rows = getPendingMessages();
@@ -349,7 +382,7 @@ it('preserves the provider error for recovery when one notice write rejects, and
     new Error('Mailbox notice write rejected'),
   );
   try {
-    const recovered = await runFailure(async function* (pushes) {
+    const { recovered } = await runFailure(async function* (pushes) {
       insertMessage('request-b', 'thread-b');
       await waitFor(() => pushes.length === 1);
       throw failure;

@@ -53,7 +53,7 @@ describe('selectInitialBatch', () => {
     const a2 = from('a2', 'alice');
     const ambient = from('c0', 'carol', 0);
     const { batch, logs } = selectInitialBatch([a1, b1, ambient, a2]);
-    // Alice's triggers run; Bob's waits; other people's context rides along.
+    // Claim context in order; prompt scoping happens after the claim.
     expect(batch.map((m) => m.id)).toEqual(['a1', 'c0', 'a2']);
     expect(logs.join('\n')).toContain('deferring 1 other-sender trigger row(s)');
     // Bob's turn next: the remaining rows are single-sender, unchanged.

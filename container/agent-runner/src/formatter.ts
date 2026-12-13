@@ -186,7 +186,7 @@ function extractSenderId(msg: MessageInRow, content: any): string | null {
   // Teddy's broad golf answer was dropped when Nicole asked "Centennial?",
   // 2026-08-27).
   const raw: string | null = content?.senderId || content?.author?.userId || content?.sender || null;
-  if (!raw) return null;
+  if (typeof raw !== 'string' || !raw.trim()) return null;
   // Already namespaced (e.g. "telegram:123") — use as-is.
   if (raw.includes(':')) return raw;
   // Raw platform id from chat-sdk serialization — prefix with channel type.
@@ -311,7 +311,7 @@ export function extractRouting(messages: MessageInRow[]): RoutingContext {
   const firstNonEcho = real.find((m) => !isSessionEcho(m)) ?? nonEcho[0];
   const replyTarget = pickInReplyToMessage(real) ?? pickInReplyToMessage(messages);
   const routeSource = replyTarget ?? firstNonEcho;
-  const senderId = triggeringSender(waking);
+  const senderId = waking.every((m) => m.trigger === 1) ? commonChatSender(waking) : null;
   return {
     ...(senderId ? { senderId } : {}),
     platformId: routeSource?.platform_id ?? null,
@@ -330,14 +330,20 @@ export function extractRouting(messages: MessageInRow[]): RoutingContext {
   };
 }
 
-/** Ambient rows can neither supply a principal nor override the triggering sender. */
-function triggeringSender(waking: MessageInRow[]): string | null {
-  const first = waking[0];
+export const OPERATOR_NOTE_ID_PREFIX = 'chief-nudge:';
+export function isOperatorNoteRow(m: MessageInRow): boolean {
+  return m.kind === 'chat' && m.id.startsWith(OPERATOR_NOTE_ID_PREFIX);
+}
+
+/** Validate identity and route together. Display names are not provenance. */
+function commonChatSender(rows: MessageInRow[]): string | null {
+  const first = rows[0];
   if (!first?.platform_id || !first.channel_type || first.channel_type === 'agent') return null;
   let sender: string | null = null;
-  for (const row of waking) {
+  for (const row of rows) {
     if (
-      row.trigger !== 1 ||
+      isOperatorNoteRow(row) ||
+      isSessionEcho(row) ||
       (row.kind !== 'chat' && row.kind !== 'chat-sdk') ||
       row.source_session_id ||
       row.platform_id !== first.platform_id ||
@@ -361,6 +367,28 @@ function triggeringSender(waking: MessageInRow[]): string | null {
     }
   }
   return sender;
+}
+
+/** Scope context without changing which triggers are claimed or assigning an identity.
+ * A mixed or unattributed human wake cannot establish any matching context.
+ * A synthetic follow-up in a personal stream cannot widen that stream either. */
+export function scopePromptRows(rows: MessageInRow[], personalStream = false): MessageInRow[] {
+  const waking = rows.filter((m) => m.trigger === 1 && !isSessionEcho(m));
+  const humanWake = waking.some(
+    (m) =>
+      (m.kind === 'chat' || m.kind === 'chat-sdk') &&
+      m.channel_type !== 'agent' &&
+      !isOperatorNoteRow(m) &&
+      !isFailureNotice(m) &&
+      !isHostSyntheticContent(m.content),
+  );
+  if (!humanWake && !personalStream) return rows;
+  const sender = commonChatSender(waking);
+  return rows.filter(
+    (m) =>
+      (m.trigger === 1 && !isSessionEcho(m)) ||
+      (m.trigger === 0 && sender !== null && commonChatSender([waking[0], m]) === sender),
+  );
 }
 
 /** True when every waking row is a host-synthesized chat wake (no human input). */

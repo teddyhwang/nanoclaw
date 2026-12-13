@@ -72,6 +72,8 @@ import { readInboxFile } from './inbox-file.js';
 import path from 'path';
 import {
   formatMessages,
+  scopePromptRows,
+  isOperatorNoteRow,
   extractRouting,
   isAddressedTurn,
   extractMessageSender,
@@ -386,10 +388,17 @@ export function selectInitialBatch(messages: MessageInRow[]): {
   return { batch, logs };
 }
 
-/** Optimus Dashboard Chats operator note row (host bridge `chief-nudge:<id>`). */
-export const OPERATOR_NOTE_ID_PREFIX = 'chief-nudge:';
-function isOperatorNoteRow(m: MessageInRow): boolean {
-  return m.kind === 'chat' && m.id.startsWith(OPERATOR_NOTE_ID_PREFIX);
+export { OPERATOR_NOTE_ID_PREFIX } from './formatter.js';
+
+/** Only after claiming the selected batch: consume suppressed context once,
+ * before commands, scripts, media loading or request snapshots can see it. */
+function scopedClaim(rows: MessageInRow[], personalStream = false): MessageInRow[] {
+  const visible = scopePromptRows(rows, personalStream);
+  if (visible.length !== rows.length) {
+    const retained = new Set(visible);
+    markCompleted(rows.filter((m) => !retained.has(m)).map((m) => m.id));
+  }
+  return visible;
 }
 
 /**
@@ -773,14 +782,15 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
     //    chat is still chat — it must not ride a maintenance turn).
     const isolation = selectInitialBatch(messages);
     for (const line of isolation.logs) log(line);
-    const batch = isolation.batch;
+    const claimed = isolation.batch;
 
-    const ids = batch.map((m) => m.id);
-    markProcessing(ids);
+    markProcessing(claimed.map((m) => m.id));
     // Bind before commands or pre-task scripts, not merely before the model:
     // scripts can call MCP and must use the same host-verified principal.
-    const releaseIdentity = await bindIdentityTurn(batch.filter((m) => m.trigger === 1).map((m) => m.id));
+    const releaseIdentity = await bindIdentityTurn(claimed.filter((m) => m.trigger === 1).map((m) => m.id));
     try {
+      const batch = scopedClaim(claimed);
+      const ids = batch.map((m) => m.id);
       const routing = extractRouting(batch);
       // Did a human @mention this agent or reply to one of its messages
       // this turn? Computed once here from the same batch routing uses.
@@ -1404,6 +1414,7 @@ export async function processQuery(
 ): Promise<QueryResult> {
   const upstreamCallShape = typeof addressedOrPrompt === 'string' || typeof taskFireContextsOrCapability === 'boolean';
   const activeSender = upstreamCallShape ? null : (activeSenderOrHook as string | null);
+  let personalStream = Boolean(routing.senderId);
   const addressed = upstreamCallShape ? false : (addressedOrPrompt as boolean);
   const assistantName = upstreamCallShape ? '' : (assistantNameOrContinuation ?? '');
   const taskFireContexts = upstreamCallShape ? [] : (taskFireContextsOrCapability as TaskFireContext[]);
@@ -1728,7 +1739,7 @@ export async function processQuery(
         // not end: end() lets an in-flight turn run to completion, which
         // can block the command (e.g. /clear during a long task) for as
         // long as the turn takes.
-        if (pending.some((m) => isRunnerCommand(m, providerName))) {
+        if (pending.some((m) => m.trigger === 1 && isRunnerCommand(m, providerName))) {
           log('Pending slash command — aborting active stream so outer loop can process');
           endedForCommand = true;
           query.abort();
@@ -1843,13 +1854,8 @@ export async function processQuery(
           const sameSender: typeof newMessages = [];
           const deferred: string[] = [];
           for (const m of newMessages) {
-            // Only another sender's *trigger* is cross-sender work. Accumulated
-            // trigger=0 rows are unaddressed room context from the same route
-            // (the mailbox already filtered to it); they must ride with the
-            // same-sender trigger. Deferring them by sender hid everyone
-            // else's messages from the turn (Boys Night 2026-10-23: four
-            // people posted bets, the mention saw only Teddy's own). Context
-            // from another route still defers, and context alone never pushes.
+            // Keep same-route context in the claim, not necessarily the prompt.
+            // Only scope it after deciding which triggers will actually run.
             const s = extractMessageSender(m);
             const sameRouteContext =
               m.trigger !== 1 && m.platform_id === routing.platformId && m.channel_type === routing.channelType;
@@ -1911,7 +1917,7 @@ export async function processQuery(
             log(`Deferring ${taskDeferred.length} maintenance task wake(s) — will re-process after active user turn`);
           }
           newMessages = userOnly;
-          if (newMessages.length === 0) {
+          if (!newMessages.some((m) => m.trigger === 1)) {
             // A trigger task commonly appears immediately after an
             // acknowledgement because the host schedules reflection from
             // that outbound. Ending before the chat's first result aborts
@@ -2055,6 +2061,7 @@ export async function processQuery(
         if (done) return;
         const newIds = newMessages.map((m) => m.id);
         markProcessing(newIds);
+        newMessages = scopedClaim(newMessages, personalStream);
 
         // Register fire contexts for follow-up task triggers BEFORE the
         // pre-task-script await and BEFORE any early-return below.
@@ -2223,6 +2230,7 @@ export async function processQuery(
         query.push(prompt, followupImageBlocks.length > 0 ? followupImageBlocks : undefined);
         archivePrompts.push(prompt);
         const nextRouting = extractRouting(keep);
+        personalStream ||= Boolean(nextRouting.senderId);
         const next: QueuedTurn = {
           routing: nextRouting,
           unwrappedNudged: false,
