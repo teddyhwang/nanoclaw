@@ -13,6 +13,14 @@ vi.mock('./config.js', async () => {
   return { ...actual, DATA_DIR: '/tmp/nanoclaw-test-outbox-root' };
 });
 
+import { AnchoredDir } from './anchored-dir.js';
+import { ATTACHMENT_LIMITS } from './attachment-budget.js';
+
+vi.mock('./attachment-budget.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./attachment-budget.js')>()),
+  ATTACHMENT_LIMITS: { count: 8, fileBytes: 64, totalBytes: 80 },
+}));
+
 import { OUTBOX_FILE_MAX_BYTES, clearOutbox, readOutboxFiles, sessionDir } from './session-manager.js';
 
 const TEST_DIR = '/tmp/nanoclaw-test-outbox-root';
@@ -42,6 +50,26 @@ afterEach(() => {
 });
 
 describe('outbox file size limit', () => {
+  it('bounds declarations, validates and deduplicates before reading with the remaining budget', () => {
+    const dir = path.join(outboxRoot(), 'budget');
+    fs.mkdirSync(dir);
+    for (const [name, size] of Object.entries({ a: 64, b: 17, c: 16, d: 1 })) {
+      fs.writeFileSync(path.join(dir, name), Buffer.alloc(size));
+    }
+    const read = vi.spyOn(AnchoredDir.prototype, 'readFile');
+    const files = readOutboxFiles(AG, SESS, 'budget', ['a', 'a', '../bad', '', 'é'.repeat(128), 'b', 'c', 'd']);
+    expect(files?.map((file) => file.filename)).toEqual(['a', 'c']);
+    expect(read.mock.calls).toEqual([
+      ['a', { maxBytes: 64 }],
+      ['b', { maxBytes: 16 }],
+      ['c', { maxBytes: 16 }],
+    ]);
+    read.mockClear();
+    const names = Array.from({ length: ATTACHMENT_LIMITS.count }, (_, i) => String(i));
+    expect(readOutboxFiles(AG, SESS, 'budget', [...names, 'd'])).toBeUndefined();
+    expect(read).toHaveBeenCalledTimes(ATTACHMENT_LIMITS.count);
+  });
+
   it('delivers files up to the limit and skips one over it without reading it', () => {
     const msgDir = path.join(outboxRoot(), 'msg-big');
     fs.mkdirSync(msgDir);

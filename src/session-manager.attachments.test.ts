@@ -33,6 +33,7 @@ import { initSessionFolder, sessionDir, writeSessionMessage, withMailboxSession 
 import type { Session } from './types.js';
 import { log } from './log.js';
 
+import { ATTACHMENT_LIMITS } from './attachment-budget.js';
 import { transcribeAudio } from './media/transcription.js';
 import { processVideo } from './media/video.js';
 import { setPlatformCredentialReader, _resetPlatformCredentialReaderForTests } from './engine/platform-credentials.js';
@@ -129,6 +130,37 @@ function attachmentMessage(id: string, names: string[]) {
     }),
   };
 }
+
+describe('inbound attachment budget', () => {
+  it('drops excess data before media processing but still saves later files that fit', async () => {
+    const original = { ...ATTACHMENT_LIMITS };
+    Object.assign(ATTACHMENT_LIMITS, { count: 4, fileBytes: 4, totalBytes: 6 });
+    try {
+      const msg = attachmentMessage('budget', []);
+      msg.content = JSON.stringify({
+        text: 'keep',
+        attachments: [
+          { name: 'large', type: 'voice', size: 1, data: 'YWJjZGU=' },
+          { name: 'first', data: 'YWJjZA==' },
+          { name: 'extra', type: 'video', data: 'YWJj' },
+          { name: 'last', data: 'YWI=' },
+          { name: 'overflow', type: 'voice', data: 'YQ==' },
+        ],
+      });
+      const saved = JSON.parse(await writeSessionMessage(AG, SESS, msg));
+      expect(saved.text).toBe('keep');
+      expect(saved.attachments).toHaveLength(4);
+      for (const att of saved.attachments) expect(att).not.toHaveProperty('data');
+      expect(transcribeAudio).not.toHaveBeenCalled();
+      expect(processVideo).not.toHaveBeenCalled();
+      const dir = path.join(sessionDir(AG, SESS), 'inbox', 'budget');
+      expect(fs.readdirSync(dir).sort()).toEqual(['first', 'last']);
+      expect(fs.readFileSync(path.join(dir, 'last'), 'utf8')).toBe('ab');
+    } finally {
+      Object.assign(ATTACHMENT_LIMITS, original);
+    }
+  });
+});
 
 describe('extractAttachmentFiles — inbox dir swapped after the checks', () => {
   it('writes a single attachment into the directory it checked', async () => {

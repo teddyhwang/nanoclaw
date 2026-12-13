@@ -7,6 +7,7 @@ import fs from 'fs';
 import path from 'path';
 
 import { AnchoredDir, AnchoredFileTooLargeError } from './anchored-dir.js';
+import { ATTACHMENT_LIMITS, limitInboundAttachments } from './attachment-budget.js';
 import { deriveAttachmentName } from './attachment-naming.js';
 import { inboxFolderName, isSafeAttachmentName } from './attachment-safety.js';
 import type { OutboundFile } from './channels/adapter.js';
@@ -607,20 +608,22 @@ async function extractAttachmentFiles(
     return contentStr;
   }
 
-  const attachments = parsed.attachments as Array<Record<string, unknown>> | undefined;
+  const attachments = parsed?.attachments as Array<Record<string, unknown>> | undefined;
   if (!Array.isArray(attachments)) return contentStr;
+
+  let changed = limitInboundAttachments(attachments);
+  if (changed) log.warn('Inbound attachments limited or invalid', { messageId });
 
   const folder = inboxFolderName(messageId);
   if (folder === null) {
     log.warn('Rejecting unsafe inbound message id', { messageId });
-    return contentStr;
+    return changed ? JSON.stringify(parsed) : contentStr;
   }
 
   // Opened lazily on the first attachment that actually carries bytes, so a
   // message whose attachments have no inline `data` never creates an inbox dir.
   let inbox: AnchoredDir | null | undefined;
 
-  let changed = false;
   const syntheticFrames: Array<Record<string, unknown>> = [];
   // Names already claimed by this message. Two attachments can share a name:
   // unnamed ones get a millisecond-timestamp name (a Telegram album's photos
@@ -712,6 +715,7 @@ async function extractAttachmentFiles(
             att.summary = result.summary;
             att.videoMarker = formatVideoMarker(result.transcript, result.summary, result.transcriptStatus);
             for (const frame of result.frames) {
+              if (attachments.length + syntheticFrames.length >= ATTACHMENT_LIMITS.count) break;
               syntheticFrames.push({
                 type: 'image',
                 name: frame.filename,
@@ -904,7 +908,7 @@ export function writeOutboundDirect(
  * servers); a larger file could not be delivered anyway, so it is skipped
  * with a warning instead of being read.
  */
-export const OUTBOX_FILE_MAX_BYTES = 100 * 1024 * 1024;
+export const OUTBOX_FILE_MAX_BYTES = ATTACHMENT_LIMITS.fileBytes;
 
 /**
  * Load outbox attachments for a delivered message.
@@ -928,6 +932,15 @@ export function readOutboxFiles(
     return undefined;
   }
 
+  if (!Array.isArray(filenames)) return undefined;
+  // Bound declarations, not just successful reads: missing files and repeats
+  // must not turn a single message into unbounded work.
+  const names = new Set<string>();
+  for (const name of filenames.slice(0, ATTACHMENT_LIMITS.count)) {
+    if (isSafeAttachmentName(name) && Buffer.byteLength(name) <= 255) names.add(name);
+  }
+  if (!names.size) return undefined;
+
   // The container owns `outbox` and everything below it: read only through
   // descriptors, refusing symlinks at every level.
   let outbox: AnchoredDir | null;
@@ -940,14 +953,15 @@ export function readOutboxFiles(
   if (!outbox) return undefined;
 
   const files: OutboundFile[] = [];
+  let remaining = ATTACHMENT_LIMITS.totalBytes;
   try {
-    for (const filename of filenames) {
-      if (!isSafeAttachmentName(filename)) {
-        log.warn('Refused unsafe outbox filename, would escape outbox', { messageId, filename });
-        continue;
-      }
+    for (const filename of names) {
+      if (!remaining) break;
       try {
-        files.push({ filename, data: outbox.readFile(filename, { maxBytes: OUTBOX_FILE_MAX_BYTES }) });
+        const maxBytes = Math.min(OUTBOX_FILE_MAX_BYTES, remaining);
+        const data = outbox.readFile(filename, { maxBytes });
+        remaining -= data.length;
+        files.push({ filename, data });
       } catch (err) {
         if (err instanceof AnchoredFileTooLargeError) {
           log.warn('Outbox file over the size limit, not delivered', {
