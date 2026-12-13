@@ -279,21 +279,33 @@ async function fanEcho(input: EchoFanInput): Promise<number> {
   return written;
 }
 
-// ── In-flight tracking ──
-//
-// Callers fire fans unawaited (after the wake / between deliveries). Track
-// them so tests and a graceful shutdown can wait for the tail.
-
+// One host-wide FIFO for both hooks and all adapter instances. Admit lazy
+// jobs before any lookup; only the optional echo is ever queued or dropped.
+// Each active fan can open up to ECHO_CONCURRENCY mailboxes concurrently.
+const ACTIVE_FAN_LIMIT = 2;
+const FAN_QUEUE_LIMIT = 32;
 const inFlight = new Set<Promise<number>>();
+const waiting: Array<() => void> = [];
 
-function track(fan: Promise<number>): Promise<number> {
-  inFlight.add(fan);
-  const done = () => inFlight.delete(fan);
-  fan.then(done, done);
-  return fan;
+function scheduleFan(run: () => Promise<number>): Promise<number> {
+  if (waiting.length >= FAN_QUEUE_LIMIT) return Promise.resolve(0);
+  return new Promise((resolve) => {
+    const start = () => {
+      const fan = Promise.resolve().then(run);
+      inFlight.add(fan);
+      const finish = (written: number) => {
+        inFlight.delete(fan);
+        waiting.shift()?.();
+        resolve(written);
+      };
+      fan.then(finish, () => finish(0));
+    };
+    if (inFlight.size < ACTIVE_FAN_LIMIT) start();
+    else waiting.push(start);
+  });
 }
 
-/** Resolve once every fan currently in flight has settled. */
+/** Each completion starts its FIFO successor before we recheck the active set. */
 export async function settleEchoFans(): Promise<void> {
   while (inFlight.size > 0) await Promise.allSettled([...inFlight]);
 }
@@ -317,7 +329,7 @@ export function fanInboundMessage(args: {
   content: string;
   timestamp: string;
 }): Promise<number> {
-  return track(fanInbound(args));
+  return scheduleFan(() => fanInbound(args));
 }
 
 async function fanInbound(args: Parameters<typeof fanInboundMessage>[0]): Promise<number> {
@@ -373,7 +385,7 @@ export function fanOutboundMessage(
   session: Session,
   agentGroup: AgentGroup,
 ): Promise<number> {
-  return track(fanOutbound(msg, session, agentGroup));
+  return scheduleFan(() => fanOutbound(msg, session, agentGroup));
 }
 
 async function fanOutbound(

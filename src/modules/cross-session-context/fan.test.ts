@@ -14,6 +14,8 @@ vi.mock('../../config.js', async () => {
 });
 
 import { closeDb, createAgentGroup, initTestDb, runMigrations } from '../../db/index.js';
+import * as messagingGroups from '../../db/messaging-groups.js';
+import * as sessions from '../../db/sessions.js';
 import { createMessagingGroup } from '../../db/messaging-groups.js';
 import { createSession, getSession, updateSession } from '../../db/sessions.js';
 import { createDestination } from '../agent-to-agent/db/agent-destinations.js';
@@ -119,7 +121,7 @@ function chatContent(text: string): string {
   return JSON.stringify({ text, sender: 'Alex', senderId: 'slack:U1' });
 }
 
-beforeEach(async () => {
+async function setupFanFixtures(): Promise<void> {
   if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
   fs.mkdirSync(TEST_DIR, { recursive: true });
   const db = await initTestDb();
@@ -136,13 +138,74 @@ beforeEach(async () => {
   await addSession(session('s-dm-closed', AG, 'mg-dm', 'closed-thread', 'closed'));
   await addSession(session('s-a2a', AG, null, null));
   await createSession(session('s-other-group', 'ag-2', 'mg-dm', null));
-});
+}
 
-afterEach(async () => {
+async function teardownFanFixtures(): Promise<void> {
   await settleEchoFans();
   registerReconcileEnqueue(null);
   await closeDb();
   if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
+}
+
+describe('ambient fan admission', () => {
+  it('shares a bounded FIFO across instances and hooks, dropping only excess echoes before lookup', async () => {
+    const starts: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.spyOn(sessions, 'findSessionForAgent').mockResolvedValue(undefined);
+    vi.spyOn(sessions, 'getRecentConversationSessions').mockImplementation(async (_, id) => {
+      starts.push(id);
+      await gate;
+      return [];
+    });
+    const origin = vi.spyOn(messagingGroups, 'getMessagingGroup').mockImplementation(async (id) => {
+      starts.push(id);
+      return undefined;
+    });
+    vi.spyOn(messagingGroups, 'getMessagingGroupForOwnDestination').mockResolvedValue(undefined);
+    vi.spyOn(messagingGroups, 'getMessagingGroupByPlatform').mockResolvedValue(undefined);
+    const enqueue = vi.fn();
+    registerReconcileEnqueue(enqueue);
+    const inbound = (id: string) =>
+      fanInboundMessage({
+        session: session(`source-${id}`, AG, id, null),
+        mg: { ...DM_MG, id, instance: id },
+        messageId: id,
+        kind: 'chat',
+        channelType: 'slack',
+        content: chatContent('synthetic'),
+        timestamp: NOW,
+      });
+    const outbound = (id: string) =>
+      fanOutboundMessage(
+        { id, kind: 'chat', channel_type: 'slack', platform_id: 'D456', content: chatContent('synthetic') },
+        session(`source-${id}`, AG, id, null),
+        { id: AG, name: 'Pixel', folder: 'pixel', agent_provider: null, created_at: NOW },
+      );
+    try {
+      const ids = Array.from({ length: 34 }, (_, i) => `event-${i}`);
+      const accepted = ids.map((id, i) => (i === 2 ? outbound(id) : inbound(id)));
+      const drained = settleEchoFans();
+      expect(await outbound('overflow-out')).toBe(0);
+      expect(await inbound('overflow-in')).toBe(0);
+      expect(starts).toEqual(ids.slice(0, 2));
+      expect(origin).not.toHaveBeenCalled();
+      release();
+      await drained;
+      expect(starts).toEqual(ids);
+      expect(await Promise.all(accepted)).toEqual(ids.map(() => 0));
+      await inbound('after-drain');
+      expect(starts.at(-1)).toBe('after-drain');
+      expect(enqueue).not.toHaveBeenCalled();
+    } finally {
+      release();
+      await settleEchoFans();
+      registerReconcileEnqueue(null);
+      vi.restoreAllMocks();
+    }
+  });
 });
 
 describe('selectEchoTargets (same-conversation audience rule)', () => {
@@ -222,6 +285,9 @@ describe('selectHotSessions (bounded audience)', () => {
 });
 
 describe('fanInboundMessage', () => {
+  beforeEach(setupFanFixtures);
+  afterEach(teardownFanFixtures);
+
   it('fans a DM trigger into same-mg sibling threads ONLY — never rooms, other DMs, or task sessions', async () => {
     const written = await fanInboundMessage({
       session: SRC_DM,
@@ -455,6 +521,9 @@ describe('fanInboundMessage', () => {
 });
 
 describe('fanOutboundMessage', () => {
+  beforeEach(setupFanFixtures);
+  afterEach(teardownFanFixtures);
+
   const agentGroup = { id: AG, name: 'Pixel', folder: 'pixel', agent_provider: null, created_at: NOW };
 
   it('fans a delivered DM reply into same-mg sibling threads ONLY, with the agent as sender', async () => {
