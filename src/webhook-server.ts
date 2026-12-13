@@ -45,14 +45,42 @@ export function getWebhookStatus(): { id: string; host: string; port: number; pa
   };
 }
 
-/** Convert Node.js IncomingMessage to a Web API Request. */
-async function toWebRequest(req: http.IncomingMessage): Promise<Request> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of req) {
-    chunks.push(chunk as Buffer);
-  }
-  const body = Buffer.concat(chunks);
+export const MAX_WEBHOOK_BODY_BYTES = 4 * 1024 * 1024;
 
+/** Return null on overflow, leaving the socket open long enough to send 413. */
+async function readBody(req: http.IncomingMessage): Promise<Buffer<ArrayBuffer> | null> {
+  if (Number(req.headers['content-length']) > MAX_WEBHOOK_BODY_BYTES) return null;
+
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    size += chunk.length;
+    if (size > MAX_WEBHOOK_BODY_BYTES) return null;
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks, size);
+}
+
+/** Raw handlers still receive a readable IncomingMessage with the original bytes. */
+function replayRequest(req: http.IncomingMessage, body: Buffer): http.IncomingMessage {
+  const replay = new http.IncomingMessage(req.socket);
+  replay.method = req.method;
+  replay.url = req.url;
+  replay.httpVersion = req.httpVersion;
+  replay.httpVersionMajor = req.httpVersionMajor;
+  replay.httpVersionMinor = req.httpVersionMinor;
+  replay.rawHeaders = req.rawHeaders;
+  replay.headers = req.headers;
+  replay.rawTrailers = req.rawTrailers;
+  replay.trailers = req.trailers;
+  replay.complete = true;
+  replay.push(body);
+  replay.push(null);
+  return replay;
+}
+
+/** Convert Node.js IncomingMessage to a Web API Request. */
+function toWebRequest(req: http.IncomingMessage, body: Buffer<ArrayBuffer>): Request {
   const host = req.headers.host || 'localhost';
   const url = `http://${host}${req.url}`;
 
@@ -145,21 +173,27 @@ function ensureServer(): void {
       const adapterName = match[1];
 
       try {
-        // Raw routes take priority — the handler writes the response itself.
-        const rawHandler = rawRoutes.get(adapterName);
-        if (rawHandler) {
-          await rawHandler(req, res);
-          return;
-        }
-
-        const entry = routes.get(adapterName);
+        // Raw routes take priority over Chat SDK adapters.
+        const entry = rawRoutes.get(adapterName) ?? routes.get(adapterName);
         if (!entry) {
           res.writeHead(404, { 'Content-Type': 'text/plain' });
           res.end('Not found');
           return;
         }
 
-        const webReq = await toWebRequest(req);
+        const body = await readBody(req);
+        if (body === null) {
+          res.writeHead(413, { 'Content-Type': 'text/plain', Connection: 'close' });
+          res.end('Payload Too Large', () => req.socket.destroy());
+          return;
+        }
+
+        if (typeof entry === 'function') {
+          await entry(replayRequest(req, body), res);
+          return;
+        }
+
+        const webReq = toWebRequest(req, body);
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const webhooks = entry.chat.webhooks as Record<string, (r: Request, opts?: any) => Promise<Response>>;
         const handler = webhooks[entry.adapterName];

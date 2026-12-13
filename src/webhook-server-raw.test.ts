@@ -13,12 +13,19 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { Chat } from 'chat';
 
 import { allocateFreePort } from './test-utils/free-port.js';
-import { registerWebhookAdapter, registerWebhookHandler, stopWebhookServer } from './webhook-server.js';
+import {
+  MAX_WEBHOOK_BODY_BYTES,
+  registerWebhookAdapter,
+  registerWebhookHandler,
+  stopWebhookServer,
+} from './webhook-server.js';
 
 let PORT: number;
 
 beforeAll(async () => {
-  PORT = await allocateFreePort();
+  PORT = await allocateFreePort('127.0.0.1');
+  process.env.WEBHOOK_PORT = String(PORT);
+  process.env.WEBHOOK_HOST = '127.0.0.1';
 });
 
 async function post(path: string, body = '{}'): Promise<globalThis.Response> {
@@ -40,8 +47,6 @@ afterAll(async () => {
 
 describe('webhook server raw routes', () => {
   it('dispatches a registered raw route to its handler', async () => {
-    process.env.WEBHOOK_PORT = String(PORT);
-    process.env.WEBHOOK_HOST = '127.0.0.1';
     const methods: string[] = [];
     registerWebhookHandler('ping', (req, res) => {
       methods.push(req.method || '');
@@ -53,6 +58,43 @@ describe('webhook server raw routes', () => {
     expect(res.status).toBe(200);
     expect(await res.text()).toBe('pong');
     expect(methods).toEqual(['POST']);
+  });
+
+  it('preserves raw bytes, URL and content type for a Node stream handler', async () => {
+    const chunks: Buffer[] = [];
+    registerWebhookHandler('binary', (req, res) => {
+      req.on('data', (chunk) => chunks.push(chunk));
+      req.on('end', () => {
+        res.end(`${req.url} ${req.headers['content-type']}`);
+      });
+    });
+    const bytes = Buffer.from([0, 255, 13, 10, 128]);
+    const res = await fetch(`http://127.0.0.1:${PORT}/webhook/binary?q=1`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: bytes,
+    });
+    expect(await res.text()).toBe('/webhook/binary?q=1 application/octet-stream');
+    expect(Buffer.concat(chunks)).toEqual(bytes);
+  });
+
+  it('rejects chunked overflow before calling a raw handler', async () => {
+    const handler = vi.fn((_req, res) => {
+      res.end('unexpected');
+    });
+    registerWebhookHandler('bounded', handler);
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(MAX_WEBHOOK_BODY_BYTES));
+        controller.enqueue(new Uint8Array(1));
+        controller.close();
+      },
+    });
+    const init = { method: 'POST', body, duplex: 'half' };
+    const res = await fetch(`http://127.0.0.1:${PORT}/webhook/bounded`, init);
+    expect(res.status).toBe(413);
+    expect(await res.text()).toBe('Payload Too Large');
+    expect(handler).not.toHaveBeenCalled();
   });
 
   it('returns the same plain 404 for every unknown path', async () => {
