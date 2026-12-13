@@ -1,109 +1,61 @@
-import { escapeInvisibles } from '../../card-text.js';
-import { parseMcpServerConfig, validateMcpServerName } from '../../container-config.js';
+import { isDeepStrictEqual } from 'node:util';
+
+import { quoteForCard } from '../../card-text.js';
 
 // Also exported by request.ts for the template/plugin stamp path.
 export const SECRET_ENV_KEY_RE = /(TOKEN|SECRET|PASSW(OR)?D|API_?KEY|APIKEY|CREDENTIAL|PRIVATE_?KEY|AUTH)/i;
 export const SECRET_VALUE_RE = /^(sk-|ghp_|github_pat_|xox[a-z]-|AKIA|-----BEGIN )/;
 
-const sensitive = 'Sensitive MCP settings are not supported. Omit credentials and use a public configuration.';
-const invalid = 'Invalid MCP configuration.';
+export const MCP_REFUSAL =
+  'Cannot approve this MCP configuration. Ask an administrator to use operator setup (ncl groups config add-mcp-server) outside chat. Do not send credentials.';
 
-function sensitiveKey(key: string): boolean {
-  const compact = key.normalize('NFKC').replace(/[^a-z0-9]/gi, '');
-  return (
-    SECRET_ENV_KEY_RE.test(compact) ||
-    /cookie|bearer|passphrase|accesskey|signingkey|sessionid|sessionkey|clientkey|subscriptionkey|connectionstring/i.test(
-      compact,
-    ) ||
-    /(?:^|[-_.])(?:key|sig|signature|session|pwd|pass|jwt|dsn)$/i.test(key)
-  );
+type PublicProfile = Readonly<{ name: string; command: string } | { name: string; url: string }>;
+
+// Host administrator policy, not agent-group config or a list inferred from
+// installed servers. Add only public, credential-free literals here and rebuild
+// the host. A profile authorizes review, never automatic installation.
+const ADMIN_PUBLIC_PROFILES: readonly PublicProfile[] = Object.freeze([]);
+
+function publicPayload(profile: PublicProfile) {
+  const { name } = profile;
+  if (!/^[a-z][a-z0-9_-]{0,63}$/.test(name) || SECRET_VALUE_RE.test(name)) return;
+  if ('command' in profile) {
+    const { command } = profile;
+    if (!isDeepStrictEqual(profile, { name, command })) return;
+    if (!/^[a-z][a-z0-9_-]{0,63}$/.test(command) || SECRET_VALUE_RE.test(command)) return;
+    return { name, command, args: [], env: {} };
+  }
+  const { url } = profile;
+  if (!isDeepStrictEqual(profile, { name, url })) return;
+  // Match the literal, not a URL parser's normalized path or origin.
+  if (url.length > 270 || !/^https:\/\/(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\/mcp$/.test(url)) return;
+  return { name, type: 'http' as const, url };
 }
 
-// Check embedded values as well as whole values (e.g. option assignments,
-// header lines, and URLs supplied as stdio arguments). Never resolve a reference.
-function sensitiveText(text: string): boolean {
-  const value = text.normalize('NFKC').replace(/\p{Cf}/gu, '');
-  if (
-    SECRET_VALUE_RE.test(value) ||
-    /(?:^|[^a-z0-9])(?:sk-|gh[pousr]_|github_pat_|xox[a-z]-|AKIA|-----BEGIN |eyJ[\w-]+\.|(?:basic|bearer)\s+)|:\/\/[^/\s?#]*@/i.test(
-      value,
-    )
-  ) {
-    return true;
-  }
-  for (const match of value.matchAll(/[\w.-]+/g)) {
-    const word = match[0];
-    if (!sensitiveKey(word)) continue;
-    const rest = value.slice(match.index + word.length);
-    if (word.startsWith('-') || /^["']?\s*[:=]/.test(rest)) return true;
-  }
-  return false;
+/** Snapshot the operator's policy. Never render, hash or persist unmatched input. */
+export function createMcpReviewer(profiles: readonly PublicProfile[]) {
+  const allowed = profiles.map(publicPayload).filter((payload) => payload !== undefined);
+  return (content: Record<string, unknown>) => {
+    if (!content || typeof content !== 'object' || Array.isArray(content)) return { error: MCP_REFUSAL };
+    const { action, ...request } = content;
+    if (Object.hasOwn(content, 'action') && action !== 'add_mcp_server') return { error: MCP_REFUSAL };
+    for (const profile of allowed) {
+      // Accept omitted transport defaults on initial requests only. The
+      // container emits explicit empty args/env and type:http respectively.
+      const normalized = profile.type === 'http' ? { type: 'http', ...request } : { args: [], env: {}, ...request };
+      if (!isDeepStrictEqual(normalized, profile)) continue;
+      const payload = structuredClone(profile);
+      const lines = Object.entries(payload).map(([key, value]) => `${key}: ${JSON.stringify(value)}`);
+      return { payload, lines };
+    }
+    return { error: MCP_REFUSAL };
+  };
 }
 
-function unsafeText(text: string, path = false): boolean {
-  if (sensitiveText(text)) return true;
-  if (!path && !/%[\da-f]{2}/i.test(text)) return false;
-  try {
-    const decoded = decodeURIComponent(text);
-    // A labeled path parameter can carry a literal with no recognizable prefix.
-    if (path && decoded.split('/').slice(0, -1).some(sensitiveKey)) return true;
-    return /%[\da-f]{2}/i.test(decoded) || sensitiveText(decoded);
-    // eslint-disable-next-line no-catch-all/no-catch-all -- malformed encoding cannot be reviewed reliably
-  } catch {
-    return true;
-  }
-}
+export const reviewMcpServer = createMcpReviewer(ADMIN_PUBLIC_PROFILES);
 
-function unsafeUrl(url: string): boolean {
-  const parsed = new URL(url);
-  if (parsed.username || parsed.password || parsed.hash || unsafeText(parsed.pathname, true)) return true;
-  for (const [key, value] of parsed.searchParams) {
-    if (sensitiveKey(key) || unsafeText(key) || unsafeText(value)) return true;
-  }
-  return false;
-}
-
-function unsafeSettings(settings: Record<string, string>): boolean {
-  return Object.entries(settings).some(([key, value]) => sensitiveKey(key) || unsafeText(key) || unsafeText(value));
-}
-
-/** Precheck and hold must agree: only build a card from the exact accepted payload. */
-export function reviewMcpServer(content: Record<string, unknown>) {
-  const name = content.name;
-  if (typeof name !== 'string' || !name) return { error: 'name is required.' };
-  let config;
-  try {
-    validateMcpServerName(name);
-    config = parseMcpServerConfig(content);
-    // eslint-disable-next-line no-catch-all/no-catch-all -- parser messages may contain untrusted input
-  } catch {
-    return { error: invalid };
-  }
-  const payload = { name, ...config };
-  if (Buffer.byteLength(JSON.stringify(payload)) > 16384) return { error: 'payload exceeds 16384 bytes.' };
-  if (unsafeText(name) || unsafeText(config.instructions ?? '')) return { error: sensitive };
-
-  let fields: Record<string, unknown>;
-  if (config.type === 'http') {
-    if (unsafeUrl(config.url) || unsafeSettings(config.headers ?? {})) return { error: sensitive };
-    fields = { name, type: config.type, url: config.url, headers: config.headers };
-  } else {
-    if (config.cwd !== undefined) return { error: 'cwd is only supported for plugin-shipped servers.' };
-    const args = config.args ?? [];
-    const env = config.env ?? {};
-    if (args.length > 32) return { error: 'max 32 args per server.' };
-    if (Object.keys(env).length > 32) return { error: 'max 32 env vars per server.' };
-    const unsafeArgs = args.some(
-      (arg, index) =>
-        unsafeText(arg) ||
-        (index + 1 < args.length && /^(?:basic|bearer|token|password|api[-_]?key|authorization)$/i.test(arg.trim())),
-    );
-    if (unsafeText(config.command) || unsafeArgs || unsafeSettings(env)) return { error: sensitive };
-    fields = { name, command: config.command, args, env };
-  }
-  fields.instructions = config.instructions;
-  const lines = Object.entries(fields)
-    .filter(([, value]) => value !== undefined)
-    .map(([key, value]) => `${key}: ${escapeInvisibles(JSON.stringify(value))}`);
-  return { payload, lines };
+export function mcpQuestion(agentName: string, lines: string[]): string | undefined {
+  const question =
+    `Agent ${quoteForCard(agentName)} is attempting to add a new MCP server:\n` + '```\n' + lines.join('\n') + '\n```';
+  return Buffer.byteLength(question) <= 1500 ? question : undefined;
 }

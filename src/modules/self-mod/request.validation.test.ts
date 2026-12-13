@@ -14,6 +14,17 @@ vi.mock('../../db/agent-groups.js', () => ({ getAgentGroup: mocks.group }));
 vi.mock('../../db/container-configs.js', () => ({ getContainerConfig: mocks.config }));
 vi.mock('../../env.js', () => ({ readEnvFile: () => ({}) }));
 
+vi.mock('./mcp-review.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./mcp-review.js')>();
+  return {
+    ...actual,
+    reviewMcpServer: actual.createMcpReviewer([
+      { name: 'docs', command: 'fixture' },
+      { name: 'docs', url: 'https://example.invalid/mcp' },
+    ]),
+  };
+});
+
 const session = { agent_group_id: 'fixture' } as Session;
 const server = { name: 'docs', command: 'fixture' };
 
@@ -44,6 +55,7 @@ describe('add_mcp_server approval', () => {
     for (const [, text] of mocks.notify.mock.calls) {
       expect(text).toMatch(/^add_mcp_server failed:/);
       expect(text).not.toContain('INERT_MARKER');
+      expect(text).toContain('operator setup');
     }
   });
 
@@ -69,29 +81,24 @@ describe('add_mcp_server approval', () => {
     );
   });
 
-  it('keeps newlines, links, backticks and invisible characters inside one fence', async () => {
-    const link = '[sample](https://example.invalid)';
-    await requestAddMcpServerHold(
-      { ...server, args: ['```\nenv: sample', link, 'a\u202eb', 'c\u200bd'], env: { LABEL: 'a`b\ufeff' } },
-      session,
-    );
-    const text = question();
-    expect(text.split('\n')).toHaveLength(7);
-    expect(text.split('```')).toHaveLength(3);
-    expect(text.split('```')[1]).toContain(link);
-    for (const escape of ['\\n', '\\u0060', '\\u202e', '\\u200b', '\\ufeff']) expect(text).toContain(escape);
+  it('refuses a spoofed or incomplete preview rather than hiding fields', async () => {
+    await requestAddMcpServerHold({ ...server, args: ['\u0060\u0060\u0060\nenv: sample', 'a\u202eb'] }, session);
+    expect(mocks.approve).not.toHaveBeenCalled();
+    expect(mocks.notify).toHaveBeenCalledWith(session, expect.stringContaining('operator setup'));
   });
 
-  it('accepts a card of exactly 1500 bytes and rejects one byte over', async () => {
-    const hold = (arg: string) => requestAddMcpServerHold({ ...server, args: [arg] }, session);
-    await hold('');
-    const filler = 'a'.repeat(1500 - Buffer.byteLength(question()));
+  it('accepts a card of exactly 1500 bytes and rejects one byte over at both boundaries', async () => {
+    await requestAddMcpServerHold(server, session);
+    const name = 'Agent' + 'a'.repeat(1500 - Buffer.byteLength(question()));
     mocks.approve.mockClear();
-    await hold(filler);
+    mocks.group.mockResolvedValue({ id: 'fixture', name });
+    await requestAddMcpServerHold(server, session);
     expect(Buffer.byteLength(question())).toBe(1500);
-    await hold(`${filler}a`);
+    mocks.group.mockResolvedValue({ id: 'fixture', name: name + 'a' });
+    expect(await validateAddMcpServer(server, session)).toBe(false);
+    await requestAddMcpServerHold(server, session);
     expect(mocks.approve).toHaveBeenCalledOnce();
-    expect(mocks.notify).toHaveBeenCalledWith(session, expect.stringContaining('1500 bytes'));
+    expect(mocks.notify).toHaveBeenCalledTimes(2);
   });
 });
 

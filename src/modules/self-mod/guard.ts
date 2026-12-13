@@ -2,8 +2,7 @@
  * Self-mod guard adapter — the module's catalog entries, composed at the
  * module edge (imported by ./index.ts).
  *
- * The decision is today's behavior verbatim: from the container
- * path, self-modification is held unconditionally for the agent group's
+ * From the container path, eligible self-modification is held for the agent group's
  * admin chain. (The equivalent host-side mutations — `ncl groups config
  * add-package` etc. — are separate catalog actions derived from the command
  * registry.)
@@ -15,10 +14,16 @@
  * cannot happen. And because decide re-runs on every consult and a grant
  * satisfies a hold but NEVER a deny, an approval issued while the install
  * ran on Docker cannot execute after a switch to a driver without
- * imageBuild. add_mcp_server needs no rebuild and carries no gate.
+ * imageBuild. add_mcp_server instead requires a public profile and exact preview.
  */
+import { isDeepStrictEqual } from 'node:util';
+
+import { getAgentGroup } from '../../db/agent-groups.js';
+import { getPendingApproval } from '../../db/sessions.js';
+import { DELIVERY_MESSAGE_ID_KEY } from '../../delivery-guard.js';
 import { getSessionDriver } from '../../drivers/index.js';
 import { DENY, HOLD, defineGuardedAction, type GuardInput } from '../../guard/index.js';
+import { MCP_REFUSAL, mcpQuestion, reviewMcpServer } from './mcp-review.js';
 
 function selfModDecide(label: string) {
   return (input: GuardInput) => {
@@ -51,5 +56,43 @@ export const selfModInstallPackages = defineGuardedAction({
 export const selfModAddMcpServer = defineGuardedAction({
   action: 'self_mod.add_mcp_server',
   grantActionName: 'add_mcp_server',
-  decide: selfModDecide('add_mcp_server'),
+  async decide({ actor, payload, grant }) {
+    if (actor.kind !== 'agent') return DENY('add_mcp_server is a container-originated action.');
+    const review = reviewMcpServer(payload);
+    if (!review.payload) return DENY(MCP_REFUSAL);
+    if (grant) {
+      // The approval handler holds the pre-CAS snapshot. Require the live
+      // approved row, the complete preview, and the exact canonical payload.
+      if (!actor.sessionId || grant.session_id !== actor.sessionId || !isDeepStrictEqual(payload, review.payload)) {
+        return DENY(MCP_REFUSAL);
+      }
+      const live = await getPendingApproval(grant.approval_id);
+      if (
+        live?.status !== 'approved' ||
+        live.session_id !== actor.sessionId ||
+        live.action !== 'add_mcp_server' ||
+        grant.action !== live.action ||
+        live.payload !== grant.payload ||
+        live.question !== grant.question
+      ) {
+        return DENY(MCP_REFUSAL);
+      }
+      const group = await getAgentGroup(actor.agentGroupId);
+      if (!group || !live.question || live.question !== mcpQuestion(group.name, review.lines)) return DENY(MCP_REFUSAL);
+      // Only requestApproval's host-generated delivery context may be extra.
+      let messageId: unknown;
+      try {
+        messageId = JSON.parse(live.payload)?.[DELIVERY_MESSAGE_ID_KEY];
+      } catch (err) {
+        if (!(err instanceof SyntaxError)) throw err;
+        return DENY(MCP_REFUSAL);
+      }
+      const expected =
+        typeof messageId === 'string' && messageId
+          ? { ...review.payload, [DELIVERY_MESSAGE_ID_KEY]: messageId }
+          : review.payload;
+      if (live.payload !== JSON.stringify(expected)) return DENY(MCP_REFUSAL);
+    }
+    return HOLD('add_mcp_server requires admin approval');
+  },
 });

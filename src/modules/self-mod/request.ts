@@ -3,7 +3,7 @@
  *
  * Two actions the container can write into messages_out (via the self-mod
  * MCP tools): install_packages, add_mcp_server. The delivery registry wraps
- * each one with the guard (see ./guard.ts — unconditional hold from the
+ * each one with the guard (see ./guard.ts — eligible requests held from the
  * container path): validation here runs as the wrapper's precheck, and the
  * hold builders create the approval card when the guard holds. On approve,
  * the continuation re-enters the wrapped action and ./apply.ts runs.
@@ -19,7 +19,7 @@ import { getContainerConfig } from '../../db/container-configs.js';
 import { log } from '../../log.js';
 import type { Session } from '../../types.js';
 import { notifyAgent, requestApproval } from '../approvals/index.js';
-import { reviewMcpServer } from './mcp-review.js';
+import { MCP_REFUSAL, mcpQuestion, reviewMcpServer } from './mcp-review.js';
 
 export { SECRET_ENV_KEY_RE, SECRET_VALUE_RE } from './mcp-review.js';
 
@@ -77,8 +77,6 @@ export async function requestInstallPackagesHold(content: Record<string, unknown
   });
 }
 
-const MCP_APPROVAL_CARD_MAX_BYTES = 1500;
-
 async function prepareMcpRequest(content: Record<string, unknown>, session: Session) {
   const agentGroup = await getAgentGroup(session.agent_group_id);
   if (!agentGroup) {
@@ -106,7 +104,12 @@ async function prepareMcpRequest(content: Record<string, unknown>, session: Sess
     );
     return;
   }
-  return { agentGroup, ...review };
+  const question = mcpQuestion(agentGroup.name, review.lines);
+  if (!question) {
+    await notifyAgent(session, `add_mcp_server failed: ${MCP_REFUSAL}`);
+    return;
+  }
+  return { agentGroup, payload: review.payload, question };
 }
 
 export async function validateAddMcpServer(content: Record<string, unknown>, session: Session): Promise<boolean> {
@@ -116,25 +119,7 @@ export async function validateAddMcpServer(content: Record<string, unknown>, ses
 export async function requestAddMcpServerHold(content: Record<string, unknown>, session: Session): Promise<void> {
   const prepared = await prepareMcpRequest(content, session);
   if (!prepared) return;
-  const { agentGroup, payload, lines } = prepared;
-
-  // JSON-encode each field (exact boundaries, embedded newlines render as
-  // visible \n escapes), escape invisibles/backticks, and wrap the payload
-  // in a code fence — no payload content can add lines to the card, spoof
-  // another field, or break out of the fence.
-  const question =
-    `Agent ${quoteForCard(agentGroup.name)} is attempting to add a new MCP server:\n` +
-    '```\n' +
-    lines.join('\n') +
-    '\n' +
-    '```';
-  if (Buffer.byteLength(question, 'utf8') > MCP_APPROVAL_CARD_MAX_BYTES) {
-    await notifyAgent(
-      session,
-      `add_mcp_server failed: rendered approval card exceeds ${MCP_APPROVAL_CARD_MAX_BYTES} bytes — trim the MCP configuration.`,
-    );
-    return;
-  }
+  const { agentGroup, payload, question } = prepared;
   await requestApproval({
     session,
     agentName: agentGroup.name,

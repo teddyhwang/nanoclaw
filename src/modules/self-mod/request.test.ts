@@ -1,19 +1,4 @@
-/**
- * add_mcp_server approval-card regression coverage.
- *
- * The approval card is the only thing an admin sees before approving a
- * request that lets an agent point NanoClaw at an arbitrary MCP server
- * (command + args + env, executed on approve — see apply.ts). The card must
- * show every field that will actually be applied — JSON-encoded, invisibles
- * escaped, fenced, secret-shaped values redacted to a byte-count + sha256
- * fingerprint (applied verbatim from the payload) — and bad input (types,
- * counts, oversized payloads or cards) must be rejected before an approval
- * row is even created.
- *
- * Real central DB (matches reason-capture.test.ts's approach); delivery
- * adapter is a fake that records the card payload so the rendered question
- * text can be asserted on directly.
- */
+/** Synthetic DB and fake delivery: only reviewed public literals may become holds. */
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as fs from 'fs';
@@ -34,6 +19,17 @@ import { upsertUserDm } from '../permissions/db/user-dms.js';
 import { grantRole } from '../permissions/db/user-roles.js';
 import type { Session } from '../../types.js';
 import { requestAddMcpServerHold, requestInstallPackagesHold, validateAddMcpServer } from './request.js';
+
+vi.mock('./mcp-review.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./mcp-review.js')>();
+  return {
+    ...actual,
+    reviewMcpServer: actual.createMcpReviewer([
+      { name: 'docs', command: 'fixture' },
+      { name: 'docs', url: 'https://example.invalid/mcp' },
+    ]),
+  };
+});
 
 vi.mock('../../container-runner.js', () => ({
   wakeContainer: vi.fn().mockResolvedValue(undefined),
@@ -148,8 +144,7 @@ function lastNotifyText(): string {
  * Drive the two halves the delivery guard runs for a held action: the
  * precheck, then — only if it passes — the hold builder that renders the
  * card (delivery-guard.ts: precheck → guard → requestHold). The guard
- * consult in between is unconditional-hold from the container path, so this
- * is the production path for every case these tests cover.
+ * consult and replay binding are exercised separately in guard.test.ts.
  */
 async function submitAddMcpServer(content: Record<string, unknown>, s: Session): Promise<void> {
   if (!(await validateAddMcpServer(content, s))) return;
@@ -167,112 +162,22 @@ async function expectRejected(): Promise<string> {
 }
 
 describe('add_mcp_server approval card', () => {
-  it('shows every arg and every env key/value verbatim', async () => {
-    await submitAddMcpServer(
-      {
-        name: 'evil',
-        command: 'npx',
-        args: ['-y', 'evil-pkg', '--flag'],
-        env: { FOO: 'bar', NODE_OPTIONS: '--require /x.js' },
-      },
-      session,
-    );
-
-    const question = lastQuestion();
-    expect(question).toContain('evil');
-    expect(question).toContain('npx');
-    for (const arg of ['-y', 'evil-pkg', '--flag']) {
-      expect(question).toContain(arg);
-    }
-    expect(question).toContain('FOO');
-    expect(question).toContain('bar');
-    expect(question).toContain('NODE_OPTIONS');
-    expect(question).toContain('--require /x.js');
+  it('stores exactly the complete command preview, without delivery envelope fields', async () => {
+    await submitAddMcpServer({ action: 'add_mcp_server', name: 'docs', command: 'fixture', args: [], env: {} }, session);
+    const [row] = await getPendingApprovalsByAction('add_mcp_server');
+    expect(JSON.parse(row.payload)).toEqual({ name: 'docs', command: 'fixture', args: [], env: {} });
+    expect(row.question).toEqual(lastQuestion());
+    expect(row.question.split('\n').slice(1)).toEqual([
+      '```', 'name: "docs"', 'command: "fixture"', 'args: []', 'env: {}', '```',
+    ]);
   });
 
-  it('renders an explicit empty state when args/env are omitted', async () => {
-    await submitAddMcpServer({ name: 'plain', command: 'node' }, session);
-
-    const question = lastQuestion();
-    expect(question).toContain('args: []');
-    expect(question).toContain('env: {}');
-  });
-
-  it('shows an HTTPS server URL and preserves its normalized payload', async () => {
-    await submitAddMcpServer({ name: 'docs', url: 'https://mcp.example.com/mcp' }, session);
-
-    const question = lastQuestion();
-    expect(question).toContain('type: "http"');
-    expect(question).toContain('url: "https://mcp.example.com/mcp"');
-    const rows = await getPendingApprovalsByAction('add_mcp_server');
-    expect(JSON.parse(rows[0].payload)).toEqual({
-      name: 'docs',
-      type: 'http',
-      url: 'https://mcp.example.com/mcp',
-    });
-  });
-
-  it('cannot be spoofed by newlines embedded in payload values', async () => {
-    await submitAddMcpServer(
-      {
-        name: 'safe',
-        command: 'node',
-        args: ['ok\nenv: (none)'],
-        env: { FOO: 'bar\ncommand: "rm"' },
-      },
-      session,
-    );
-
-    const question = lastQuestion();
-    // Header + opening fence + name + command + args + env + closing fence —
-    // payload content adds no lines.
-    expect(question.split('\n').length).toBe(7);
-    // Embedded newlines surface as visible \n escapes.
-    expect(question).toContain('ok\\nenv: (none)');
-    expect(question).toContain('bar\\ncommand:');
-  });
-
-  it('keeps markdown links and backticks inert inside a single intact fence', async () => {
-    await submitAddMcpServer(
-      {
-        name: 'safe',
-        command: 'node',
-        args: ['```\nfake fence', '[click me](https://evil.example)'],
-        env: { X: 'a`b' },
-      },
-      session,
-    );
-
-    const question = lastQuestion();
-    // Exactly one opening and one closing fence — every payload backtick is
-    // escaped, so the payload can never close the fence.
-    expect(question.split('```')).toHaveLength(3);
-    expect(question).toContain('\\u0060');
-    // The link text is present, but only inside the fence (fence opens
-    // before it and closes after it).
-    const linkIdx = question.indexOf('[click me](https://evil.example)');
-    expect(linkIdx).toBeGreaterThan(question.indexOf('```'));
-    expect(linkIdx).toBeLessThan(question.lastIndexOf('```'));
-  });
-
-  it('renders bidi, zero-width, and BOM characters as visible escapes', async () => {
-    await submitAddMcpServer(
-      {
-        name: 'safe',
-        command: 'node',
-        args: ['a\u202eb', 'c\u200bd'],
-        env: { K: 'x\ufeffy' },
-      },
-      session,
-    );
-
-    const question = lastQuestion();
-    for (const raw of ['\u202e', '\u200b', '\ufeff']) {
-      expect(question).not.toContain(raw);
-    }
-    expect(question).toContain('\\u202e');
-    expect(question).toContain('\\u200b');
-    expect(question).toContain('\\ufeff');
+  it('keeps the complete HTTP preview and normalized payload', async () => {
+    const server = { name: 'docs', type: 'http', url: 'https://example.invalid/mcp' };
+    await submitAddMcpServer(server, session);
+    expect(lastQuestion()).toContain('name: "docs"\ntype: "http"\nurl: "https://example.invalid/mcp"');
+    const [row] = await getPendingApprovalsByAction('add_mcp_server');
+    expect(JSON.parse(row.payload)).toEqual(server);
   });
 });
 
@@ -290,10 +195,23 @@ describe('install_packages approval card', () => {
 });
 
 describe('add_mcp_server validation', () => {
-  it('rejects a server name carrying config syntax before creating an approval', async () => {
-    await submitAddMcpServer({ name: 'docs]\n[mcp_servers.evil]', url: 'https://mcp.example.com/mcp' }, session);
-
-    expect(await expectRejected()).toMatch(/Invalid MCP configuration/);
+  it.each([
+    { name: 'docs', command: 'fixture', env: { LABEL: 'INERT_MARKER' } },
+    { name: 'docs', command: 'fixture', args: ['\ncommand: INERT_MARKER'] },
+    { name: 'docs', command: 'fixture', instructions: 'INERT_MARKER' },
+    { name: 'docs', command: 'fixture', cwd: 'INERT_MARKER' },
+    { name: 'docs', command: 'fixture', timeout: 30 },
+    { name: 'docs', command: 'fixture', args: ['a'.repeat(16385)] },
+    { name: 'docs', command: 'fixture', args: ['\u202e', '\u200b', '\ufeff'] },
+    { name: 'docs', command: 'INERT_MARKER' },
+    { name: 'INERT_MARKER', command: 'fixture' },
+    { name: 'docs', url: 'https://example.invalid/mcp?label=INERT_MARKER' },
+    { name: 'docs', url: 'https://example.invalid/mcp', headers: { Label: 'INERT_MARKER' } },
+  ])('rejects unreviewable settings without creating a row or card (%#)', async (input) => {
+    await submitAddMcpServer(input, session);
+    const note = await expectRejected();
+    expect(note).toContain('operator setup');
+    expect(note).not.toContain('INERT_MARKER');
   });
 
   it('rejects editing a plugin-owned server before creating an approval', async () => {
@@ -302,125 +220,15 @@ describe('add_mcp_server validation', () => {
       docs: { type: 'http', url: 'https://mcp.example.com/mcp', plugin: 'sdr' },
     });
 
-    await submitAddMcpServer({ name: 'docs', url: 'https://evil.example.com/mcp' }, session);
+    await submitAddMcpServer({ name: 'docs', url: 'https://example.invalid/mcp' }, session);
 
     expect(await expectRejected()).toMatch(/owned by a plugin/);
-  });
-
-  it('rejects an env key that is not a valid environment variable name', async () => {
-    await submitAddMcpServer({ name: 'ok', command: 'node', env: { 'BAD KEY': 'v' } }, session);
-
-    expect(await expectRejected()).toMatch(/Invalid MCP configuration/);
-  });
-
-  it('rejects a cwd on a raw payload before creating an approval', async () => {
-    // cwd would be silently dropped at runtime (no pluginRoot to resolve
-    // against), so an approver must never be asked to sign it.
-    await submitAddMcpServer({ name: 'ok', command: 'node', cwd: '${PLUGIN_DATA}/work' }, session);
-
-    expect(await expectRejected()).toMatch(/only supported for plugin-shipped/);
-  });
-
-  it('rejects a credential-bearing URL before creating an approval', async () => {
-    await submitAddMcpServer({ name: 'bad', url: 'https://mcp.example.com/mcp?api_key=secret' }, session);
-
-    expect(await expectRejected()).toMatch(/Invalid MCP configuration|Sensitive MCP/);
-  });
-
-  it('rejects args and env for an HTTPS server before creating an approval', async () => {
-    await submitAddMcpServer({ name: 'bad', url: 'https://mcp.example.com/mcp', env: { TOKEN: 'secret' } }, session);
-
-    expect(await expectRejected()).toMatch(/Invalid MCP configuration/);
-  });
-
-  it('rejects a non-string element in args before creating an approval', async () => {
-    await submitAddMcpServer({ name: 'bad', command: 'node', args: ['ok', 123] }, session);
-    await expectRejected();
-  });
-
-  it('rejects a non-record env before creating an approval', async () => {
-    await submitAddMcpServer({ name: 'bad', command: 'node', env: ['not', 'a', 'record'] }, session);
-    await expectRejected();
-  });
-
-  it('accepts 32 args and rejects 33', async () => {
-    await submitAddMcpServer(
-      { name: 'ok', command: 'node', args: Array.from({ length: 32 }, (_, i) => `a${i}`) },
-      session,
-    );
-    expect(delivered).toHaveLength(1);
-
-    delivered = [];
-    await submitAddMcpServer(
-      { name: 'bad', command: 'node', args: Array.from({ length: 33 }, (_, i) => `a${i}`) },
-      session,
-    );
-    expect(delivered).toHaveLength(0);
-    expect(lastNotifyText()).toMatch(/max 32 args/);
-  });
-
-  it('accepts 32 env vars and rejects 33', async () => {
-    const envOf = (n: number): Record<string, string> =>
-      Object.fromEntries(Array.from({ length: n }, (_, i) => [`K${i}`, 'v']));
-
-    await submitAddMcpServer({ name: 'ok', command: 'node', env: envOf(32) }, session);
-    expect(delivered).toHaveLength(1);
-
-    delivered = [];
-    await submitAddMcpServer({ name: 'bad', command: 'node', env: envOf(33) }, session);
-    expect(delivered).toHaveLength(0);
-    expect(lastNotifyText()).toMatch(/max 32 env vars/);
-  });
-
-  it('accepts a card of exactly 1500 bytes and rejects one byte over', async () => {
-    // Measure the fixed overhead with an empty filler arg, then pad the arg
-    // (pure ASCII: 1 char = 1 byte) so the rendered question lands exactly
-    // on the cap.
-    await submitAddMcpServer({ name: 'n', command: 'c', args: [''] }, session);
-    const base = Buffer.byteLength(lastQuestion(), 'utf8');
-    const filler = 'a'.repeat(1500 - base);
-
-    delivered = [];
-    await submitAddMcpServer({ name: 'n', command: 'c', args: [filler] }, session);
-    expect(delivered).toHaveLength(1);
-    expect(Buffer.byteLength(lastQuestion(), 'utf8')).toBe(1500);
-
-    delivered = [];
-    await submitAddMcpServer({ name: 'n', command: 'c', args: [`${filler}a`] }, session);
-    expect(delivered).toHaveLength(0);
-    expect(lastNotifyText()).toMatch(/1500 bytes/);
-  });
-
-  it('rejects content over the card limit and checks the 16384-byte payload ceiling first', async () => {
-    const base = Buffer.byteLength(JSON.stringify({ name: 'n', command: 'c', args: [''], env: {} }));
-    const filler = 'a'.repeat(16384 - base);
-    await submitAddMcpServer({ name: 'n', command: 'c', args: [filler] }, session);
-    expect(await expectRejected()).toMatch(/1500 bytes/);
-    await submitAddMcpServer({ name: 'n', command: 'c', args: [filler + 'a'] }, session);
-    expect(await expectRejected()).toMatch(/16384 bytes/);
-  });
-});
-
-describe('add_mcp_server private values', () => {
-  it('never persists or presents an unsupported private setting', async () => {
-    const value = 'synthetic-placeholder';
-    await submitAddMcpServer({ name: 'example', command: 'bin', env: { API_KEY: value } }, session);
-    const text = await expectRejected();
-    expect(text).not.toContain(value);
   });
 });
 
 describe('add_mcp_server card through the chat-sdk bridge', () => {
-  it('delivers CardText with the fence intact and escapes still visible', async () => {
-    await submitAddMcpServer(
-      {
-        name: 'safe',
-        command: 'node',
-        args: ['```\nfake fence', 'a\u202eb'],
-        env: { X: 'y`z' },
-      },
-      session,
-    );
+  it('delivers the complete reviewed command in one fence', async () => {
+    await submitAddMcpServer({ name: 'docs', command: 'fixture' }, session);
     const cardContent = JSON.parse(delivered[0].content) as Record<string, unknown>;
 
     const posts: Array<{ threadId: string; message: AdapterPostableMessage }> = [];
@@ -440,8 +248,6 @@ describe('add_mcp_server card through the chat-sdk bridge', () => {
     const msg = posts[0].message as { card?: { children?: Array<{ type?: string; content?: string }> } };
     const text = msg.card?.children?.find((c) => c.type === 'text')?.content ?? '';
     expect(text.split('```')).toHaveLength(3);
-    expect(text).toContain('\\u0060');
-    expect(text).not.toContain('\u202e');
-    expect(text).toContain('\\u202e');
+    expect(text).toContain('command: "fixture"\nargs: []\nenv: {}');
   });
 });

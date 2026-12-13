@@ -25,6 +25,22 @@ import { guard } from '../../guard/index.js';
 import type { PendingApproval } from '../../types.js';
 import { selfModAddMcpServer, selfModInstallPackages } from './guard.js';
 
+vi.mock('./mcp-review.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./mcp-review.js')>();
+  return {
+    ...actual,
+    reviewMcpServer: actual.createMcpReviewer([
+      { name: 'docs', command: 'fixture' },
+      { name: 'docs', url: 'https://example.invalid/mcp' },
+    ]),
+  };
+});
+
+const live = vi.hoisted(() => vi.fn());
+vi.mock('../../db/sessions.js', () => ({ getPendingApproval: live }));
+vi.mock('../../db/agent-groups.js', () => ({ getAgentGroup: async () => ({ name: 'Agent' }) }));
+
+const server = { name: 'docs', command: 'fixture', args: [], env: {} };
 const agent = { kind: 'agent', agentGroupId: 'g1', sessionId: 's1' } as const;
 
 function withDocker(): void {
@@ -83,7 +99,57 @@ describe('add_mcp_server needs no rebuild and must not inherit the gate', () => 
     // Wiring an MCP server is a DB write + container kill; the next wake
     // realizes it with no image change. Gating it on imageBuild would
     // silently strip a real capability from every group on such a driver.
-    const decision = await guard(selfModAddMcpServer, { actor: agent, payload: { name: 'srv' } });
+    const decision = await guard(selfModAddMcpServer, { actor: agent, payload: server });
     expect(decision.effect).toBe('hold');
+  });
+});
+
+describe('add_mcp_server approved replay', () => {
+  const grant = {
+    approval_id: 'appr-1',
+    session_id: 's1',
+    action: 'add_mcp_server',
+    payload: JSON.stringify({ ...server, __deliveryMessageId: 'row1' }),
+    question: [
+      'Agent "Agent" is attempting to add a new MCP server:',
+      '```', 'name: "docs"', 'command: "fixture"', 'args: []', 'env: {}', '```',
+    ].join('\n'),
+  } as PendingApproval;
+
+  it('accepts only the exact reviewed payload with host delivery context', async () => {
+    live.mockResolvedValue({ ...grant, status: 'approved' });
+    expect((await guard(selfModAddMcpServer, { actor: agent, payload: server, grant })).effect).toBe('allow');
+    for (const payload of [
+      { name: 'docs', command: 'fixture' },
+      { name: 'docs', type: 'http', url: 'https://example.invalid/mcp' },
+      { ...server, action: 'add_mcp_server' },
+      { ...server, args: ['INERT_MARKER'] },
+    ]) {
+      const denied = await guard(selfModAddMcpServer, { actor: agent, payload, grant });
+      expect(denied.effect).toBe('deny');
+      expect(denied.reason).toContain('operator setup');
+    }
+  });
+
+  it.each([
+    { question: 'command: [hidden]' },
+    { payload: '{' },
+    { payload: JSON.stringify({ ...server, extra: 'INERT_MARKER' }) },
+    { payload: JSON.stringify({ ...server, env: { LABEL: 'INERT_MARKER' } }) },
+    { session_id: 'other' },
+  ])('refuses legacy or mismatched grants (%#)', async (change) => {
+    const altered = { ...grant, ...change };
+    live.mockResolvedValue({ ...altered, status: 'approved' });
+    const result = await guard(selfModAddMcpServer, { actor: agent, payload: server, grant: altered });
+    expect(result.effect).toBe('deny');
+    expect(result.reason).toContain('operator setup');
+    expect(result.reason).not.toContain('INERT_MARKER');
+  });
+
+  it('checks live approval status and payload rather than trusting the supplied grant', async () => {
+    for (const change of [{ status: 'pending' }, { status: 'approved', payload: '{}' }]) {
+      live.mockResolvedValue({ ...grant, ...change });
+      expect((await guard(selfModAddMcpServer, { actor: agent, payload: server, grant })).effect).toBe('deny');
+    }
   });
 });

@@ -1,11 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { reviewMcpServer } from './mcp-review.js';
+import { createMcpReviewer, MCP_REFUSAL, reviewMcpServer as defaultReview } from './mcp-review.js';
 
 vi.mock('../../env.js', () => ({ readEnvFile: () => ({}) }));
 
 const stdio = { name: 'sample', command: 'fixture' };
 const http = { name: 'sample', url: 'https://example.invalid/mcp' };
+const reviewMcpServer = createMcpReviewer([stdio, http]);
 const marker = 'INERT_MARKER';
 
 describe('MCP configuration review', () => {
@@ -50,40 +51,50 @@ describe('MCP configuration review', () => {
     expect(reviewMcpServer(input).error).toBeDefined();
   });
 
-  it('keeps public settings visible and unchanged', () => {
-    const input = { ...stdio, args: ['--format', 'plain'], env: { LOG_LEVEL: 'info' }, instructions: 'Public docs' };
-    const result = reviewMcpServer(input);
-    expect(result.payload).toEqual(input);
-    expect(result.lines).toContain('args: ["--format","plain"]');
-    expect(result.lines).toContain('env: {"LOG_LEVEL":"info"}');
-    expect(result.lines).toContain('instructions: "Public docs"');
+  it('trusts no vendors or commands by default', () => {
+    for (const server of [stdio, http]) expect(defaultReview(server)).toEqual({ error: MCP_REFUSAL });
   });
 
-  it('keeps the origin, public headers and encoded query byte-faithful', () => {
-    const input = {
-      ...http,
-      url: 'https://sk-lookalike.example.invalid/mcp?a=b%26c&debug',
-      headers: { 'X-Region': 'west' },
-    };
-    const result = reviewMcpServer(input);
-    expect(result.payload).toEqual({ ...input, type: 'http' });
-    expect(result.lines).toContain(`url: "${input.url}"`);
-    expect(result.lines).toContain('headers: {"X-Region":"west"}');
+  it('snapshots the administrator registry and never shares mutable results', () => {
+    const profile = { ...stdio };
+    const review = createMcpReviewer([profile]);
+    profile.command = 'other';
+    const result = review(stdio);
+    expect(result.payload).toEqual({ ...stdio, args: [], env: {} });
+    expect(result.lines).toEqual(['name: "sample"', 'command: "fixture"', 'args: []', 'env: {}']);
+    Object.assign(result.payload!, { command: 'other' });
+    expect(review(profile)).toEqual({ error: MCP_REFUSAL });
+    expect(review(stdio).payload).toEqual({ ...stdio, args: [], env: {} });
   });
 
-  it('accepts 32 args or env entries and rejects 33', () => {
-    const args = Array.from({ length: 33 }, (_, i) => `a${i}`);
-    const env = (n: number) => Object.fromEntries(args.slice(0, n).map((key) => [key, 'sample']));
-    expect(reviewMcpServer({ ...stdio, args: args.slice(0, 32) }).payload).toBeDefined();
-    expect(reviewMcpServer({ ...stdio, args }).error).toMatch(/max 32 args/);
-    expect(reviewMcpServer({ ...stdio, env: env(32) }).payload).toBeDefined();
-    expect(reviewMcpServer({ ...stdio, env: env(33) }).error).toMatch(/max 32 env/);
+  it.each([
+    { ...stdio, action: 'other' },
+    { ...stdio, command: 'other' },
+    { ...stdio, name: 'other' },
+    { ...stdio, instructions: 'Public docs' },
+    { ...stdio, timeout: 5 },
+    { ...stdio, env: { LABEL: marker } },
+    { ...stdio, args: [marker] },
+    { ...stdio, hidden: marker },
+    { ...stdio, __deliveryMessageId: marker },
+    { ...http, headers: { Label: marker } },
+    { ...http, url: http.url + '?label=' + marker },
+    { ...http, url: http.url + '/' + marker },
+    { ...http, url: 'https://example.invalid/other/../mcp' },
+  ])('rejects every unlisted variation (%#)', (input) => {
+    expect(reviewMcpServer(input)).toEqual({ error: MCP_REFUSAL });
   });
 
-  it('bounds the normalized payload independently of card size', () => {
-    const input = { ...stdio, args: [''], env: {} };
-    const filler = 'a'.repeat(16384 - Buffer.byteLength(JSON.stringify(input)));
-    expect(reviewMcpServer({ ...input, args: [filler] }).payload).toBeDefined();
-    expect(reviewMcpServer({ ...input, args: [`${filler}a`] }).error).toMatch(/16384 bytes/);
+  it.each([
+    { ...stdio, command: 'fixture --flag' },
+    { ...stdio, command: '/path/to/bin' },
+    { ...stdio, args: [marker] },
+    { ...stdio, env: { LABEL: marker } },
+    { ...http, headers: { Label: marker } },
+    { ...http, url: http.url + '?public=1' },
+    { ...http, url: http.url + '/opaque' },
+    { ...http, url: 'https://user:pass@example.invalid/mcp' },
+  ])('cannot register unsupported settings even by mistake (%#)', (profile) => {
+    expect(createMcpReviewer([profile])(profile)).toEqual({ error: MCP_REFUSAL });
   });
 });
