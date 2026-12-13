@@ -13,6 +13,7 @@ import path from 'path';
 
 import { getEnginePaths } from './paths.js';
 import { engineEvents, emitEngineEvent } from './events.js';
+import { observedRoute } from './observed-route.js';
 import { enforceStartupBackoff, resetCircuitBreaker } from '../circuit-breaker.js';
 import { initDb } from '../db/connection.js';
 import { backfillContainerConfigs } from '../backfill-container-configs.js';
@@ -186,6 +187,7 @@ export async function _bootForHost(opts: { managedSignals: boolean }): Promise<v
         throw new MissingChannelAdapterError(channelType, instance);
       }
       const parsed = JSON.parse(content) as Record<string, unknown>;
+      const route = await observedRoute(channelType, platformId, instance ?? channelType);
       const deliveredId = await adapter.deliver(platformId, threadId, {
         kind,
         content: parsed,
@@ -207,6 +209,7 @@ export async function _bootForHost(opts: { managedSignals: boolean }): Promise<v
       if (operation && messageId) {
         const history = outboundHistory(parsed, operation);
         emitEngineEvent('channel.outbound_observed', {
+          ...route,
           channelType,
           platformId,
           threadId,

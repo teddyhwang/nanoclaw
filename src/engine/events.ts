@@ -91,6 +91,10 @@ export interface EngineEventMap {
    * varies per channel adapter).
    */
   'backfill.written': {
+    /** Observation metadata captured before asynchronous work. A missing
+     * group with a known instance means no verified route was available. */
+    instance?: string;
+    messagingGroupId?: string;
     sessionId: string;
     agentGroupId: string;
     channelType: string;
@@ -193,6 +197,10 @@ export interface EngineEventMap {
    * projections can upsert edits instead of retaining creation snapshots.
    */
   'channel.outbound_observed': {
+    /** Observation metadata captured before asynchronous work. A missing
+     * group with a known instance means no verified route was available. */
+    instance?: string;
+    messagingGroupId?: string;
     channelType: string;
     platformId: string;
     threadId: string | null;

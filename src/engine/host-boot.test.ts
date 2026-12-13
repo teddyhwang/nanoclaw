@@ -12,6 +12,14 @@ const { order, routed, responses, setups, delivery, channelAdapter } = vi.hoiste
 }));
 vi.mock('../circuit-breaker.js', () => ({ enforceStartupBackoff: async () => {}, resetCircuitBreaker: () => {} }));
 vi.mock('../db/connection.js', () => ({ initDb: async () => ({}) }));
+vi.mock('../db/messaging-groups.js', () => ({
+  getMessagingGroupByPlatform: async (channel_type: string, platform_id: string, instance: string) => ({
+    id: 'fixture-owner',
+    channel_type,
+    platform_id,
+    instance,
+  }),
+}));
 vi.mock('../db/migrations/index.js', () => ({ runMigrations: async () => order.push('migrations') }));
 vi.mock('../backfill-container-configs.js', () => ({ backfillContainerConfigs: async () => {} }));
 vi.mock('../container-runner.js', () => ({
@@ -143,6 +151,8 @@ it('observes question cards and terminal edits as readable history, not blank te
     expect(observed).toHaveBeenLastCalledWith(
       expect.objectContaining({
         operation: 'send',
+        instance: 'discord',
+        messagingGroupId: 'fixture-owner',
         messageId: 'sent-card',
         text: '📣 Bot mentioned in new channel\n\nConnect Gaming?\nOptions: Choose existing agent, Ignore',
       }),

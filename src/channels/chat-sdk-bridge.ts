@@ -35,6 +35,7 @@ import {
 import { log } from '../log.js';
 import { logId } from '../log-id.js';
 import { emitEngineEvent } from '../engine/events.js';
+import { observedRoute } from '../engine/observed-route.js';
 import { SqliteStateAdapter } from '../state-sqlite.js';
 import { registerWebhookAdapter } from '../webhook-server.js';
 import { TEXT_CARD_CHANNELS, cardPartText, cardProblems, isCardPart, isRecord, type CardPart } from './card-parts.js';
@@ -1523,6 +1524,10 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
       const messageId = click.messageId;
       const question = render.question ?? click.fallbackQuestion ?? '';
       const resolution = actorName ? `${selectedLabel} by ${actorName}` : selectedLabel;
+      const route =
+        adapter.name === 'discord' && address.platformId
+          ? await observedRoute('discord', address.platformId, instanceKey)
+          : undefined;
       const edit = redrawResolved(click.threadId, messageId, {
         title: render.title,
         question,
@@ -1535,6 +1540,7 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
       // clicked outcome to history itself, and only once the edit went through.
       if (adapter.name === 'discord' && address.platformId) {
         emitEngineEvent('channel.outbound_observed', {
+          ...route,
           channelType: 'discord',
           platformId: address.platformId,
           threadId: null,
