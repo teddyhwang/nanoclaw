@@ -24,27 +24,22 @@ import { emitStatus } from './status.js';
  * steps still write directly) so flows don't invent grep/sed pipelines (which
  * can't be allowlisted tightly).
  */
-export function upsertEnvVar(
-  key: string,
-  value: string,
-  projectRoot = process.cwd(),
-): { existed: boolean } {
+export function upsertEnvVar(key: string, value: string, projectRoot = process.cwd()): { existed: boolean } {
   return { existed: upsertEnvVars({ [key]: value }, projectRoot).has(key) };
 }
 
 /** Commit related settings together, removing every assignment the reader accepts.
  * A failed write or rename leaves the previous configuration intact. */
-export function upsertEnvVars(
-  values: Record<string, string>,
-  projectRoot = process.cwd(),
-): Set<string> {
+export function upsertEnvVars(values: Record<string, string>, projectRoot = process.cwd()): Set<string> {
   for (const [key, value] of Object.entries(values)) {
     if (!/^[A-Z][A-Z0-9_]*$/.test(key)) throw new Error(`Invalid env key: ${key} (must be UPPER_SNAKE_CASE)`);
-    if (/[\r\n\0]/.test(value)) throw new Error(`Invalid multiline env value for ${key}`);
+    if (/[\p{Cc}\u2028\u2029]/u.test(value)) {
+      throw new Error(`Invalid multiline or control character in env value for ${key}`);
+    }
   }
   const namedFile = path.join(projectRoot, '.env');
-  const exists = fs.existsSync(namedFile);
-  // Keep an operator's .env symlink; replace its target, in the same directory.
+  // Resolve links before replacement; a dangling link must not be overwritten.
+  const exists = fs.lstatSync(namedFile, { throwIfNoEntry: false });
   const envFile = exists ? fs.realpathSync(namedFile) : namedFile;
   const content = exists ? fs.readFileSync(envFile, 'utf8') : '';
   const existed = new Set<string>();
@@ -63,12 +58,17 @@ export function upsertEnvVars(
     .filter(([key]) => !existed.has(key))
     .map(([key, value]) => `${key}=${value}\n`)
     .join('');
+  replaceEnvFile(envFile, next, exists ? fs.statSync(envFile).mode : undefined);
+  return existed;
+}
+
+function replaceEnvFile(envFile: string, next: string, mode?: number): void {
   const temporary = `${envFile}.${randomUUID()}.tmp`;
   let fd: number | undefined;
   try {
     fd = fs.openSync(temporary, 'wx', 0o600);
     fs.writeFileSync(fd, next);
-    if (exists) fs.fchmodSync(fd, fs.statSync(envFile).mode & 0o777);
+    if (mode !== undefined) fs.fchmodSync(fd, mode & 0o600);
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = undefined;
@@ -77,7 +77,6 @@ export function upsertEnvVars(
     if (fd !== undefined) fs.closeSync(fd);
     fs.rmSync(temporary, { force: true });
   }
-  return existed;
 }
 
 /**
@@ -87,12 +86,13 @@ export function upsertEnvVars(
  * "unset" and "answered no" apart, only removal restores the unanswered state.
  */
 export function removeEnvVar(key: string): { existed: boolean } {
-  const envFile = path.join(process.cwd(), '.env');
-  if (!fs.existsSync(envFile)) return { existed: false };
+  const namedFile = path.join(process.cwd(), '.env');
+  if (!fs.existsSync(namedFile)) return { existed: false };
+  const envFile = fs.realpathSync(namedFile);
   const content = fs.readFileSync(envFile, 'utf-8');
   const lineRegex = new RegExp(`^${key}=.*\\n?`, 'm');
   if (!lineRegex.test(content)) return { existed: false };
-  fs.writeFileSync(envFile, content.replace(lineRegex, ''));
+  replaceEnvFile(envFile, content.replace(lineRegex, ''), fs.statSync(envFile).mode);
   return { existed: true };
 }
 
