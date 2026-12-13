@@ -22,7 +22,9 @@ export async function setMessagePolicy(
   await getDb().run(
     `INSERT INTO agent_message_policies (from_agent_group_id, to_agent_group_id, approver, created_at)
        VALUES (@from_agent_group_id, @to_agent_group_id, @approver, @created_at)
-       ON CONFLICT (from_agent_group_id, to_agent_group_id) DO UPDATE SET approver = excluded.approver`,
+       ON CONFLICT (from_agent_group_id, to_agent_group_id) DO UPDATE SET approver = excluded.approver,
+         created_at = CASE WHEN excluded.created_at > agent_message_policies.created_at THEN excluded.created_at
+           ELSE strftime('%Y-%m-%dT%H:%M:%fZ', agent_message_policies.created_at, '+0.001 seconds') END`,
     { from_agent_group_id: fromAgentGroupId, to_agent_group_id: toAgentGroupId, approver, created_at: createdAt },
   );
 }

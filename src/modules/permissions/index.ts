@@ -2,7 +2,7 @@
  * Permissions module — sender resolution + access gate.
  *
  * Registers two hooks into the core router:
- *   1. setSenderResolver — runs before agent resolution. Parses the payload,
+ *   1. addSenderResolver — runs before agent resolution. Parses the payload,
  *      derives a namespaced user id, and upserts the `users` row on first
  *      sight. Returns null when the payload doesn't carry enough to identify
  *      a sender.
@@ -25,14 +25,13 @@ import {
   setMessagingGroupDeniedAt,
 } from '../../db/messaging-groups.js';
 import { resolveWiringDefaults } from '../../channels/channel-defaults.js';
+import { routeInbound, setChannelRequestGate, type AccessGateResult } from '../../router.js';
 import {
-  routeInbound,
-  setChannelRequestGate,
-  setSenderResolver,
-  setSenderScopeGate,
-  type AccessGateResult,
-} from '../../router.js';
-import { addAccessGate, addMessageInterceptor } from '../../engine/router-hooks.js';
+  addAccessGate,
+  addMessageInterceptor,
+  addSenderResolver,
+  addSenderScopeGate,
+} from '../../engine/router-hooks.js';
 import type { InboundEvent } from '../../channels/adapter.js';
 import { registerResponseHandler, type ResponseOutcome, type ResponsePayload } from '../../response-registry.js';
 import { getDeliveryAdapter } from '../../delivery.js';
@@ -249,18 +248,18 @@ async function handleUnknownSender(
   }
 }
 
-setSenderResolver(extractAndUpsertUser);
+addSenderResolver(extractAndUpsertUser);
 
 // Embedded hosts register plugins before this module loads. Register on
 // the same chain: neither the host nor core may replace the other's denial.
-addAccessGate(async (event, userId, mg, agentGroupId): Promise<AccessGateResult> => {
+addAccessGate(async (event, userId, mg, agentGroupId, intent): Promise<AccessGateResult> => {
   // Public channels skip the access check entirely.
   if (mg.unknown_sender_policy === 'public') {
     return { allowed: true };
   }
 
   if (!userId) {
-    await handleUnknownSender(mg, null, agentGroupId, 'unknown_user', event);
+    if (intent !== 'context') await handleUnknownSender(mg, null, agentGroupId, 'unknown_user', event);
     return { allowed: false, reason: 'unknown_user' };
   }
 
@@ -269,7 +268,7 @@ addAccessGate(async (event, userId, mg, agentGroupId): Promise<AccessGateResult>
     return { allowed: true };
   }
 
-  await handleUnknownSender(mg, userId, agentGroupId, decision.reason, event);
+  if (intent !== 'context') await handleUnknownSender(mg, userId, agentGroupId, decision.reason, event);
   return { allowed: false, reason: decision.reason };
 });
 
@@ -281,7 +280,7 @@ addAccessGate(async (event, userId, mg, agentGroupId): Promise<AccessGateResult>
  * 'all' is a no-op; any sender passes. 'known' requires a userId that
  * canAccessAgentGroup accepts (owner, admin, or group member).
  */
-setSenderScopeGate(
+addSenderScopeGate(
   async (
     _event: InboundEvent,
     userId: string | null,

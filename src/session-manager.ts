@@ -702,7 +702,7 @@ async function extractAttachmentFiles(
         const reader = getPlatformCredentialReader();
         try {
           const result = await processVideo(buffer, {
-            frameDir: path.join(sessionDir(agentGroupId, sessionId), 'inbox', messageId),
+            frameDir: path.join(sessionDir(agentGroupId, sessionId), 'inbox', folder),
             frameOutput: inbox,
             mimeType: typeof att.mimeType === 'string' ? att.mimeType : undefined,
             getCredential: reader ?? undefined,
@@ -716,7 +716,7 @@ async function extractAttachmentFiles(
                 type: 'image',
                 name: frame.filename,
                 mimeType: 'image/jpeg',
-                localPath: `inbox/${messageId}/${frame.filename}`,
+                localPath: `inbox/${folder}/${frame.filename}`,
                 fromVideo: filename,
               });
             }

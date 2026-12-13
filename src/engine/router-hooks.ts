@@ -63,9 +63,9 @@ export function addSenderResolver(fn: SenderResolverFn): () => void {
 export function addAccessGate(fn: AccessGateFn): () => void {
   accessGates.push(fn);
   if (!installed.access) {
-    _setAccessGate(async (event, userId, mg, agentGroupId) => {
+    _setAccessGate(async (event, userId, mg, agentGroupId, intent) => {
       for (const g of accessGates) {
-        const r = await g(event, userId, mg, agentGroupId);
+        const r = await g(event, userId, mg, agentGroupId, intent);
         if (!r.allowed) return r;
       }
       return { allowed: true };
@@ -137,5 +137,6 @@ export function _resetRouterHooksForTests(): void {
   senderScopeGates.length = 0;
   messageInterceptors.length = 0;
   channelRequestGates.length = 0;
-  installed = { sender: false, access: false, scope: false, interceptor: false, channelRequest: false };
+  // The router retains the dispatchers; only their subscribers reset.
+  installed = { ...installed, interceptor: false, channelRequest: false };
 }

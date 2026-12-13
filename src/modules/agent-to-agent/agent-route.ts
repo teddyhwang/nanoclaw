@@ -18,7 +18,11 @@
  * `channel_type === 'agent'` check. When the module is absent the check in
  * core throws with a "module not installed" message so retry → mark failed.
  */
-import { AnchoredDir, copyRegularFile } from '../../anchored-dir.js';
+import { createHash } from 'node:crypto';
+import { getMessagePolicy } from './db/agent-message-policies.js';
+import { AnchoredDir } from '../../anchored-dir.js';
+import { slashCommandName } from '../../slash-command.js';
+import { sendBudget, MAX_FILES, MAX_FILE_BYTES, MAX_MESSAGE_FILE_BYTES } from './send-budget.js';
 import { fenceForCard, quoteForCard } from '../../card-text.js';
 import { MAX_CARD_QUESTION_LENGTH } from '../../channels/ask-question.js';
 import { inboxFolderName, isSafeAttachmentName } from '../../attachment-safety.js';
@@ -53,87 +57,68 @@ export interface ForwardedAttachment {
  * with a warning rather than failing the whole route — a bad filename
  * reference shouldn't kill the accompanying text.
  */
-export function forwardAttachedFiles(
-  source: { agentGroupId: string; sessionId: string; messageId: string; filenames: string[] },
-  target: { agentGroupId: string; sessionId: string; messageId: string },
-): ForwardedAttachment[] {
-  if (source.filenames.length === 0) return [];
+export function forwardAttachedFiles(source: AttachmentSource, target: AttachmentTarget): ForwardedAttachment[] {
+  return writeSnapshot(readSnapshot(source), target);
+}
 
-  if (!isSafeAttachmentName(source.messageId)) {
-    log.warn('agent-route: rejecting unsafe source outbox message id', { sourceMsgId: source.messageId });
-    return [];
-  }
-  const targetFolder = inboxFolderName(target.messageId);
-  if (targetFolder === null) {
-    log.warn('agent-route: rejecting unsafe target inbox message id', { targetMsgId: target.messageId });
-    return [];
-  }
+type AttachmentSource = { agentGroupId: string; sessionId: string; messageId: string; filenames: string[] };
+type AttachmentTarget = Omit<AttachmentSource, 'filenames'>;
+type Snapshot = Array<{ filename: string; bytes: Buffer }>;
 
-  // Both agents can write their own session folders, so either could turn
-  // `outbox`, `inbox` or a message dir into a symlink at any time. Each side is
-  // opened as an AnchoredDir (symlinks refused) and used only through it, the
-  // same way as the channel-inbound path (#2828, CWE-59).
-  let sourceDir: AnchoredDir | null;
+function readSnapshot(source: AttachmentSource): Snapshot {
+  if (!source.filenames.length || source.filenames.length > MAX_FILES || !isSafeAttachmentName(source.messageId))
+    return [];
+  let remaining = MAX_MESSAGE_FILE_BYTES;
+  const result: Snapshot = [];
+  let dir: AnchoredDir | null = null;
   try {
-    sourceDir = AnchoredDir.open(sessionDir(source.agentGroupId, source.sessionId), ['outbox', source.messageId]);
+    dir = AnchoredDir.open(sessionDir(source.agentGroupId, source.sessionId), ['outbox', source.messageId]);
+    if (!dir) return [];
+    for (const filename of source.filenames) {
+      if (!isSafeAttachmentName(filename)) continue;
+      try {
+        const bytes = dir.readFile(filename, { maxBytes: Math.min(remaining, MAX_FILE_BYTES) });
+        remaining -= bytes.length;
+        result.push({ filename, bytes });
+      } catch (err) {
+        log.warn('agent-route: skipped unreadable attachment', { sourceMsgId: source.messageId, err });
+      }
+    }
   } catch (err) {
     log.warn('agent-route: rejecting unsafe source outbox dir', { sourceMsgId: source.messageId, err });
-    return [];
-  }
-  if (!sourceDir) {
-    log.warn('agent-route: source outbox dir missing, no files forwarded', { sourceMsgId: source.messageId });
-    return [];
-  }
-
-  let targetDir: AnchoredDir | null = null;
-  try {
-    targetDir = AnchoredDir.open(sessionDir(target.agentGroupId, target.sessionId), ['inbox', targetFolder], true);
-  } catch (err) {
-    log.warn('agent-route: rejecting unsafe target inbox dir', {
-      targetGroup: target.agentGroupId,
-      targetSession: target.sessionId,
-      targetMsgId: target.messageId,
-      err,
-    });
-  }
-
-  const attachments: ForwardedAttachment[] = [];
-  try {
-    if (!targetDir) return [];
-    for (const filename of source.filenames) {
-      if (!isSafeAttachmentName(filename)) {
-        log.warn('agent-route: rejecting unsafe attachment filename (path traversal attempt?)', {
-          sourceMsgId: source.messageId,
-          filename,
-        });
-        continue;
-      }
-      try {
-        // Stream source → target through both descriptors. Exclusive create on
-        // the target never follows or overwrites a pre-placed entry; neither
-        // side is addressed by path after its dir was opened.
-        copyRegularFile(sourceDir, filename, targetDir, filename);
-      } catch (err) {
-        log.warn('agent-route: skipped forwarding file (missing, unsafe, or already present)', {
-          sourceMsgId: source.messageId,
-          targetMsgId: target.messageId,
-          filename,
-          err,
-        });
-        continue;
-      }
-      attachments.push({
-        name: filename,
-        filename,
-        type: 'file',
-        localPath: `inbox/${targetFolder}/${filename}`,
-      });
-    }
   } finally {
-    sourceDir.close();
-    targetDir?.close();
+    dir?.close();
   }
-  return attachments;
+  return result;
+}
+
+function snapshotDigest(snapshot: Snapshot): string {
+  const manifest = snapshot.map(({ filename, bytes }) => [filename, createHash('sha256').update(bytes).digest('hex')]);
+  return createHash('sha256').update(JSON.stringify(manifest)).digest('hex');
+}
+
+function writeSnapshot(snapshot: Snapshot, target: AttachmentTarget): ForwardedAttachment[] {
+  const folder = inboxFolderName(target.messageId);
+  if (!folder || !snapshot.length) return [];
+  const result: ForwardedAttachment[] = [];
+  let dir: AnchoredDir | null = null;
+  try {
+    dir = AnchoredDir.open(sessionDir(target.agentGroupId, target.sessionId), ['inbox', folder], true);
+    if (!dir) return [];
+    for (const { filename, bytes } of snapshot) {
+      try {
+        dir.writeNewFile(filename, bytes);
+        result.push({ name: filename, filename, type: 'file', localPath: `inbox/${folder}/${filename}` });
+      } catch (err) {
+        log.warn('agent-route: skipped unsafe or existing attachment', { targetMsgId: target.messageId, err });
+      }
+    }
+  } catch (err) {
+    log.warn('agent-route: rejecting unsafe target inbox dir', { targetMsgId: target.messageId, err });
+  } finally {
+    dir?.close();
+  }
+  return result;
 }
 
 export interface RoutableAgentMessage {
@@ -210,6 +195,11 @@ export async function routeAgentMessage(
     throw new Error(`agent-to-agent message ${msg.id} is missing a target agent group id`);
   }
 
+  // Agent messages have no human command authority, even on self-edges
+  // or when an operator approves the transfer of a message.
+  const envelope = parseMessageContent(msg.content);
+  if (slashCommandName(envelope.text.trim()) !== null) throw new GuardDenyError('Agent messages cannot run commands');
+
   // The a2a.send decision (guard.ts) carries the checks verbatim in their
   // original order: destination ACL deny, target-exists deny, self-send
   // allow, agent_message_policies hold. An approved replay carries the
@@ -226,12 +216,31 @@ export async function routeAgentMessage(
     throw new GuardDenyError(decision.reason);
   }
 
+  if (!sendBudget.reserve(sourceAgentGroupId, targetAgentGroupId, envelope.files.length > 0)) {
+    log.warn('Agent message throttled', { from: sourceAgentGroupId, to: targetAgentGroupId });
+    throw new GuardDenyError('Agent message budget exhausted');
+  }
+  // Pin approval to the exact bytes, not to mutable names in the outbox.
+  // The same bounded buffers are written on delivery, even on a route retry.
+  const snapshot = readSnapshot({
+    agentGroupId: sourceAgentGroupId,
+    sessionId: session.id,
+    messageId: msg.id,
+    filenames: envelope.files,
+  });
+  if ((decision.effect === 'hold' || opts.grant) && snapshot.length !== envelope.files.length)
+    throw new GuardDenyError('Cannot approve missing or oversized attachments');
+  const fileDigest = snapshot.length ? snapshotDigest(snapshot) : null;
+  if (opts.grant && (JSON.parse(opts.grant.payload).fileDigest ?? null) !== fileDigest)
+    throw new GuardDenyError('Attachments changed since approval');
   // Gated edge: hold the message and return (not throw) so the delivery loop
   // consumes the outbound row; `applyA2aMessageGate` re-enters here with the
   // grant on approve.
   if (decision.effect === 'hold') {
     const sourceName = (await getAgentGroup(sourceAgentGroupId))?.name ?? sourceAgentGroupId;
     const targetName = (await getAgentGroup(targetAgentGroupId))?.name ?? targetAgentGroupId;
+    const policy = await getMessagePolicy(sourceAgentGroupId, targetAgentGroupId);
+    if (!policy || policy.approver !== decision.approverUserId) throw new GuardDenyError('Message policy changed');
     await requestApproval({
       session,
       agentName: sourceName,
@@ -240,6 +249,9 @@ export async function routeAgentMessage(
       title: GATE_CARD_TITLE,
       question: buildGateQuestion(sourceName, targetName, msg.content),
       payload: {
+        sourceAgentGroupId,
+        policyVersion: policy.created_at,
+        fileDigest,
         id: msg.id,
         platform_id: targetAgentGroupId,
         content: msg.content,
@@ -254,22 +266,43 @@ export async function routeAgentMessage(
     return;
   }
 
-  await performAgentRoute(msg, session, targetAgentGroupId);
+  await performAgentRoute(msg, session, targetAgentGroupId, snapshot);
 }
 
-const GATE_CARD_BODY_MAX = 1500;
 const GATE_CARD_TITLE = 'Message approval';
 
-function parseMessageContent(contentStr: string): { text: string; files: string[] } {
+function parseMessageContent(contentStr: string): { text: string; files: string[]; failureNotice: boolean } {
+  if (Buffer.byteLength(contentStr) > 32768) throw new GuardDenyError('Agent message exceeds 32 KiB');
+  let body: unknown;
   try {
-    const parsed = JSON.parse(contentStr) as { text?: unknown; files?: unknown };
-    return {
-      text: typeof parsed.text === 'string' ? parsed.text : '',
-      files: Array.isArray(parsed.files) ? parsed.files.filter((f): f is string => typeof f === 'string') : [],
-    };
-  } catch {
-    return { text: contentStr, files: [] };
+    body = JSON.parse(contentStr);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    body = { text: contentStr };
   }
+  if (
+    !body ||
+    typeof body !== 'object' ||
+    Array.isArray(body) ||
+    Object.keys(body).some((key) => key !== 'text' && key !== 'files' && key !== 'failureNotice')
+  )
+    throw new GuardDenyError('Unsupported agent message envelope');
+  const { text = '', files = [] } = body as { text?: unknown; files?: unknown };
+  if (
+    typeof text !== 'string' ||
+    ('failureNotice' in body &&
+      (typeof body.failureNotice !== 'boolean' || (body.failureNotice && Array.isArray(files) && files.length > 0))) ||
+    !Array.isArray(files) ||
+    files.length > MAX_FILES ||
+    !files.every(
+      (file): file is string =>
+        typeof file === 'string' && Buffer.byteLength(file) <= 255 && isSafeAttachmentName(file),
+    ) ||
+    new Set(files).size !== files.length ||
+    (!text.trim() && !files.length)
+  )
+    throw new GuardDenyError('Invalid agent message or attachments');
+  return { text, files, failureNotice: 'failureNotice' in body && body.failureNotice === true };
 }
 
 /** Exported for tests. */
@@ -282,12 +315,10 @@ export function buildGateQuestion(sourceName: string, targetName: string, conten
     '',
     `Approve, Reject, or "Reject with reason…" to decline and then type a short reason I'll relay to ${source}.`,
   );
-  const tail = `\n${tailLines.join('\n')}`;
-  // The body gets whatever the card limit leaves once title, frame and fence
-  // count; escaping can grow text several times, so the cap is on escaped text.
-  const room = MAX_CARD_QUESTION_LENGTH - GATE_CARD_TITLE.length - head.length - tail.length - fenceForCard('').length;
-  const budget = Math.max(0, Math.min(GATE_CARD_BODY_MAX, room));
-  return head + fenceForCard(text, budget) + tail;
+  const question = head + fenceForCard(text) + '\n' + tailLines.join('\n');
+  if (question.length + GATE_CARD_TITLE.length > MAX_CARD_QUESTION_LENGTH)
+    throw new GuardDenyError('Message too long for full approval; shorten the text or attachment list');
+  return question;
 }
 
 /**
@@ -300,6 +331,7 @@ async function performAgentRoute(
   msg: RoutableAgentMessage,
   session: Session,
   targetAgentGroupId: string,
+  snapshot: Snapshot,
 ): Promise<void> {
   // A chat delete can remove the target session while the write is landing, which
   // leaves the message in an inbox nothing reads; route it once more if so.
@@ -312,7 +344,9 @@ async function performAgentRoute(
     // agent can actually see and re-send them. Without this, agent-to-agent
     // file attachments look like they arrive but the target has no way to
     // read the bytes — they live in a session dir it doesn't mount.
-    const forwardedContent = forwardFileAttachments(msg, a2aMsgId, session, targetAgentGroupId, targetSession.id);
+    if (attempt > 1 && !sendBudget.reserve(session.agent_group_id, targetAgentGroupId, snapshot.length > 0))
+      throw new GuardDenyError('Agent message retry budget exhausted');
+    const forwardedContent = forwardFileAttachments(msg, a2aMsgId, snapshot, targetAgentGroupId, targetSession.id);
 
     await writeSessionMessage(targetAgentGroupId, targetSession.id, {
       id: a2aMsgId,
@@ -355,46 +389,25 @@ async function performAgentRoute(
  * target inbox, and return a JSON string with an `attachments` array added
  * (formatter.ts:223 already knows how to render this shape).
  *
- * If the source content isn't JSON or has no files, returns the original
- * content string unchanged — this is safe to call on every route.
+ * Reconstruct the target envelope from text and host-created records only.
  */
 function forwardFileAttachments(
   msg: RoutableAgentMessage,
   a2aMsgId: string,
-  sourceSession: Session,
+  snapshot: Snapshot,
   targetAgentGroupId: string,
   targetSessionId: string,
 ): string {
-  let parsed: Record<string, unknown>;
-  try {
-    parsed = JSON.parse(msg.content);
-  } catch {
-    return msg.content;
-  }
-  const files = parsed.files as unknown;
-  if (!Array.isArray(files) || files.length === 0) return msg.content;
-  const filenames = files.filter((f): f is string => typeof f === 'string');
-  if (filenames.length === 0) return msg.content;
+  const { text, files: filenames, failureNotice } = parseMessageContent(msg.content);
+  if (!filenames.length) return JSON.stringify(failureNotice ? { text, failureNotice: true } : { text });
 
-  const attachments = forwardAttachedFiles(
-    {
-      agentGroupId: sourceSession.agent_group_id,
-      sessionId: sourceSession.id,
-      messageId: msg.id,
-      filenames,
-    },
-    {
-      agentGroupId: targetAgentGroupId,
-      sessionId: targetSessionId,
-      messageId: a2aMsgId,
-    },
-  );
+  const attachments = writeSnapshot(snapshot, {
+    agentGroupId: targetAgentGroupId,
+    sessionId: targetSessionId,
+    messageId: a2aMsgId,
+  });
 
-  // Merge into any existing `attachments` (unlikely in a2a context but safe).
-  const existing = Array.isArray(parsed.attachments) ? (parsed.attachments as Record<string, unknown>[]) : [];
-  parsed.attachments = [...existing, ...attachments];
-
-  return JSON.stringify(parsed);
+  return JSON.stringify({ text, attachments });
 }
 
 function countForwardedFiles(contentStr: string): number {

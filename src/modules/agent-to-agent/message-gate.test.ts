@@ -4,6 +4,7 @@ import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest';
 
 import './guard.js'; // register the a2a.send catalog entry (incl. the policy hold)
 import { routeAgentMessage } from './agent-route.js';
+import { sendBudget } from './send-budget.js';
 import { createDestination, deleteDestination, deleteAllDestinationsTouching } from './db/agent-destinations.js';
 import { getMessagePolicy, removeMessagePolicy, setMessagePolicy } from './db/agent-message-policies.js';
 import { applyA2aMessageGate } from './message-gate.js';
@@ -12,7 +13,7 @@ import { getDb } from '../../db/connection.js';
 import { createPendingApproval, createSession, deletePendingApproval, getPendingApproval } from '../../db/sessions.js';
 import { requestApproval } from '../approvals/index.js';
 import { inboundDbPath } from '../../mailbox/sqlite/paths.js';
-import { initSessionFolder } from '../../session-manager.js';
+import { initSessionFolder, sessionDir } from '../../session-manager.js';
 import type { PendingApproval, Session } from '../../types.js';
 
 vi.mock('../../container-runner.js', () => ({
@@ -70,14 +71,20 @@ function makeSession(id: string, agentGroupId: string): Session {
 }
 
 /** Seed a live a2a hold row (what requestApproval writes) and return it as the grant. */
-async function seedA2aHold(approvalId: string, payload: Record<string, unknown>): Promise<PendingApproval> {
+async function seedA2aHold(
+  approvalId: string,
+  payload: Record<string, unknown>,
+  createdAt = now(),
+): Promise<PendingApproval> {
+  const policy = await getMessagePolicy(A, B);
   await createPendingApproval({
     approval_id: approvalId,
     session_id: 'sess-A',
     request_id: approvalId,
     action: 'a2a_message_gate',
-    payload: JSON.stringify(payload),
-    created_at: now(),
+    payload: JSON.stringify({ sourceAgentGroupId: A, policyVersion: policy?.created_at, ...payload }),
+    status: 'approved',
+    created_at: createdAt,
     agent_group_id: A,
     title: 'Message approval',
     options_json: '[]',
@@ -95,6 +102,7 @@ describe('agent message policies', () => {
     fs.mkdirSync(TEST_DIR, { recursive: true });
     const db = await initTestDb();
     await runMigrations(db);
+    sendBudget.clear();
     vi.mocked(requestApproval).mockClear();
 
     await createAgentGroup({ id: A, name: 'A', folder: 'a', agent_provider: null, created_at: now() });
@@ -173,6 +181,32 @@ describe('agent message policies', () => {
     expect(JSON.parse(String(opts.payload.content)).text).toBe('sensitive');
   });
 
+  it('refuses incomplete cards before requesting approval', async () => {
+    await setMessagePolicy(A, B, 'telegram:dana', now());
+    await expect(
+      routeAgentMessage(
+        { id: 'too-long', platform_id: B, content: JSON.stringify({ text: 'x'.repeat(2100) }), in_reply_to: null },
+        SA,
+      ),
+    ).rejects.toThrow(/too long/);
+    expect(requestApproval).not.toHaveBeenCalled();
+    expect(readInbound(B, SB.id)).toHaveLength(0);
+  });
+  it('rejects a changed body for the same approved target', async () => {
+    await setMessagePolicy(A, B, 'telegram:dana', now());
+    const payload = { id: 'held', platform_id: B, content: JSON.stringify({ text: 'first' }), in_reply_to: null };
+    const approval = await seedA2aHold('appr-content', payload);
+    const notify = vi.fn();
+    await applyA2aMessageGate({
+      session: SA,
+      userId: 'telegram:dana',
+      notify,
+      payload: { ...payload, content: JSON.stringify({ text: 'second' }) },
+      approval,
+    });
+    expect(notify).toHaveBeenCalledOnce();
+    expect(readInbound(B, SB.id)).toHaveLength(0);
+  });
   it('self-message is never gated even if a policy row somehow exists', async () => {
     await setMessagePolicy(A, A, 'telegram:dana', now()); // pathological, but must be ignored
     await routeAgentMessage(
@@ -255,6 +289,55 @@ describe('agent message policies', () => {
     expect(notify).toHaveBeenCalledWith(expect.stringMatching(/not delivered.*invalid or mismatched grant/));
   });
 
+  it.each(['removed', 'replaced', 'renewed', 'expired', 'wrong clicker'] as const)(
+    'declines a %s approval',
+    async (mode) => {
+      const stamp = now();
+      await setMessagePolicy(A, B, 'telegram:dana', stamp);
+      const payload = { id: 'held', platform_id: B, content: JSON.stringify({ text: 'test' }), in_reply_to: null };
+      const approval = await seedA2aHold(
+        'held',
+        payload,
+        mode === 'expired' ? new Date(Date.now() - 16 * 60_000).toISOString() : now(),
+      );
+      if (mode === 'removed') await removeMessagePolicy(A, B);
+      if (mode === 'replaced' || mode === 'renewed')
+        await setMessagePolicy(A, B, mode === 'replaced' ? 'telegram:sam' : 'telegram:dana', stamp);
+      const notify = vi.fn();
+      await applyA2aMessageGate({
+        session: SA,
+        userId: mode === 'wrong clicker' ? 'telegram:sam' : 'telegram:dana',
+        notify,
+        payload,
+        approval,
+      });
+      expect(notify).toHaveBeenCalledOnce();
+      expect(readInbound(B, SB.id)).toHaveLength(0);
+    },
+  );
+
+  it.each([true, false])('binds the exact held bytes to the card (changed=%s)', async (changed) => {
+    await setMessagePolicy(A, B, 'telegram:dana', now());
+    const dir = sessionDir(A, SA.id) + '/outbox/held';
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(dir + '/doc.txt', 'one');
+    await routeAgentMessage(
+      {
+        id: 'held',
+        platform_id: B,
+        content: JSON.stringify({ text: 'report', files: ['doc.txt'] }),
+        in_reply_to: null,
+      },
+      SA,
+    );
+    const payload = vi.mocked(requestApproval).mock.calls[0][0].payload;
+    const approval = await seedA2aHold('files', payload);
+    if (changed) fs.writeFileSync(dir + '/doc.txt', 'two');
+    const notify = vi.fn();
+    await applyA2aMessageGate({ session: SA, userId: 'telegram:dana', notify, payload, approval });
+    expect(readInbound(B, SB.id)).toHaveLength(changed ? 0 : 1);
+    expect(notify).toHaveBeenCalledTimes(changed ? 1 : 0);
+  });
   // ── ghost-gate cleanup ──
 
   it('deleting the connection drops its policy', async () => {

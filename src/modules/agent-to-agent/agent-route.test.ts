@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest';
 
-import { cardQuestionTooLong } from '../../channels/ask-question.js';
+import { sendBudget } from './send-budget.js';
 import { buildGateQuestion, forwardAttachedFiles, isSafeAttachmentName, routeAgentMessage } from './agent-route.js';
 import { log } from '../../log.js';
 import { createDestination } from './db/agent-destinations.js';
@@ -71,13 +71,8 @@ describe('buildGateQuestion', () => {
 });
 
 describe('buildGateQuestion length', () => {
-  it('truncates after escaping, so a backtick-heavy message still fits one approval card', () => {
-    const text = 'Use `foo` and `bar`.\n'.repeat(70);
-    const question = buildGateQuestion('A', 'B', JSON.stringify({ text }));
-
-    expect(cardQuestionTooLong('Message approval', question)).toBeUndefined();
-    expect(question).toContain('… (truncated)');
-    expect((question.match(/^```/gm) ?? []).length).toBe(2);
+  it('refuses to hide part of the message after escaping', () => {
+    expect(() => buildGateQuestion('A', 'B', JSON.stringify({ text: '`'.repeat(500) }))).toThrow(/too long/);
   });
 
   it('does not truncate a short message that already fits next to long attachments', () => {
@@ -88,13 +83,9 @@ describe('buildGateQuestion length', () => {
     expect(question).not.toContain('… (truncated)');
   });
 
-  it('shrinks the body to leave room for long names and attachments', () => {
-    const text = 'Use `foo` and `bar`.\n'.repeat(70);
+  it('includes the attachment list in the full-card limit', () => {
     const files = ['f'.repeat(170) + '.txt', 'g'.repeat(170) + '.txt'];
-    const question = buildGateQuestion('A'.repeat(110), 'B'.repeat(110), JSON.stringify({ text, files }));
-
-    expect(cardQuestionTooLong('Message approval', question)).toBeUndefined();
-    expect(question).toContain('… (truncated)');
+    expect(() => buildGateQuestion('A', 'B', JSON.stringify({ text: 'x'.repeat(1600), files }))).toThrow(/too long/);
   });
 });
 
@@ -149,6 +140,7 @@ describe('routeAgentMessage return-path', () => {
   let SB: Session;
 
   beforeEach(async () => {
+    sendBudget.clear();
     if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
     fs.mkdirSync(TEST_DIR, { recursive: true });
 
@@ -500,33 +492,57 @@ describe('routeAgentMessage return-path', () => {
     expect(JSON.parse(s2Rows[0].content).text).toBe('self-note');
   });
 
-  it('BUG: no volume cap on a2a routing — unbounded ping-pong is allowed (#2063)', async () => {
-    // Two agents can exchange unlimited messages with no rate limit or loop
-    // detection. This test documents the gap — it should FAIL once #2063 lands.
-    const errors: string[] = [];
-    for (let i = 0; i < 20; i++) {
-      try {
-        await routeAgentMessage(
-          { id: `ping-${i}`, platform_id: B, content: JSON.stringify({ text: `ping ${i}` }), in_reply_to: null },
-          S1,
-        );
-        await routeAgentMessage(
-          { id: `pong-${i}`, platform_id: A, content: JSON.stringify({ text: `pong ${i}` }), in_reply_to: null },
-          SB,
-        );
-      } catch (e) {
-        errors.push((e as Error).message);
-        break;
-      }
+  it('bounds repeated messages on one edge without notifying the peer', async () => {
+    const send = (id: string) =>
+      routeAgentMessage({ id, platform_id: B, content: JSON.stringify({ text: 'hello' }), in_reply_to: null }, S1);
+    for (let i = 0; i < 8; i++) await send('message-' + i);
+    await expect(send('extra')).rejects.toThrow(/budget/);
+    expect(readInbound(B, SB.id)).toHaveLength(8);
+    expect(readInbound(A, S1.id)).toHaveLength(0);
+  });
+  it.each(['/clear', ' /upload-trace', '/model test', '/custom@bot'])(
+    'refuses command %s from peer and self before delivery',
+    async (text) => {
+      for (const target of [A, B])
+        await expect(
+          routeAgentMessage(
+            { id: 'command', platform_id: target, content: JSON.stringify({ text }), in_reply_to: null },
+            S1,
+          ),
+        ).rejects.toThrow(/cannot run commands/);
+      expect(readInbound(B, SB.id)).toHaveLength(0);
+      expect(readInbound(A, S2.id)).toHaveLength(0);
+    },
+  );
+  it('refuses sender-supplied metadata and oversized content before resolving attachments', async () => {
+    for (const body of [
+      { text: 'hi', attachments: [] },
+      { text: 'hi', localPath: 'ignored' },
+      { text: 'hi', author: {} },
+      { text: 'x'.repeat(33000) },
+      { text: 'hi', files: Array.from({ length: 9 }, (_, i) => i + '.txt') },
+    ]) {
+      await expect(
+        routeAgentMessage({ id: 'bad', platform_id: B, content: JSON.stringify(body), in_reply_to: null }, S1),
+      ).rejects.toThrow();
     }
-    // BUG: all 40 messages go through — no cap, no throttle.
-    // Once loop prevention lands, this should throw or reject after a threshold.
-    const bRows = readInbound(B, SB.id);
-    const s1Rows = readInbound(A, S1.id);
-    const s2Rows = readInbound(A, S2.id);
-    expect(errors).toHaveLength(0);
-    expect(bRows).toHaveLength(20);
-    expect(s1Rows.length + s2Rows.length).toBe(20);
+    expect(readInbound(B, SB.id)).toHaveLength(0);
+  });
+  it('does not copy an oversized regular file or include its reference', async () => {
+    const dir = path.join(sessionDir(A, S1.id), 'outbox', 'large');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'large.bin'), '');
+    fs.truncateSync(path.join(dir, 'large.bin'), 8 * 1024 * 1024 + 1);
+    await routeAgentMessage(
+      {
+        id: 'large',
+        platform_id: B,
+        content: JSON.stringify({ text: 'note', files: ['large.bin'] }),
+        in_reply_to: null,
+      },
+      S1,
+    );
+    expect(JSON.parse(readInbound(B, SB.id)[0].content)).toEqual({ text: 'note', attachments: [] });
   });
 
   it('file forwarding: copies bytes from source outbox to target inbox', async () => {

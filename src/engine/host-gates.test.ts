@@ -7,7 +7,8 @@ import { expect, it, vi } from 'vitest';
 import { createNanoClawHost } from './host.js';
 import { closeDb, createAgentGroup, createMessagingGroup, createMessagingGroupAgent } from '../db/index.js';
 import { findSession } from '../db/sessions.js';
-import { routeInbound } from '../router.js';
+import { routeInbound, setAccessGate, setSenderScopeGate, setSenderResolver } from '../router.js';
+import { getDb } from '../db/connection.js';
 import { createUser } from '../modules/permissions/db/users.js';
 import { addMember } from '../modules/permissions/db/agent-group-members.js';
 
@@ -61,6 +62,10 @@ it('preserves denials from a host plugin registered before permissions and from 
       {
         name: 'fixture-allowlist',
         register({ router }) {
+          router.addSenderResolver(() => null);
+          router.addSenderScopeGate((_event, id) =>
+            id === 'testchat:scope-denied' ? { allowed: false, reason: 'host scope' } : { allowed: true },
+          );
           router.addAccessGate((_event, id) => {
             checked.push(id);
             return id === 'testchat:blocked' ? { allowed: false, reason: 'not listed' } : { allowed: true };
@@ -94,11 +99,11 @@ it('preserves denials from a host plugin registered before permissions and from 
       priority: 0,
       created_at,
     });
-    for (const id of ['testchat:blocked', 'testchat:allowed']) {
+    for (const id of ['testchat:blocked', 'testchat:scope-denied', 'testchat:allowed']) {
       await createUser({ id, kind: 'testchat', display_name: null, created_at });
       await addMember({ user_id: id, agent_group_id: 'ag', added_by: null, added_at: created_at });
     }
-    const inbound = (id: string) =>
+    const inbound = (id: string, ambient = false) =>
       routeInbound({
         channelType: 'testchat',
         platformId: 'room',
@@ -108,7 +113,8 @@ it('preserves denials from a host plugin registered before permissions and from 
           kind: 'chat-sdk',
           content: JSON.stringify({ sender: 'allowed', author: { userId: id }, text: 'fixture message' }),
           timestamp: created_at,
-          isMention: true,
+          isMention: !ambient,
+          isBackfill: ambient,
           isGroup: true,
         },
       });
@@ -117,6 +123,21 @@ it('preserves denials from a host plugin registered before permissions and from 
     expect(await findSession('mg', null)).toBeUndefined();
     await inbound('not-a-member');
     expect(await findSession('mg', null)).toBeUndefined();
+    expect(() => setAccessGate(() => ({ allowed: true }))).toThrow(/already installed/);
+    expect(() => setSenderResolver(() => null)).toThrow(/already installed/);
+    expect(() => setSenderScopeGate(() => ({ allowed: true }))).toThrow(/already installed/);
+    await inbound('scope-denied');
+    expect(await findSession('mg', null)).toBeUndefined();
+    await getDb().run("UPDATE messaging_groups SET unknown_sender_policy='request_approval' WHERE id='mg'");
+    for (const id of ['scope-denied', 'blocked', 'not-a-member']) await inbound(id, true);
+    expect(await findSession('mg', null)).toBeUndefined();
+    expect(await getDb().all('SELECT id FROM pending_sender_approvals')).toHaveLength(0);
+    await getDb().run("UPDATE messaging_groups SET unknown_sender_policy='public' WHERE id='mg'");
+    await getDb().run("UPDATE messaging_group_agents SET sender_scope='known' WHERE id='wire'");
+    await inbound('not-a-member', true);
+    expect(await findSession('mg', null)).toBeUndefined();
+    await inbound('allowed', true);
+    expect(await findSession('mg', null)).toBeDefined();
     await inbound('allowed');
     expect((await findSession('mg', null))?.agent_group_id).toBe('ag');
   } finally {

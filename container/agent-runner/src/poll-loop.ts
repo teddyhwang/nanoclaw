@@ -66,6 +66,7 @@ import { TIMEZONE } from './timezone.js';
 import { recordChatReply } from './recent-reply.js';
 import { findQueuedGeneratedImage, recordQueuedGeneratedImage } from './generated-image-delivery.js';
 import fs from 'fs';
+import { readInboxFile } from './inbox-file.js';
 import path from 'path';
 import {
   formatMessages,
@@ -561,7 +562,9 @@ function loadImageBlocks(refs: InboundImageRef[]): ImageContentBlock[] {
   const blocks: ImageContentBlock[] = [];
   for (const ref of refs) {
     try {
-      const buffer = fs.readFileSync(ref.absolutePath);
+      if (!ref.absolutePath.startsWith('/workspace/')) continue;
+      const buffer = readInboxFile(ref.messageId, ref.absolutePath.slice('/workspace/'.length), 8 * 1024 * 1024);
+      if (!buffer) continue;
       blocks.push({
         type: 'image',
         source: {

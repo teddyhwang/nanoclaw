@@ -1,4 +1,4 @@
-import fs from 'fs';
+import { inboxPath, readInboxFile } from './inbox-file.js';
 import path from 'path';
 
 import { findByRouting } from './destinations.js';
@@ -26,7 +26,7 @@ export function isSessionEcho(msg: MessageInRow): boolean {
 
 /**
  * Content flag the runner sets on its own failure notices. The host passes
- * a2a content through unchanged, so the flag reaches the receiving agent and
+ * this boolean through on validated peer messages, so the receiving agent recognizes it and
  * a failure there sends no notice back (never answer an error with an error).
  */
 export const FAILURE_NOTICE_FIELD = 'failureNotice';
@@ -511,7 +511,7 @@ function formatSingleChat(msg: MessageInRow): string {
   const replyAttr = replyId ? ` reply_to="${escapeXml(replyId)}"` : '';
   const replyPrefix = formatReplyContext(content.replyTo);
   const linksSuffix = formatLinks(content.links, text);
-  const attachmentsSuffix = formatAttachments(content.attachments);
+  const attachmentsSuffix = formatAttachments(content.attachments, msg.id);
   const appContextSuffix = formatAppContext(content.app_context);
 
   const fromAttr = originAttr(msg);
@@ -852,7 +852,7 @@ function isTextEligible(att: any): boolean {
  * back to the path/url marker.
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function readInlineText(att: any): string | null {
+function readInlineText(att: any, messageId: string | undefined, root: string): string | null {
   if (typeof att?.data === 'string' && att.data.length > 0) {
     // Base64-encoded length × 3/4 ≈ decoded length. Cheap pre-flight check
     // to avoid materializing 5 MB into a Buffer just to throw it away.
@@ -866,15 +866,9 @@ function readInlineText(att: any): string | null {
       return null;
     }
   }
-  if (typeof att?.localPath === 'string' && att.localPath.length > 0) {
-    const abs = att.localPath.startsWith('/') ? att.localPath : `/workspace/${att.localPath}`;
-    try {
-      const stat = fs.statSync(abs);
-      if (!stat.isFile() || stat.size > TEXT_INLINE_MAX_BYTES) return null;
-      return decodeAttachmentText(fs.readFileSync(abs));
-    } catch {
-      return null;
-    }
+  if (messageId && typeof att?.localPath === 'string') {
+    const bytes = readInboxFile(messageId, att.localPath, TEXT_INLINE_MAX_BYTES, root);
+    return bytes ? decodeAttachmentText(bytes) : null;
   }
   return null;
 }
@@ -887,18 +881,14 @@ function decodeAttachmentText(buffer: Buffer): string {
 }
 
 /**
- * Render the full `<attached_file>` block — name + path attributes plus
- * the decoded body. The body's only escape concern is a literal
- * `</attached_file>` substring sneaking in from a malicious file; we
- * neutralize it the same way v1 did so the closing tag remains
- * unambiguous. Other XML-special chars stay raw inside the body so the
- * agent reads the file's actual contents.
+ * Attachment names, paths and contents are data, never part of the
+ * surrounding message protocol.
  */
 function formatInlineTextAttachmentBlock(name: string, workspacePath: string, text: string): string {
   return [
-    `[Attached file content: ${name}]`,
+    `[Attached file content: ${escapeXml(name)}]`,
     `<attached_file name="${escapeXml(name)}" path="${escapeXml(workspacePath)}">`,
-    text.replace(/<\/attached_file>/gi, '<\\/attached_file>'),
+    escapeXml(text),
     '</attached_file>',
   ].join('\n');
 }
@@ -921,12 +911,12 @@ export const UNSAVED_ATTACHMENT_NOTE =
   'not received; the file could not be saved. If it matters, say so and ask the user to resend';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-export function formatAttachments(attachments: any[] | undefined): string {
+export function formatAttachments(attachments: any[] | undefined, messageId?: string, root = '/workspace'): string {
   if (!Array.isArray(attachments) || attachments.length === 0) return '';
   const parts = attachments.map((a) => {
     const name = a.name || a.filename || 'attachment';
     const type = String(a.type || 'file');
-    const localPath = a.localPath ? `/workspace/${a.localPath}` : '';
+    const localPath = inboxPath(a.localPath, messageId) ?? '';
     const url = a.url || '';
     // No saved file and no URL: the host could not save the bytes (name
     // collision, write failure, failed download). Say so plainly — a bare
@@ -938,7 +928,7 @@ export function formatAttachments(attachments: any[] | undefined): string {
       const recovered =
         ((type === 'audio' || type === 'voice') && typeof a.transcript === 'string' && a.transcript.trim()) ||
         (type !== 'image' && type !== 'video' && type !== 'audio' && type !== 'voice' && isTextEligible(a)
-          ? readInlineText(a)
+          ? readInlineText(a, messageId, root)
           : null);
       if (!recovered) {
         const lost = `[${escapeXml(type)}: ${escapeXml(name)} — ${UNSAVED_ATTACHMENT_NOTE}]`;
@@ -989,13 +979,9 @@ export function formatAttachments(attachments: any[] | undefined): string {
       return baseMarker;
     }
     if (!isTextEligible(a)) return baseMarker;
-    const text = readInlineText(a);
+    const text = readInlineText(a, messageId, root);
     if (text === null || text.trim().length === 0) return baseMarker;
-    const block = formatInlineTextAttachmentBlock(
-      name,
-      localPath || (a.localPath ? `/workspace/${a.localPath}` : ''),
-      text,
-    );
+    const block = formatInlineTextAttachmentBlock(name, localPath, text);
     return `${baseMarker}\n${block}`;
   });
   return '\n' + parts.join('\n');
@@ -1077,13 +1063,14 @@ export function extractImageAttachments(messages: MessageInRow[]): InboundImageR
     if (!Array.isArray(attachments)) continue;
     for (const att of attachments) {
       if (att?.type !== 'image') continue;
-      if (typeof att.localPath !== 'string' || !att.localPath) continue;
+      const absolutePath = inboxPath(att.localPath, msg.id);
+      if (!absolutePath) continue;
       const mediaType = normalizeMediaType(att.mimeType);
       if (!mediaType) continue;
       refs.push({
         messageId: msg.id,
         name: att.name || att.filename || 'image',
-        absolutePath: `/workspace/${att.localPath}`,
+        absolutePath,
         mediaType,
       });
     }

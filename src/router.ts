@@ -59,9 +59,8 @@ export type SenderResolverFn = (event: InboundEvent) => string | null | Promise<
 let senderResolver: SenderResolverFn | null = null;
 
 export function setSenderResolver(fn: SenderResolverFn): void {
-  if (senderResolver) {
-    log.warn('Sender resolver overwritten');
-  }
+  if (senderResolver && senderResolver !== fn)
+    throw new Error('Sender resolver already installed; register with addSenderResolver');
   senderResolver = fn;
 }
 
@@ -81,14 +80,13 @@ export type AccessGateFn = (
   userId: string | null,
   mg: MessagingGroup,
   agentGroupId: string,
+  intent?: 'engage' | 'context',
 ) => AccessGateResult | Promise<AccessGateResult>;
 
 let accessGate: AccessGateFn | null = null;
 
 export function setAccessGate(fn: AccessGateFn): void {
-  if (accessGate) {
-    log.warn('Access gate overwritten');
-  }
+  if (accessGate && accessGate !== fn) throw new Error('Access gate already installed; register with addAccessGate');
   accessGate = fn;
 }
 
@@ -109,9 +107,8 @@ export type SenderScopeGateFn = (
 let senderScopeGate: SenderScopeGateFn | null = null;
 
 export function setSenderScopeGate(fn: SenderScopeGateFn): void {
-  if (senderScopeGate) {
-    log.warn('Sender-scope gate overwritten');
-  }
+  if (senderScopeGate && senderScopeGate !== fn)
+    throw new Error('Sender scope gate already installed; register with addSenderScopeGate');
   senderScopeGate = fn;
 }
 
@@ -509,8 +506,15 @@ export async function routeInbound(event: InboundEvent): Promise<void> {
       });
     }
 
-    const accessOk = engages && (!accessGate || (await accessGate(event, userId, mg, agent.agent_group_id)).allowed);
-    const scopeOk = engages && (!senderScopeGate || (await senderScopeGate(event, userId, mg, agent)).allowed);
+    // Silent context also enters the session and can stage attachments.
+    // Apply both policies before resolving a session, without prompting
+    // anyone to approve a message that did not address this agent.
+    const accumulate = !engages && !isSelfEcho && agent.ignored_message_policy === 'accumulate';
+    const accessOk =
+      (engages || accumulate) &&
+      (!accessGate ||
+        (await accessGate(event, userId, mg, agent.agent_group_id, engages ? 'engage' : 'context')).allowed);
+    const scopeOk = accessOk && (!senderScopeGate || (await senderScopeGate(event, userId, mg, agent)).allowed);
 
     if (engages && accessOk && scopeOk) {
       await deliverToAgent(
@@ -552,7 +556,7 @@ export async function routeInbound(event: InboundEvent): Promise<void> {
         agentGroupId: agent.agent_group_id,
         messageId: event.message.id,
       });
-    } else if (agent.ignored_message_policy === 'accumulate' && !(engages && (!accessOk || !scopeOk))) {
+    } else if (accumulate && accessOk && scopeOk) {
       // Accumulate stores the message as silent context. We allow it when
       // engagement simply didn't fire, but NOT when engagement fired and
       // the access/scope gate refused — those refusals are security
@@ -724,6 +728,7 @@ async function deliverToAgent(
       return;
     }
     if (gate.action === 'deny') {
+      if (!wake) return;
       log.info('Admin command denied by gate', { command: gate.command, userId, agentGroupId: agent.agent_group_id });
       const adapter = getDeliveryAdapter();
       if (!adapter) {

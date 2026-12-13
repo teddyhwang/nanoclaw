@@ -4,7 +4,11 @@ import { log } from '../../log.js';
 import type { ApprovalHandler } from '../approvals/index.js';
 import { routeAgentMessage, type RoutableAgentMessage } from './agent-route.js';
 
-export const applyA2aMessageGate: ApprovalHandler = async ({ session, payload, approval, notify }) => {
+export const applyA2aMessageGate: ApprovalHandler = async ({ session, payload, approval, notify, userId }) => {
+  if (!userId || userId !== approval.approver_user_id) {
+    await notify('Message not delivered: approval identity changed.');
+    return;
+  }
   const { id, platform_id, content, in_reply_to } = payload;
   if (typeof platform_id !== 'string' || !platform_id) {
     await notify('Message approved but the target agent group was missing from the request.');

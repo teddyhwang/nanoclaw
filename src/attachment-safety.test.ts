@@ -1,4 +1,11 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+
+it('keeps host and runner inbox naming and validation in lockstep', () => {
+  expect(
+    readFileSync(new URL('../container/agent-runner/src/attachment-safety.generated.ts', import.meta.url), 'utf8'),
+  ).toBe(readFileSync(new URL('attachment-safety.ts', import.meta.url), 'utf8'));
+});
 
 import { inboxFolderName, isSafeAttachmentName } from './attachment-safety.js';
 

@@ -18,6 +18,11 @@ import type { PendingApproval, Session } from '../../types.js';
 // The folder-dedupe loop is disk-aware (A4): point GROUPS_DIR at a temp root
 // so the residue-skip test controls what is on disk. Absent for every other
 // test, so their behavior is unchanged.
+const adminCheck = vi.hoisted(() => vi.fn().mockResolvedValue(true));
+vi.mock('../permissions/db/user-roles.js', async (orig) => ({
+  ...(await orig<typeof import('../permissions/db/user-roles.js')>()),
+  hasAdminPrivilege: adminCheck,
+}));
 const A2A_TEST_ROOT = '/tmp/nanoclaw-test-a2a-create-agent';
 vi.mock('../../config.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../config.js')>()),
@@ -140,10 +145,10 @@ function liveGrant(approvalId: string, payload: Record<string, unknown>): Pendin
     platform_id: null,
     platform_message_id: null,
     expires_at: null,
-    status: 'pending',
+    status: 'approved',
     title: '',
     options_json: '[]',
-    approver_user_id: null,
+    approver_user_id: 'telegram:admin',
   } as PendingApproval;
   liveApprovals.set(approvalId, row);
   return row;
@@ -477,6 +482,30 @@ describe('create_agent — approved replay (grant-carrying re-entry)', () => {
     expect(mockCreateAgentGroup).toHaveBeenCalledTimes(1);
     expect(mockRequestApproval).not.toHaveBeenCalled(); // no second card
   });
+
+  it.each(['role revoked', 'expired', 'not approved', 'new instructions', 'other session'] as const)(
+    'refuses replay after %s even with a scope upgrade',
+    async (reason) => {
+      mockGetContainerConfig.mockReturnValue({ cli_scope: 'global' });
+      const payload = { name: 'Scout', instructions: 'help' };
+      const approval = liveGrant('appr-changed', payload);
+      if (reason === 'role revoked') adminCheck.mockResolvedValueOnce(false);
+      if (reason === 'expired') approval.created_at = new Date(Date.now() - 16 * 60_000).toISOString();
+      if (reason === 'not approved') approval.status = 'pending';
+      if (reason === 'other session') approval.session_id = 'other';
+      if (reason === 'new instructions') payload.instructions = 'changed';
+      await approvalHandlers.get('create_agent')!({
+        session: SESSION,
+        payload,
+        approval,
+        userId: 'telegram:admin',
+        notify: vi.fn(),
+      });
+      if (reason === 'role revoked') expect(adminCheck).toHaveBeenCalledWith('telegram:admin', SESSION.agent_group_id);
+      expect(mockCreateAgentGroup).not.toHaveBeenCalled();
+      expect(mockRequestApproval).not.toHaveBeenCalled();
+    },
+  );
 
   it('dead grant (row already resolved) refuses the replay', async () => {
     mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
