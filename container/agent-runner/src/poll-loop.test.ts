@@ -17,6 +17,7 @@ import { MockProvider } from './providers/mock.js';
 import {
   prependDeliveryFeedback,
   shouldSendErrorResponseForBatch,
+  deliverMidTurnBlocks,
   dispatchResultText,
   isAwaitingSensitiveConfirmation,
   shouldKeepaliveBridge,
@@ -2239,6 +2240,20 @@ describe('dispatchResultText — local-file-link salvage', () => {
     fs.writeFileSync(full, contents);
     return full;
   };
+
+  it.each(['stream', 'result'])('sweeps decoded links only after removing private %s text', async (path) => {
+    const file = workspaceFile('sample.pdf');
+    const hidden = workspaceFile('draft.pdf');
+    const block =
+      `<message to="nicole-dm">&lt;internal&gt;[draft](sandbox:${hidden})&lt;/internal&gt;` +
+      `[Q&amp;A](sandbox&#58;${file})</message>`;
+    if (path === 'stream') await deliverMidTurnBlocks(block, ROUTING);
+    else await dispatchResultText(block, ROUTING);
+
+    const chat = getUndeliveredMessages().filter((row) => row.kind === 'chat');
+    expect(chat).toHaveLength(1);
+    expect(JSON.parse(chat[0].content)).toEqual({ text: 'Q&A', files: ['sample.pdf'] });
+  });
 
   it('delivers the linked files as attachments and drops the sandbox: markup', async () => {
     const pdf = workspaceFile('card-print.pdf', 'PDF');

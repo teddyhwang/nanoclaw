@@ -3096,6 +3096,13 @@ function stripInternalSpansForDelivery(input: string): string {
   return open ? withoutClosed.slice(0, open.index) : withoutClosed;
 }
 
+/** Decode only the parsed body, never the envelope or a partial stream fragment. */
+function prepareMessageBody(rawBody: string) {
+  const decoded = decodeXmlEscapedMessageBody(rawBody);
+  const visible = stripInternalTags(stripInternalSpansForDelivery(decoded));
+  return { visible, ...sweepLocalFileLinks(stripHarnessTagArtifacts(visible)) };
+}
+
 /** Index where an unresolved streamed construct begins. */
 export function unresolvedTailStart(input: string): number {
   const masked = input.replace(INTERNAL_SPAN_RE, (match) => ' '.repeat(match.length));
@@ -3350,9 +3357,8 @@ export async function deliverMidTurnBlocks(
       continue;
     }
 
-    const rawBody = stripInternalTags(block.body);
-    const swept = sweepLocalFileLinks(stripHarnessTagArtifacts(rawBody));
-    const body = decodeXmlEscapedMessageBody(swept.text);
+    const swept = prepareMessageBody(block.body);
+    const body = swept.text;
     if (!body && swept.links.length === 0) {
       log(`Mid-turn <message to="${block.to}"> empty after sanitization — skipped`);
       continue;
@@ -3482,9 +3488,8 @@ export async function dispatchResultText(
       continue;
     }
 
-    const rawBody = stripInternalTags(block.body);
-    const swept = sweepLocalFileLinks(stripHarnessTagArtifacts(rawBody));
-    const body = decodeXmlEscapedMessageBody(swept.text);
+    const swept = prepareMessageBody(block.body);
+    const body = swept.text;
     const destination = findByName(block.to);
     if (!destination) {
       log(`Unknown destination in <message to="${block.to}">, dropping block`);
@@ -3534,7 +3539,7 @@ export async function dispatchResultText(
 
     const delivered = await sendToDestination(destination, body, routing, block.replyToSeq, swept.links);
     if (!delivered.sent) {
-      scratchpadParts.push(`[dropped: ${delivered.reason} for "${block.to}"] ${rawBody}`);
+      scratchpadParts.push(`[dropped: ${delivered.reason} for "${block.to}"] ${swept.visible}`);
       dropped.push({
         detail: `<message to="${block.to}"> could not be posted (${delivered.reason ?? 'not deliverable'})`,
         feedbackRecorded: true,

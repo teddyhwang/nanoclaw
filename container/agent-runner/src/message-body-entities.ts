@@ -2,11 +2,8 @@
  * Decode XML character escapes the model applied to a `<message>` body.
  *
  * Agents answer inside `<message to="name">…</message>` and read their context
- * as XML (`formatter.ts` escapes `&`, `<`, `>` and `"` there), so a model
- * sometimes XML-escapes the body it writes: the calendar title "Wings, VR &
- * Drinks" came back as "Wings, VR &amp; Drinks" and was posted and stored that
- * way (Tico Telegram week-ahead digest, Nov 15 2026, message -5588587578:2961).
- * The tag is our wrapper, so its body is decoded once, like an XML parser would.
+ * as XML, so a model sometimes XML-escapes the body it writes. Decode once
+ * before delivery cleanup, without interpreting the result as another envelope.
  *
  * Guarded so literal text survives:
  * - Only when every `&` in the prose starts a known XML escape (`&amp;`,

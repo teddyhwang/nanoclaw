@@ -6,13 +6,11 @@ import { decodeXmlEscapedMessageBody as decode } from './message-body-entities.j
 import { processQuery } from './poll-loop.js';
 import type { AgentQuery, ProviderEvent } from './providers/types.js';
 
-// The model's verbatim line from the Nov 15 2026 Tico week-ahead digest
-// (Pi transcript, assistant text inside <message to="tico">).
-const DIGEST_LINE = '• 5:30 PM — Boys Night — Wings, VR &amp; Drinks (optional food at 5:30; VR at 7)';
+const DIGEST_LINE = '• **Q&amp;A** — `&lt;example&gt;` — &amp;lt;literal&amp;gt;';
 
 describe('decodeXmlEscapedMessageBody', () => {
-  it('decodes the incident line to the calendar title', () => {
-    expect(decode(DIGEST_LINE)).toBe('• 5:30 PM — Boys Night — Wings, VR & Drinks (optional food at 5:30; VR at 7)');
+  it('preserves formatting, code and one layer of intentional escaping', () => {
+    expect(decode(DIGEST_LINE)).toBe('• **Q&A** — `&lt;example&gt;` — &lt;literal&gt;');
   });
 
   it.each([
@@ -70,7 +68,7 @@ describe('escaped <message> body reaches messages_out as visible text (wiring)',
     getInboundDb()
       .prepare(
         `INSERT INTO destinations (name, display_name, type, channel_type, platform_id, agent_group_id)
-         VALUES ('tico', 'tico', 'channel', 'telegram', 'telegram:-100', NULL)`,
+         VALUES ('test-chat', 'test-chat', 'channel', 'telegram', 'telegram:-100', NULL)`,
       )
       .run();
     const routing = {
@@ -82,7 +80,7 @@ describe('escaped <message> body reaches messages_out as visible text (wiring)',
     };
 
     await processQuery(
-      resultQuery(`<message to="tico">Friday, Nov 20\n${DIGEST_LINE}</message>`),
+      resultQuery(`<message to="test-chat">Summary\n${DIGEST_LINE}</message>`),
       routing,
       ['m1'],
       'pi',
@@ -94,7 +92,6 @@ describe('escaped <message> body reaches messages_out as visible text (wiring)',
     const out = getUndeliveredMessages().filter((row) => row.kind === 'chat');
     expect(out).toHaveLength(1);
     const text = JSON.parse(out[0].content).text as string;
-    expect(text).toContain('Wings, VR & Drinks');
-    expect(text).not.toContain('&amp;');
+    expect(text).toBe('Summary\n• **Q&A** — `&lt;example&gt;` — &lt;literal&gt;');
   });
 });

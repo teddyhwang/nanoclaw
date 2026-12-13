@@ -3,7 +3,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import { initTestSessionDb, closeSessionDb, getInboundDb } from './mailbox/sqlite/connection.js';
 import { getUndeliveredMessages } from './db/messages-out.js';
 import { stripHarnessTagArtifacts } from './harness-tag-strip.js';
-import { processQuery } from './poll-loop.js';
+import { deliverMidTurnBlocks, dispatchResultText, processQuery } from './poll-loop.js';
 import type { AgentQuery, ProviderEvent } from './providers/types.js';
 import { GENERIC_FAILURE_NOTICE } from './formatter.js';
 
@@ -96,6 +96,28 @@ describe('stripHarnessTagArtifacts', () => {
 // Mid-turn sanitization is covered in poll-loop.midturn.test.ts; provider billing
 // errors are covered separately in providers/claude.errors.test.ts.
 describe('harness tag artifacts stripped from deliveries (wiring)', () => {
+  it.each(['stream', 'result', 'recovered'])('cleans decoded %s bodies exactly once', async (path) => {
+    getInboundDb()
+      .prepare(
+        `INSERT INTO destinations (name, display_name, type, channel_type, platform_id, agent_group_id)
+         VALUES ('test-chat', 'test-chat', 'channel', 'discord', 'chan-1', NULL)`,
+      )
+      .run();
+    const prefix = '<message to="test-chat">**Q&amp;A** &lt;inter';
+    const suffix =
+      'nal role=&quot;note&quot;&gt;draft&lt;/internal&gt;`&lt;dispatch&gt;` &amp;lt;literal&amp;gt;\n' +
+      '&#60;/parameter&#62;&lt;internal&gt;unfinished';
+    if (path === 'stream') {
+      const { tail } = await deliverMidTurnBlocks(prefix, ROUTING);
+      await deliverMidTurnBlocks(`${suffix}</message>`, ROUTING, undefined, tail);
+    } else {
+      await dispatchResultText(prefix + suffix + (path === 'result' ? '</message>' : ''), ROUTING);
+    }
+    const chat = getUndeliveredMessages().filter((row) => row.kind === 'chat');
+    expect(chat).toHaveLength(1);
+    expect(JSON.parse(chat[0].content).text).toBe('**Q&A** `&lt;dispatch&gt;` &lt;literal&gt;');
+  });
+
   it('sanitizes a <message> block body before it reaches messages_out', async () => {
     getInboundDb()
       .prepare(
