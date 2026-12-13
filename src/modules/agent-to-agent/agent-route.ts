@@ -33,7 +33,12 @@ import { getSession } from '../../db/sessions.js';
 import { requestWake } from '../../request-wake.js';
 import { GuardDenyError, guard } from '../../guard/index.js';
 import { log } from '../../log.js';
-import { resolveSession, sessionDir, withExistingMailboxSession, writeSessionMessage } from '../../session-manager.js';
+import {
+  resolveSession,
+  sessionDir,
+  withExistingMailboxSession,
+  writeSessionMessageOnce,
+} from '../../session-manager.js';
 import type { PendingApproval, Session } from '../../types.js';
 import { requestApproval } from '../approvals/index.js';
 import { A2A_MESSAGE_GATE_ACTION, a2aSend } from './guard.js';
@@ -271,7 +276,18 @@ export async function routeAgentMessage(
     return;
   }
 
-  await performAgentRoute(msg, session, targetAgentGroupId, snapshot);
+  // Only the live, guard-validated approval identifies a host operation.
+  // Scope deduplication to a target mailbox, not a guessed conversation.
+  // File transfers need fresh directories: reusing a partially populated
+  // directory after an interrupted copy could drop approved attachments.
+  const replayId =
+    opts.grant && !envelope.files.length
+      ? 'a2a-' +
+        createHash('sha256')
+          .update(JSON.stringify([session.id, opts.grant.approval_id]))
+          .digest('hex')
+      : undefined;
+  await performAgentRoute(msg, session, targetAgentGroupId, snapshot, replayId);
 }
 
 const GATE_CARD_TITLE = 'Message approval';
@@ -337,12 +353,21 @@ async function performAgentRoute(
   session: Session,
   targetAgentGroupId: string,
   snapshot: Snapshot,
+  replayId?: string,
 ): Promise<void> {
   // A chat delete can remove the target session while the write is landing, which
   // leaves the message in an inbox nothing reads; route it once more if so.
   for (let attempt = 1; attempt <= 2; attempt++) {
     const targetSession = await resolveTargetSession(msg, session, targetAgentGroupId);
-    const a2aMsgId = `a2a-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const a2aMsgId = replayId ?? `a2a-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    if (replayId) {
+      // Avoid charging another peer wake for a committed delivery. Concurrent
+      // callbacks can both miss here; the mailbox insert below is authoritative.
+      const origin = await withExistingMailboxSession(targetAgentGroupId, targetSession.id, (mailbox) =>
+        mailbox.getInboundSourceSessionId(replayId),
+      );
+      if (origin === session.id) return;
+    }
 
     // If the source message references files (via `send_file`), forward the
     // bytes from the source's outbox into the target's inbox so the target
@@ -357,7 +382,7 @@ async function performAgentRoute(
       throw new GuardDenyError('Agent peer wake circuit open');
     const forwardedContent = forwardFileAttachments(msg, a2aMsgId, snapshot, targetAgentGroupId, targetSession.id);
 
-    await writeSessionMessage(targetAgentGroupId, targetSession.id, {
+    const { inserted } = await writeSessionMessageOnce(targetAgentGroupId, targetSession.id, {
       id: a2aMsgId,
       kind: 'chat',
       timestamp: new Date().toISOString(),
@@ -367,6 +392,8 @@ async function performAgentRoute(
       content: forwardedContent,
       sourceSessionId: session.id,
     });
+    // Pending rows are reconciled independently, including after a failed wake.
+    if (replayId && !inserted) return;
     log.info('Agent message routed', {
       from: session.agent_group_id,
       to: targetAgentGroupId,

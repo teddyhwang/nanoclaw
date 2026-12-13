@@ -10,6 +10,7 @@ import { getMessagePolicy, removeMessagePolicy, setMessagePolicy } from './db/ag
 import { applyA2aMessageGate } from './message-gate.js';
 import { initTestDb, closeDb, runMigrations, createAgentGroup } from '../../db/index.js';
 import { getDb } from '../../db/connection.js';
+import { wakeContainer } from '../../container-runner.js';
 import { createPendingApproval, createSession, deletePendingApproval, getPendingApproval } from '../../db/sessions.js';
 import { requestApproval } from '../approvals/index.js';
 import { inboundDbPath } from '../../mailbox/sqlite/paths.js';
@@ -28,12 +29,12 @@ vi.mock('../approvals/index.js', async (importActual) => {
   return { ...actual, requestApproval: vi.fn().mockResolvedValue(undefined) };
 });
 
+const TEST_DIR = vi.hoisted(() => `/tmp/nanoclaw-test-a2a-gate-${crypto.randomUUID()}`);
 vi.mock('../../config.js', async () => {
   const actual = await vi.importActual('../../config.js');
-  return { ...actual, DATA_DIR: '/tmp/nanoclaw-test-a2a-gate' };
+  return { ...actual, DATA_DIR: TEST_DIR };
 });
 
-const TEST_DIR = '/tmp/nanoclaw-test-a2a-gate';
 const A = 'ag-A';
 const B = 'ag-B';
 
@@ -245,6 +246,27 @@ describe('agent message policies', () => {
     expect(notify).not.toHaveBeenCalled();
     // The hold is satisfied by the grant — no second card.
     expect(requestApproval).not.toHaveBeenCalled();
+  });
+
+  it('deduplicates an approved text replay per mailbox, not by outbound id or content', async () => {
+    await setMessagePolicy(A, B, 'telegram:dana', now());
+    const payload = { id: 'same', platform_id: B, content: 'repeat', in_reply_to: null };
+    const first = await seedA2aHold('first', payload);
+    const second = await seedA2aHold('second', payload);
+    vi.mocked(wakeContainer).mockClear();
+    const replay = (grant: PendingApproval) => routeAgentMessage(payload, SA, { grant });
+    await replay(first);
+    sendBudget.clear();
+    await replay(first);
+    expect(readInbound(B, SB.id)).toHaveLength(1);
+    expect(wakeContainer).toHaveBeenCalledTimes(1);
+    expect(await getDb().all('SELECT seq FROM peer_wake_reservations')).toHaveLength(1);
+
+    await Promise.all([replay(second), replay(second)]);
+    expect(readInbound(B, SB.id)).toHaveLength(2);
+    expect(wakeContainer).toHaveBeenCalledTimes(2);
+    await deleteDestination(A, 'b');
+    await expect(replay(first)).rejects.toThrow(/unauthorized agent-to-agent/);
   });
 
   it('destination revoked between hold and approve → refused cleanly, requester told, nothing delivered', async () => {
