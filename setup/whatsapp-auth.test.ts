@@ -1,5 +1,7 @@
 import { EventEmitter } from 'events';
 import fs from 'fs';
+import os from 'os';
+import path from 'path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -13,7 +15,14 @@ type MockSocket = {
 // Baileys and pino are installed by /add-whatsapp, not by trunk, so both are mocked.
 const sockets: MockSocket[] = [];
 // store/auth/creds.json as the step would read it; a creds write that lands updates it.
-let disk: string | undefined;
+let root: string;
+let store: string;
+let auth: string;
+let codeFile: string;
+let previousMask: number;
+function save(data: string): void {
+  fs.writeFileSync(path.join(auth, 'creds.json'), data);
+}
 vi.mock('@whiskeysockets/baileys', () => ({
   makeWASocket: vi.fn((config: { auth: { creds: Creds } }) => {
     const ev = new EventEmitter();
@@ -39,7 +48,7 @@ vi.mock('@whiskeysockets/baileys', () => ({
   makeCacheableSignalKeyStore: vi.fn(() => ({})),
   useMultiFileAuthState: vi.fn(async () => {
     const creds = {};
-    return { state: { creds, keys: {} }, saveCreds: vi.fn(async () => void (disk = JSON.stringify(creds))) };
+    return { state: { creds, keys: {} }, saveCreds: vi.fn(async () => save(JSON.stringify(creds))) };
   }),
 }));
 vi.mock('pino', () => ({ pino: () => ({}) }));
@@ -81,7 +90,7 @@ type Method = (typeof METHODS)[number];
 const PAIRED: Creds = { me: { id: `${PHONE}:7@s.whatsapp.net` }, account: { details: 'signed-device-identity' } };
 const REQUESTED_CODE: Creds = { me: { id: `${PHONE}@s.whatsapp.net`, name: '~' } };
 
-const authState = (creds: Creds, saveCreds: () => Promise<void> = async () => void (disk = JSON.stringify(creds))) =>
+const authState = (creds: Creds, saveCreds: () => Promise<void> = async () => save(JSON.stringify(creds))) =>
   ({ state: { creds, keys: {} }, saveCreds }) as never;
 
 const close = (sock: MockSocket, statusCode: number, message: string) => () =>
@@ -112,7 +121,7 @@ async function connected(method: Method = 'qr'): Promise<MockSocket> {
 /** WhatsApp restarts the stream (515) and the step reconnects; `saved` is what it reads from store/auth/. */
 async function reconnectedAfter515(method: Method, saved: Creds, saveCreds?: () => Promise<void>): Promise<MockSocket> {
   const first = await connected(method);
-  disk = JSON.stringify(saved);
+  save(JSON.stringify(saved));
   vi.mocked(useMultiFileAuthState).mockResolvedValueOnce(authState({ ...saved }, saveCreds));
   expect(close(first, 515, 'Stream Errored (restart required)')).not.toThrow();
   await vi.waitFor(() => expect(makeWASocket).toHaveBeenCalledTimes(2));
@@ -124,7 +133,13 @@ const realReadFileSync = fs.readFileSync;
 
 beforeEach(() => {
   sockets.length = 0;
-  disk = undefined;
+  root = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-modes-'));
+  store = path.join(root, 'store');
+  auth = path.join(store, 'auth');
+  codeFile = path.join(store, 'pairing-code.txt');
+  fs.mkdirSync(auth, { recursive: true });
+  previousMask = process.umask(0o022);
+  vi.spyOn(process, 'cwd').mockReturnValue(root);
   vi.clearAllMocks();
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   // Nothing reaches the network: any tracker fetch fails and the mocked Baileys lookup answers.
@@ -134,14 +149,6 @@ beforeEach(() => {
       throw new TypeError('offline in tests');
     }),
   );
-  vi.spyOn(fs, 'existsSync').mockReturnValue(false);
-  vi.spyOn(fs, 'mkdirSync').mockReturnValue(undefined);
-  vi.spyOn(fs, 'writeFileSync').mockReturnValue(undefined);
-  vi.spyOn(fs, 'readFileSync').mockImplementation(((file: fs.PathOrFileDescriptor, options?: never) => {
-    if (!String(file).endsWith('creds.json')) return realReadFileSync(file, options);
-    if (disk === undefined) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
-    return disk;
-  }) as typeof fs.readFileSync);
   vi.spyOn(process, 'exit').mockImplementation((code) => {
     throw new Exit(code);
   });
@@ -151,12 +158,83 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  process.umask(previousMask);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+describe('private setup store', () => {
+  const mode = (file: string) => fs.lstatSync(file).mode & 0o7777;
+
+  it('creates private directories, code and library files under a permissive mask', async () => {
+    fs.rmSync(store, { recursive: true });
+    process.umask(0);
+    await connected('pairing-code');
+    expect(process.umask()).toBe(0o077);
+    expect([store, auth].map(mode)).toEqual([0o700, 0o700]);
+    expect([codeFile, path.join(auth, 'creds.json')].map(mode)).toEqual([0o600, 0o600]);
+  });
+
+  it('repairs existing modes before skipping and restores the caller mask', async () => {
+    save(JSON.stringify(PAIRED));
+    const key = path.join(auth, 'key.json');
+    fs.writeFileSync(key, 'fixture');
+    fs.writeFileSync(codeFile, 'fixture');
+    const files = [key, codeFile, path.join(auth, 'creds.json')];
+    for (const entry of [store, auth, ...files]) fs.chmodSync(entry, 0o755);
+    await run([]);
+    expect(process.umask()).toBe(0o022);
+    expect([store, auth].map(mode)).toEqual([0o700, 0o700]);
+    expect(files.map(mode)).toEqual([0o600, 0o600, 0o600]);
+    expect(fs.readFileSync(key, 'utf8')).toBe('fixture');
+    expect(makeWASocket).not.toHaveBeenCalled();
+  });
+
+  it.each(['store', 'store/auth', 'store/auth/creds.json', 'store/auth/key.json', 'store/pairing-code.txt'])(
+    'rejects a link at %s',
+    async (name) => {
+      const entry = path.join(root, name);
+      const target = path.join(root, 'target');
+      if (fs.existsSync(entry)) fs.renameSync(entry, target);
+      else fs.writeFileSync(target, 'fixture');
+      fs.chmodSync(target, 0o755);
+      fs.symlinkSync(target, entry);
+      await expect(run([])).rejects.toBeInstanceOf(Exit);
+      expect(mode(target)).toBe(0o755);
+      expect(process.umask()).toBe(0o022);
+      expect(useMultiFileAuthState).not.toHaveBeenCalled();
+    },
+  );
+
+  it('truncates an existing code only after making it private', async () => {
+    fs.writeFileSync(codeFile, 'longer fixture', { mode: 0o644 });
+    await connected('pairing-code');
+    expect(mode(codeFile)).toBe(0o600);
+    expect(fs.readFileSync(codeFile, 'utf8')).toBe('ABCD1234');
+  });
+
+  it('refuses an ownership mismatch on the opened descriptor', async () => {
+    fs.chmodSync(store, 0o755);
+    const stat = fs.statSync(store);
+    stat.uid += 1;
+    vi.spyOn(fs, 'fstatSync').mockReturnValueOnce(stat);
+    await expect(run([])).rejects.toBeInstanceOf(Exit);
+    expect(mode(store)).toBe(0o755);
+    expect(useMultiFileAuthState).not.toHaveBeenCalled();
+  });
+
+  it('rejects multiply linked files without modifying the other name', async () => {
+    const target = path.join(root, 'target');
+    fs.writeFileSync(target, 'fixture', { mode: 0o644 });
+    fs.linkSync(target, codeFile);
+    await expect(run([])).rejects.toBeInstanceOf(Exit);
+    expect(mode(target)).toBe(0o644);
+    expect(useMultiFileAuthState).not.toHaveBeenCalled();
+  });
 });
 
 describe('whatsapp-auth step', () => {
   it('reports a finished pairing in store/auth/ as already linked', async () => {
-    vi.mocked(fs.existsSync).mockReturnValue(true);
-    disk = JSON.stringify(PAIRED);
+    save(JSON.stringify(PAIRED));
 
     await run(['--method', 'qr']);
 
@@ -167,7 +245,7 @@ describe('whatsapp-auth step', () => {
   });
 
   it('reports a finished pairing with an odd `me` as linked, with no number', async () => {
-    disk = JSON.stringify({ ...PAIRED, me: { id: 14155551234 } });
+    save(JSON.stringify({ ...PAIRED, me: { id: 14155551234 } }));
 
     await run(['--method', 'qr']);
 
@@ -185,8 +263,7 @@ describe('whatsapp-auth step', () => {
     // One still cut short after 1 s may yet hold a link, so it is not cleared.
     ['a creds.json cut short', '{"me":', NOT_JSON],
   ])('%s in store/auth/ is not reported as linked', async (_name, saved, error) => {
-    vi.mocked(fs.existsSync).mockReturnValue(true);
-    disk = saved;
+    save(saved);
 
     const result = run(['--method', 'pairing-code', '--phone', PHONE]).catch((err: unknown) => err);
     await vi.advanceTimersByTimeAsync(1000);
@@ -197,12 +274,10 @@ describe('whatsapp-auth step', () => {
   });
 
   it('does not call a creds.json it may not open damaged', async () => {
-    const read = vi.mocked(fs.readFileSync).getMockImplementation()!;
-    vi.mocked(fs.readFileSync).mockImplementation(((file: fs.PathOrFileDescriptor, options?: never) => {
-      // For example, store/auth/ belongs to the service's user.
-      if (String(file).endsWith('creds.json')) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
-      return read(file, options);
-    }) as typeof fs.readFileSync);
+    save('{}');
+    vi.spyOn(fs, 'readFileSync').mockImplementationOnce(() => {
+      throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+    });
 
     const result = run(['--method', 'qr']).catch((err: unknown) => err);
     await vi.advanceTimersByTimeAsync(1000);
@@ -213,13 +288,11 @@ describe('whatsapp-auth step', () => {
   });
 
   it('judges creds.json by one read, even if a running service rewrites it right after', async () => {
-    vi.mocked(fs.existsSync).mockReturnValue(true);
-    disk = JSON.stringify(PAIRED);
-    const read = vi.mocked(fs.readFileSync).getMockImplementation()!;
-    vi.mocked(fs.readFileSync).mockImplementation(((file: fs.PathOrFileDescriptor, options?: never) => {
-      const data = read(file, options);
+    save(JSON.stringify(PAIRED));
+    vi.spyOn(fs, 'readFileSync').mockImplementationOnce(((file: fs.PathOrFileDescriptor, options?: never) => {
+      const data = realReadFileSync(file, options);
       // The service truncates creds.json to rewrite it just after the step reads it.
-      if (String(file).endsWith('creds.json')) disk = '';
+      save('');
       return data;
     }) as typeof fs.readFileSync);
 
@@ -232,13 +305,12 @@ describe('whatsapp-auth step', () => {
   });
 
   it('reads a creds.json that a running service is rewriting again before judging it', async () => {
-    vi.mocked(fs.existsSync).mockReturnValue(true);
     // Baileys rewrites creds.json in place: for a moment it is empty.
-    disk = '';
+    save('');
 
     const result = run(['--method', 'qr']);
     await vi.advanceTimersByTimeAsync(100);
-    disk = JSON.stringify(PAIRED);
+    save(JSON.stringify(PAIRED));
     await vi.advanceTimersByTimeAsync(200);
     await result;
 
@@ -301,7 +373,7 @@ describe('whatsapp-auth step', () => {
     const saveCreds = () => {
       const snapshot = JSON.stringify(creds);
       return new Promise<void>((resolve, reject) =>
-        writes.push({ resolve: () => ((disk = snapshot), resolve()), reject }),
+        writes.push({ resolve: () => (save(snapshot), resolve()), reject }),
       );
     };
     vi.mocked(useMultiFileAuthState).mockResolvedValueOnce(authState(creds, saveCreds));
@@ -342,7 +414,7 @@ describe('whatsapp-auth step', () => {
     [
       'qr',
       'the pairing is on disk but its write is still running after 5 s',
-      () => ((disk = JSON.stringify(PAIRED)), vi.advanceTimersByTimeAsync(5000)),
+      () => (save(JSON.stringify(PAIRED)), vi.advanceTimersByTimeAsync(5000)),
       PROBABLY_SAVED,
     ],
     // The code request's write is still pending too. The last write holds the whole creds, so it decides.
@@ -364,13 +436,13 @@ describe('whatsapp-auth step', () => {
     [
       'pairing-code',
       'the pairing write cuts creds.json short and fails',
-      (w: Writes) => (w[0].resolve(), (disk = '{"me":'), w[1].reject(enospc)),
+      (w: Writes) => (w[0].resolve(), save('{"me":'), w[1].reject(enospc)),
       UNREADABLE_AFTER,
     ],
     [
       'qr',
       'the pairing write has emptied creds.json and is still running after 5 s',
-      () => ((disk = ''), vi.advanceTimersByTimeAsync(5000)),
+      () => (save(''), vi.advanceTimersByTimeAsync(5000)),
       UNREADABLE_AFTER,
     ],
   ] as const)('%s: after pairing, reports by the creds writes when %s', async (method, _name, settle, message) => {

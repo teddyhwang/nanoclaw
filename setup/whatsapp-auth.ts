@@ -46,8 +46,47 @@ import {
 import { emitStatus } from './status.js';
 import { resolveWaWebVersion, type WaWebVersion } from './whatsapp-auth-version.js';
 
-const AUTH_DIR = path.join(process.cwd(), 'store', 'auth');
-const PAIRING_CODE_FILE = path.join(process.cwd(), 'store', 'pairing-code.txt');
+const { O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_WRONLY, O_CREAT } = fs.constants;
+
+// Check before opening (in particular, never open a FIFO), then verify the
+// actual descriptor before changing permissions or truncating anything.
+function privateEntry<T>(file: string, kind: 'directory' | 'file' | 'write', use: (fd: number) => T): T {
+  const directory = kind === 'directory';
+  const mode = directory ? 0o700 : 0o600;
+  function check(stat: fs.Stats): void {
+    if (stat.uid !== process.geteuid?.() || !(directory ? stat.isDirectory() : stat.isFile() && stat.nlink === 1)) {
+      throw new Error('Unsafe WhatsApp store entry');
+    }
+  }
+  const before = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (before) check(before);
+  const flags = directory ? O_RDONLY | O_DIRECTORY : kind === 'write' ? O_WRONLY | O_CREAT : O_RDONLY;
+  const fd = fs.openSync(file, flags | O_NOFOLLOW | O_NONBLOCK, mode);
+  try {
+    const stat = fs.fstatSync(fd);
+    check(stat);
+    if ((stat.mode & 0o7777) !== mode) fs.fchmodSync(fd, mode);
+    return use(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function checkDirectories(authDir: string, create = false): void {
+  for (const dir of [path.dirname(authDir), authDir]) {
+    if (create && !fs.lstatSync(dir, { throwIfNoEntry: false })) fs.mkdirSync(dir, { mode: 0o700 });
+    privateEntry(dir, 'directory', () => undefined);
+  }
+}
+
+function prepareStore(authDir: string, codeFile: string): void {
+  checkDirectories(authDir, true);
+  // Baileys uses a flat directory and rewrites existing files in place.
+  for (const name of fs.readdirSync(authDir)) {
+    privateEntry(path.join(authDir, name), 'file', () => undefined);
+  }
+  if (fs.lstatSync(codeFile, { throwIfNoEntry: false })) privateEntry(codeFile, 'file', () => undefined);
+}
 const baileysLogger = pino({ level: 'silent' });
 
 type AuthMethod = 'qr' | 'pairing-code';
@@ -66,10 +105,11 @@ type SavedCreds = { account?: unknown; me?: { id?: string } };
  * while a write is rewriting it), or the error that kept it from being opened.
  * Decide from one read only.
  */
-function readSavedCreds(): SavedCreds | 'missing' | 'not-json' | NodeJS.ErrnoException {
+function readSavedCreds(authDir: string): SavedCreds | 'missing' | 'not-json' | NodeJS.ErrnoException {
   let raw: string;
   try {
-    raw = fs.readFileSync(path.join(AUTH_DIR, 'creds.json'), 'utf-8');
+    checkDirectories(authDir);
+    raw = privateEntry(path.join(authDir, 'creds.json'), 'file', (fd) => fs.readFileSync(fd, 'utf-8'));
   } catch (err) {
     return (err as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : (err as NodeJS.ErrnoException);
   }
@@ -82,14 +122,9 @@ function readSavedCreds(): SavedCreds | 'missing' | 'not-json' | NodeJS.ErrnoExc
 }
 
 /** Read the linked number from saved credentials (the success path's fallback). */
-function readAuthedPhoneFromFile(): string {
-  try {
-    const raw = fs.readFileSync(path.join(AUTH_DIR, 'creds.json'), 'utf-8');
-    const creds = JSON.parse(raw) as { me?: { id?: string } };
-    return phoneFromId(creds.me?.id);
-  } catch {
-    return '';
-  }
+function readAuthedPhoneFromFile(authDir: string): string {
+  const creds = readSavedCreds(authDir);
+  return typeof creds === 'object' && 'me' in creds && typeof creds.me?.id === 'string' ? phoneFromId(creds.me.id) : '';
 }
 
 /**
@@ -171,14 +206,38 @@ function parseArgs(args: string[]): { method: AuthMethod; phone?: string } {
 }
 
 export async function run(args: string[]): Promise<void> {
+  // This standalone step owns the process while Baileys creates key files.
+  const previous = process.umask(0o077);
+  try {
+    await authenticate(args);
+  } finally {
+    process.umask(previous);
+  }
+}
+
+async function authenticate(args: string[]): Promise<void> {
   const { method, phone } = parseArgs(args);
+  const AUTH_DIR = path.join(process.cwd(), 'store', 'auth');
+  const PAIRING_CODE_FILE = path.join(process.cwd(), 'store', 'pairing-code.txt');
+  function secureStore(): void {
+    try {
+      prepareStore(AUTH_DIR, PAIRING_CODE_FILE);
+    } catch {
+      emitStatus('WHATSAPP_AUTH', {
+        STATUS: 'failed',
+        ERROR: 'Cannot secure WhatsApp store. Check ownership, permissions and links.',
+      });
+      process.exit(1);
+    }
+  }
+  secureStore();
 
   // Baileys rewrites creds.json in place, so a running service can leave it half
   // written for a moment: read it again, for up to 1 s, before judging it.
-  let saved = readSavedCreds();
+  let saved = readSavedCreds(AUTH_DIR);
   for (let tries = 0; tries < 5 && saved === 'not-json'; tries++) {
     await new Promise((resolve) => setTimeout(resolve, 200));
-    saved = readSavedCreds();
+    saved = readSavedCreds(AUTH_DIR);
   }
   // A file this step can't read may yet hold a link, so never say to clear it.
   if (saved instanceof Error) {
@@ -226,8 +285,6 @@ export async function run(args: string[]): Promise<void> {
     process.exit(1);
   }
 
-  fs.mkdirSync(AUTH_DIR, { recursive: true });
-
   return new Promise<void>((resolve) => {
     const timeout = setTimeout(() => {
       emitStatus('WHATSAPP_AUTH', { STATUS: 'failed', ERROR: 'timeout' });
@@ -240,7 +297,8 @@ export async function run(args: string[]): Promise<void> {
       succeeded = true;
       clearTimeout(timeout);
       try {
-        if (fs.existsSync(PAIRING_CODE_FILE)) fs.unlinkSync(PAIRING_CODE_FILE);
+        checkDirectories(AUTH_DIR);
+        fs.unlinkSync(PAIRING_CODE_FILE);
       } catch {
         // ignore — the pairing code file is best-effort cleanup
       }
@@ -249,14 +307,17 @@ export async function run(args: string[]): Promise<void> {
       // block, instead of the caller reading it back out of store/auth/creds.json.
       emitStatus('WHATSAPP_AUTH', {
         STATUS: 'success',
-        PHONE: phone || readAuthedPhoneFromFile(),
+        PHONE: phone || readAuthedPhoneFromFile(AUTH_DIR),
       });
-      resolve();
-      // Give a moment for creds to flush before exiting.
-      setTimeout(() => process.exit(0), 1000);
+      // Keep the restrictive mask through the final asynchronous writes.
+      setTimeout(() => {
+        resolve();
+        process.exit(0);
+      }, 1000);
     }
 
     async function connectSocket(isReconnect = false): Promise<void> {
+      secureStore();
       const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
       // Only a finished pairing saves `account` (a requested pairing code already
       // saves `me`), so a 515 reconnect finds it on disk; this socket's own
@@ -277,10 +338,14 @@ export async function run(args: string[]): Promise<void> {
 
       // Request pairing code only on first connect (not reconnect after 515).
       if (!isReconnect && method === 'pairing-code' && phone && !state.creds.registered) {
-        setTimeout(async () => {
+        const requestCode = async (): Promise<void> => {
           try {
             const code = await sock.requestPairingCode(phone);
-            fs.writeFileSync(PAIRING_CODE_FILE, code, 'utf-8');
+            checkDirectories(AUTH_DIR);
+            privateEntry(PAIRING_CODE_FILE, 'write', (fd) => {
+              fs.ftruncateSync(fd);
+              fs.writeFileSync(fd, code, 'utf-8');
+            });
             // Render the code as a plain-stdout card so a streaming parent tees
             // it live to the operator; keep the block for block-parsing callers.
             emitStatus('WHATSAPP_AUTH_PAIRING_CODE', { CODE: code });
@@ -290,7 +355,8 @@ export async function run(args: string[]): Promise<void> {
             emitStatus('WHATSAPP_AUTH', { STATUS: 'failed', ERROR: message });
             process.exit(1);
           }
-        }, 3000);
+        };
+        setTimeout(() => void requestCode(), 3000);
       }
 
       sock.ev.on('connection.update', (update) => {
@@ -333,7 +399,7 @@ export async function run(args: string[]): Promise<void> {
           } else if (reason === 515) {
             // 515 = stream error after pairing succeeds but before registration
             // completes. Reconnect to finish the handshake.
-            connectSocket(true);
+            void connectSocket(true);
           } else {
             // Nothing reconnects after any other close (405 = WhatsApp refused this
             // WhatsApp Web version), so waiting would only end in a misleading timeout.
@@ -353,7 +419,7 @@ export async function run(args: string[]): Promise<void> {
               // still running the file could yet change, so the link is only probably saved.
               void settled(saving, 5000).then((done) => {
                 const after = `WhatsApp closed the connection after pairing (${detail})`;
-                const saved = readSavedCreds();
+                const saved = readSavedCreds(AUTH_DIR);
                 if (saved === 'not-json' || saved instanceof Error) {
                   fail(
                     `${after}, but store/auth/creds.json could not be read. Run the step again to check the saved link.`,
@@ -379,6 +445,6 @@ export async function run(args: string[]): Promise<void> {
       });
     }
 
-    connectSocket();
+    void connectSocket();
   });
 }
