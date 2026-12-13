@@ -199,6 +199,8 @@ function extractSenderId(msg: MessageInRow, content: any): string | null {
  * Copied to messages_out by default so responses go back to the sender.
  */
 export interface RoutingContext {
+  /** Normalized principal only when all waking rows agree on one human and route. */
+  senderId?: string;
   platformId: string | null;
   channelType: string | null;
   threadId: string | null;
@@ -309,7 +311,9 @@ export function extractRouting(messages: MessageInRow[]): RoutingContext {
   const firstNonEcho = real.find((m) => !isSessionEcho(m)) ?? nonEcho[0];
   const replyTarget = pickInReplyToMessage(real) ?? pickInReplyToMessage(messages);
   const routeSource = replyTarget ?? firstNonEcho;
+  const senderId = triggeringSender(waking);
   return {
+    ...(senderId ? { senderId } : {}),
     platformId: routeSource?.platform_id ?? null,
     channelType: routeSource?.channel_type ?? null,
     threadId: routeSource?.thread_id ?? null,
@@ -324,6 +328,39 @@ export function extractRouting(messages: MessageInRow[]): RoutingContext {
     failureNoticeWake: waking.length > 0 && waking.every(isFailureNotice),
     ...(isSystemWake(waking) ? { systemWake: true } : {}),
   };
+}
+
+/** Ambient rows can neither supply a principal nor override the triggering sender. */
+function triggeringSender(waking: MessageInRow[]): string | null {
+  const first = waking[0];
+  if (!first?.platform_id || !first.channel_type || first.channel_type === 'agent') return null;
+  let sender: string | null = null;
+  for (const row of waking) {
+    if (
+      row.trigger !== 1 ||
+      (row.kind !== 'chat' && row.kind !== 'chat-sdk') ||
+      row.source_session_id ||
+      row.platform_id !== first.platform_id ||
+      row.channel_type !== first.channel_type ||
+      row.thread_id === undefined ||
+      row.thread_id !== first.thread_id ||
+      isFailureNotice(row) ||
+      isHostSyntheticContent(row.content)
+    )
+      return null;
+    // `sender` can be a display name. Only the native WhatsApp adapter uses it as a participant JID.
+    const content = parseContent(row.content);
+    const ids = [content?.senderId, content?.author?.userId].filter((id) => id != null);
+    if (!ids.length && row.kind === 'chat' && row.channel_type === 'whatsapp') ids.push(content?.sender);
+    if (!ids.length) return null;
+    for (const raw of ids) {
+      if (typeof raw !== 'string' || !raw.trim()) return null;
+      const id = extractSenderId(row, { senderId: raw });
+      if (!id || (sender !== null && sender !== id)) return null;
+      sender = id;
+    }
+  }
+  return sender;
 }
 
 /** True when every waking row is a host-synthesized chat wake (no human input). */
@@ -487,7 +524,7 @@ export function formatMessages(messages: MessageInRow[]): string {
   return header + parts.join('\n\n');
 }
 
-function formatChatMessages(messages: MessageInRow[]): string {
+export function formatChatMessages(messages: MessageInRow[]): string {
   // Each `<message id="..." from="...">...</message>` block is self-contained;
   // concatenating them reads to the agent as a sequence of distinct messages.
   // Earlier revisions wrapped multi-message batches in an outer `<messages>`

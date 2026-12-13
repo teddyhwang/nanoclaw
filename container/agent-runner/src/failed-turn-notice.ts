@@ -8,15 +8,16 @@
  * Sanuki Udon, 2026-10-14: the answer rode in 29 minutes later on an unrelated
  * message), but only by chance, and not at all after a rotation.
  *
- * This records a small marker per chat route in session_state (outbound.db, so
+ * This records a small marker per sender and chat route in session_state (outbound.db, so
  * it is session-scoped and never crosses sessions) and prepends a <system>
- * reminder to the NEXT interactive turn on the SAME route, at most once,
+ * reminder to the SAME sender's next turn on the SAME route, at most once,
  * within a TTL. Other routes sharing the session keep their own marker. It
  * never wakes the agent and never sends anything by itself: it only changes
  * what the next user-initiated turn knows. Retry policy is untouched.
  */
 import { getAgentMailbox } from './mailbox/index.js';
-import type { RoutingContext } from './formatter.js';
+import type { MessageInRow } from './db/messages-in.js';
+import { extractRouting, formatChatMessages, isSessionEcho, type RoutingContext } from './formatter.js';
 
 export const FAILED_TURN_KEY = 'failed_turn_notice';
 /** Older failures are stale: the user has moved on or re-asked. */
@@ -27,6 +28,7 @@ export const FAILED_TURN_EXCERPT_CHARS = 1500;
 const MAX_RECORDS = 8;
 
 export interface FailedTurnRecord {
+  senderId: string;
   platformId: string;
   channelType: string;
   threadId: string | null;
@@ -35,14 +37,25 @@ export interface FailedTurnRecord {
   excerpt: string;
 }
 
+function validKey(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function validSender(value: unknown): value is string {
+  return validKey(value) && /^[^:\s]+:\S+$/.test(value);
+}
+
 /** Only human chat routes qualify: no tasks, no a2a, no failure-notice chains. */
 export function failedTurnEligible(routing: RoutingContext, isTaskTurn: boolean): boolean {
   return (
     !isTaskTurn &&
     !routing.taskFire &&
     !routing.failureNoticeWake &&
-    !!routing.platformId &&
-    !!routing.channelType &&
+    !routing.systemWake &&
+    validSender(routing.senderId) &&
+    validKey(routing.platformId) &&
+    validKey(routing.channelType) &&
+    (routing.threadId === null || validKey(routing.threadId)) &&
     routing.channelType !== 'agent'
   );
 }
@@ -66,30 +79,37 @@ export function requestExcerpt(prompt: string): string {
 
 export function buildFailedTurnRecord(
   routing: RoutingContext,
-  prompts: string | string[],
+  messages: MessageInRow[],
   now: Date = new Date(),
 ): FailedTurnRecord | null {
-  if (!routing.platformId || !routing.channelType) return null;
-  const excerpt = requestExcerpt((Array.isArray(prompts) ? prompts : [prompts]).join('\n'));
+  if (!failedTurnEligible(routing, false) || !Array.isArray(messages)) return null;
+  if (messages.some((row) => !row || typeof row !== 'object')) return null;
+  // Render only verified triggers, never the provider prompt (which includes ambient history).
+  const source = extractRouting(messages);
+  if (!source.senderId || !source.platformId || !source.channelType || !sameRoute(source, routing)) return null;
+  const triggers = messages.filter((m) => m.trigger === 1 && !isSessionEcho(m));
+  const excerpt = requestExcerpt(formatChatMessages(triggers));
   if (!excerpt) return null;
   return {
-    platformId: routing.platformId,
-    channelType: routing.channelType,
-    threadId: routing.threadId ?? null,
+    senderId: source.senderId,
+    platformId: source.platformId,
+    channelType: source.channelType,
+    threadId: source.threadId,
     inReplyTo: routing.inReplyTo ?? null,
     failedAt: now.toISOString(),
     excerpt,
   };
 }
 
-function sameRoute(
-  record: Pick<FailedTurnRecord, 'platformId' | 'channelType' | 'threadId'>,
-  routing: Pick<RoutingContext, 'platformId' | 'channelType' | 'threadId'>,
-): boolean {
+type SenderRoute = Pick<RoutingContext, 'senderId' | 'platformId' | 'channelType' | 'threadId'>;
+
+function sameRoute(record: SenderRoute, routing: SenderRoute): boolean {
   return (
+    validSender(record.senderId) &&
+    record.senderId === routing.senderId &&
     record.platformId === routing.platformId &&
     record.channelType === routing.channelType &&
-    (record.threadId ?? null) === (routing.threadId ?? null)
+    record.threadId === routing.threadId
   );
 }
 
@@ -97,23 +117,26 @@ function parseRecord(value: unknown): FailedTurnRecord | null {
   if (!value || typeof value !== 'object') return null;
   const parsed = value as Partial<FailedTurnRecord>;
   if (
-    typeof parsed.platformId !== 'string' ||
-    typeof parsed.channelType !== 'string' ||
+    !validSender(parsed.senderId) ||
+    !validKey(parsed.platformId) ||
+    !validKey(parsed.channelType) ||
+    (parsed.threadId !== null && !validKey(parsed.threadId)) ||
     typeof parsed.failedAt !== 'string' ||
     typeof parsed.excerpt !== 'string'
   )
     return null;
   return {
+    senderId: parsed.senderId,
     platformId: parsed.platformId,
     channelType: parsed.channelType,
-    threadId: typeof parsed.threadId === 'string' ? parsed.threadId : null,
+    threadId: parsed.threadId,
     inReplyTo: typeof parsed.inReplyTo === 'string' ? parsed.inReplyTo : null,
     failedAt: parsed.failedAt,
     excerpt: parsed.excerpt,
   };
 }
 
-/** Malformed storage reads as empty; a single legacy object is accepted. */
+/** Ignore malformed and legacy senderless records, including in mixed arrays. */
 function readRecords(): FailedTurnRecord[] {
   const stored = getAgentMailbox().operations.getState(FAILED_TURN_KEY)?.value;
   if (stored === undefined) return [];
@@ -132,8 +155,9 @@ function writeRecords(records: FailedTurnRecord[]): void {
   else ops.setState(FAILED_TURN_KEY, JSON.stringify(records.slice(-MAX_RECORDS)));
 }
 
-/** Latest failure per route wins; other routes' markers are preserved. */
+/** Latest failure per sender and route wins. */
 export function recordFailedTurn(record: FailedTurnRecord): void {
+  if (!parseRecord(record)) return;
   writeRecords([...readRecords().filter((r) => !sameRoute(r, record)), record]);
 }
 
@@ -147,6 +171,7 @@ export function clearFailedTurn(): void {
  * later fresh thread must not resurface it.
  */
 export function clearFailedTurnFor(routing: RoutingContext): void {
+  if (!failedTurnEligible(routing, false)) return;
   const records = readRecords();
   const kept = records.filter((r) => !sameRoute(r, routing));
   if (kept.length !== records.length) writeRecords(kept);
@@ -164,10 +189,10 @@ export function decideFailedTurn(
   now: Date,
   ttlMs: number = FAILED_TURN_TTL_MS,
 ): 'deliver' | 'drop' | 'keep' {
-  if (!record) return 'drop';
+  if (!record || !parseRecord(record)) return 'drop';
   const age = now.getTime() - Date.parse(record.failedAt);
   if (!Number.isFinite(age) || age < 0 || age > ttlMs) return 'drop';
-  return sameRoute(record, routing) ? 'deliver' : 'keep';
+  return failedTurnEligible(routing, false) && sameRoute(record, routing) ? 'deliver' : 'keep';
 }
 
 export function buildFailedTurnNotice(record: FailedTurnRecord): string {

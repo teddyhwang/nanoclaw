@@ -723,6 +723,7 @@ describe('extractMessageSender', () => {
     const m = msgs.find((m) => m.id === 'm1')!;
     m.channel_type = 'whatsapp';
     expect(extractMessageSender(m)).toBe('whatsapp:159867859914790@lid');
+    expect(extractRouting([{ ...m, platform_id: 'room' }]).senderId).toBe(extractMessageSender(m));
   });
 
   it('returns null when no sender info is present', () => {
@@ -771,6 +772,30 @@ describe('pickInReplyToMessage', () => {
 
   it('returns null on empty batch', () => {
     expect(pickInReplyToMessage([])).toBeNull();
+  });
+
+  it('binds routing to normalized trigger IDs, ignoring ambient senders', () => {
+    const first = { ...row('a', 1, 2), content: JSON.stringify({ author: { userId: 'one' } }) };
+    const next = { ...row('b', 1, 4), content: JSON.stringify({ senderId: 'discord:one' }) };
+    const ambient = { ...row('c', 0, 6), content: JSON.stringify({ senderId: 'two' }) };
+    expect(extractRouting([first, next, ambient]).senderId).toBe('discord:one');
+    expect(extractRouting([ambient]).senderId).toBeUndefined();
+    for (const change of [
+      { content: ambient.content },
+      { content: '{}' },
+      { content: JSON.stringify({ senderId: 42 }) },
+      { content: JSON.stringify({ sender: 'one', senderName: 'one' }) },
+      { content: JSON.stringify({ senderId: 'one', author: { userId: 'two' } }) },
+      { content: JSON.stringify({ senderId: 'system' }) },
+      { content: JSON.stringify({ senderId: 'one', failureNotice: true }) },
+      { thread_id: 'another' },
+      { platform_id: 'another' },
+      { channel_type: 'another' },
+    ]) {
+      const routing = extractRouting([first, { ...next, ...change }]);
+      expect(routing.senderId).toBeUndefined();
+      expect(routing.platformId).toBe(change.platform_id ?? next.platform_id);
+    }
   });
 
   it('picks the only trigger=1 row when batch has one trigger', () => {
