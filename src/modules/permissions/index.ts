@@ -6,7 +6,7 @@
  *      derives a namespaced user id, and upserts the `users` row on first
  *      sight. Returns null when the payload doesn't carry enough to identify
  *      a sender.
- *   2. setAccessGate — runs after agent resolution. Enforces the
+ *   2. addAccessGate — runs after agent resolution. Enforces the
  *      unknown_sender_policy (strict/request_approval/decline_notify/public) and the
  *      owner/global-admin/scoped-admin/member access hierarchy. Records its
  *      own `dropped_messages` row on refusal (structural drops are recorded
@@ -27,13 +27,12 @@ import {
 import { resolveWiringDefaults } from '../../channels/channel-defaults.js';
 import {
   routeInbound,
-  setAccessGate,
   setChannelRequestGate,
   setSenderResolver,
   setSenderScopeGate,
   type AccessGateResult,
 } from '../../router.js';
-import { addMessageInterceptor } from '../../engine/router-hooks.js';
+import { addAccessGate, addMessageInterceptor } from '../../engine/router-hooks.js';
 import type { InboundEvent } from '../../channels/adapter.js';
 import { registerResponseHandler, type ResponseOutcome, type ResponsePayload } from '../../response-registry.js';
 import { getDeliveryAdapter } from '../../delivery.js';
@@ -131,7 +130,10 @@ async function extractAndUpsertUser(event: InboundEvent): Promise<string | null>
     (typeof author?.fullName === 'string' ? (author.fullName as string) : undefined) ??
     (typeof author?.userName === 'string' ? (author.userName as string) : undefined);
 
-  const rawHandle = senderIdField ?? senderField ?? authorUserId;
+  // A display label is not a chat-sdk identity. Older native adapters
+  // can still supply a sender handle when they have no author object.
+  const rawHandle =
+    senderIdField ?? authorUserId ?? (author || event.message.kind === 'chat-sdk' ? undefined : senderField);
   if (!rawHandle) return null;
 
   const userId = rawHandle.includes(':') ? rawHandle : `${event.channelType}:${rawHandle}`;
@@ -249,7 +251,9 @@ async function handleUnknownSender(
 
 setSenderResolver(extractAndUpsertUser);
 
-setAccessGate(async (event, userId, mg, agentGroupId): Promise<AccessGateResult> => {
+// Embedded hosts register plugins before this module loads. Register on
+// the same chain: neither the host nor core may replace the other's denial.
+addAccessGate(async (event, userId, mg, agentGroupId): Promise<AccessGateResult> => {
   // Public channels skip the access check entirely.
   if (mg.unknown_sender_policy === 'public') {
     return { allowed: true };
