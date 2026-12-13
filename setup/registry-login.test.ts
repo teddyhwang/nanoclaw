@@ -25,6 +25,7 @@ vi.mock('./status.js', () => ({
 vi.mock('./lib/registry-state.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./lib/registry-state.js')>()),
   writeImageSource: vi.fn(),
+  readAgentImagePin: vi.fn(),
 }));
 // Installs a binary and edits ~/.docker/config.json.
 vi.mock('./install-cred-helper.js', () => ({
@@ -95,7 +96,14 @@ beforeEach(() => {
   vi.clearAllMocks();
   // Anything the environment already carries would steer the driver past the
   // branch under test.
-  for (const key of ['NANOCLAW_REGISTRY_TOKEN', 'NANOCLAW_REGISTRY_ENROLL_CODE', 'NANOCLAW_REGISTRY_API']) {
+  for (const key of [
+    'NANOCLAW_REGISTRY_TOKEN',
+    'NANOCLAW_REGISTRY_ENROLL_CODE',
+    'NANOCLAW_REGISTRY_API',
+    'NANOCLAW_WORKOS_CLIENT_ID',
+    'NANOCLAW_WORKOS_DEVICE_ENDPOINT',
+    'NANOCLAW_WORKOS_TOKEN_ENDPOINT',
+  ]) {
     vi.stubEnv(key, '');
   }
 });
@@ -129,6 +137,84 @@ function stubProbeUnreachable(): void {
 }
 
 const stale: StoredCredential = { api: TARGET, account_id: 'acct_stale', token: 'nct_stale' };
+
+describe('registry request destinations', () => {
+  const idp = {
+    clientId: 'example',
+    deviceEndpoint: 'https://idp.example.invalid/authorize/device',
+    tokenEndpoint: 'https://idp.example.invalid/authenticate',
+  };
+
+  beforeEach(() => {
+    homeWith(undefined);
+    vi.stubGlobal('fetch', vi.fn());
+  });
+
+  it.each([
+    'http://registry.example.invalid',
+    'http://localhost.example.invalid',
+    'http://127.1',
+    'http://127.0.0.2',
+    'http://[::2]',
+    'https://example@registry.example.invalid',
+    'https://@registry.example.invalid',
+    'https://registry.example.invalid:invalid',
+    'file:///example',
+    `${TARGET}?`,
+    `${TARGET}#fragment`,
+  ])('rejects %s before contacting either service', async (url) => {
+    const { probeBroker, requestDeviceAuthorization } = await import('./registry-login.js');
+    await expect(probeBroker(url)).rejects.toThrow('Invalid broker URL');
+    await expect(requestDeviceAuthorization({ ...idp, tokenEndpoint: url })).rejects.toThrow('Invalid IdP URL');
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('rejects a broker path before probing a stored account', async () => {
+    const api = `${TARGET}/unexpected`;
+    homeWith({ ...stale, api });
+    await expect(runLogin(['--non-interactive', '--api', api])).rejects.toThrow('Invalid broker URL');
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([TARGET, 'http://localhost:8080', 'http://127.0.0.1', 'http://[::1]:8080'])(
+    'accepts %s and retains endpoint paths',
+    async (base) => {
+      const { probeBroker } = await import('./registry-login.js');
+      vi.stubEnv('NANOCLAW_WORKOS_CLIENT_ID', idp.clientId);
+      vi.stubEnv('NANOCLAW_WORKOS_DEVICE_ENDPOINT', `${base}/authorize/device`);
+      vi.stubEnv('NANOCLAW_WORKOS_TOKEN_ENDPOINT', idp.tokenEndpoint);
+      await expect(probeBroker(`${base}/`)).resolves.toMatchObject({
+        kind: 'idp',
+        config: { ...idp, deviceEndpoint: `${base}/authorize/device` },
+      });
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
+
+  it('validates both advertised endpoints before requesting a device code', async () => {
+    const { startDeviceFlow } = await import('./registry-login.js');
+    vi.mocked(fetch).mockResolvedValueOnce(
+      Response.json({
+        device_flow_available: true,
+        client_id: idp.clientId,
+        device_authorization_endpoint: idp.deviceEndpoint,
+        token_endpoint: `${idp.tokenEndpoint}?unexpected`,
+      }),
+    );
+    await expect(startDeviceFlow(TARGET)).rejects.toThrow('Invalid IdP URL');
+    expect(fetch).toHaveBeenCalledExactlyOnceWith(
+      `${TARGET}/v1/auth-config`,
+      expect.objectContaining({ redirect: 'error' }),
+    );
+  });
+
+  it('refuses a redirect without consuming its response as device data', async () => {
+    const { requestDeviceAuthorization } = await import('./registry-login.js');
+    vi.mocked(fetch).mockResolvedValueOnce(Response.redirect(OTHER, 307));
+    await expect(requestDeviceAuthorization(idp)).rejects.toThrow(/redirect/);
+    expect(fetch).toHaveBeenCalledExactlyOnceWith(idp.deviceEndpoint, expect.objectContaining({ redirect: 'error' }));
+  });
+});
 
 describe('a stored credential the service cannot be asked about', () => {
   it('--require-verified: refuses to call it a sign-in, and keeps the file', async () => {

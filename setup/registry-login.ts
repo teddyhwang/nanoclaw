@@ -204,6 +204,35 @@ function message(err: unknown): string {
 // ---------------------------------------------------------------------------
 // HTTP
 
+function validateEndpoint(raw: string, kind: 'broker' | 'IdP'): void {
+  const invalid = new LoginError(
+    `Invalid ${kind} URL. Use HTTPS (HTTP only on loopback), without credentials, query or fragment${kind === 'broker' ? ' or path' : ''}.`,
+  );
+  // Check the original authority too: URL normalizes numeric host aliases,
+  // empty userinfo and empty query/fragment markers before inspection.
+  const match = /^https?:\/\/([^/]+)(\/.*)?$/i.exec(raw);
+  if (!match || /[\s\\?#]/.test(raw) || match[1].includes('@') || match[1].endsWith(':')) throw invalid;
+  if (kind === 'broker' && match[2] && !/^\/+$/.test(match[2])) throw invalid;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw invalid;
+  }
+  if (url.protocol === 'http:' && !/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(match[1])) throw invalid;
+}
+
+function brokerBase(raw: string): string {
+  validateEndpoint(raw, 'broker');
+  return raw.replace(/\/+$/, '');
+}
+
+function validatedIdp(config: IdpConfig): IdpConfig {
+  validateEndpoint(config.deviceEndpoint, 'IdP');
+  validateEndpoint(config.tokenEndpoint, 'IdP');
+  return config;
+}
+
 interface HttpRequest {
   method: 'GET' | 'POST';
   headers?: Record<string, string>;
@@ -222,11 +251,13 @@ interface HttpResult {
  */
 async function http(url: string, req: HttpRequest, timeoutMs: number): Promise<HttpResult> {
   const res = await fetch(url, {
+    redirect: 'error',
     method: req.method,
     headers: req.headers,
     body: req.body,
     signal: AbortSignal.timeout(timeoutMs),
   });
+  if (res.status >= 300 && res.status < 400) throw new LoginError('Unexpected redirect from sign-in service.');
   const text = await res.text();
   let body: Record<string, unknown> | undefined;
   try {
@@ -435,7 +466,7 @@ export function resolveApiBase(override?: string): string {
   // in lockstep. A process.env-only read diverges the moment an operator sets
   // the key in .env.
   const raw = override ?? str(process.env[ENV.api]) ?? str(readEnvFile([ENV.api])[ENV.api]) ?? DEFAULT_BROKER_URL;
-  return raw.replace(/\/+$/, '');
+  return brokerBase(raw);
 }
 
 interface ClientRecord {
@@ -502,6 +533,7 @@ function enrollWire(body: EnrollBody): Record<string, unknown> {
 }
 
 export async function enroll(api: string, body: EnrollBody): Promise<EnrollResult> {
+  api = brokerBase(api);
   let res: HttpResult;
   try {
     res = await http(`${api}/v1/enroll`, json(enrollWire(body)), HTTP_TIMEOUT_MS);
@@ -634,20 +666,19 @@ export interface IdpConfig {
  * for "misconfigured" either.
  */
 export type BrokerProbe =
-  | { kind: 'idp'; config: IdpConfig }
-  | { kind: 'no-idp' }
-  | { kind: 'not-a-broker'; detail: string };
+  { kind: 'idp'; config: IdpConfig } | { kind: 'no-idp' } | { kind: 'not-a-broker'; detail: string };
 
 export async function probeBroker(api: string): Promise<BrokerProbe> {
+  api = brokerBase(api);
   const fromEnv = str(process.env[ENV.clientId]);
   if (fromEnv) {
     return {
       kind: 'idp',
-      config: {
+      config: validatedIdp({
         clientId: fromEnv,
         deviceEndpoint: str(process.env[ENV.deviceEndpoint]) ?? DEFAULT_DEVICE_ENDPOINT,
         tokenEndpoint: str(process.env[ENV.tokenEndpoint]) ?? DEFAULT_TOKEN_ENDPOINT,
-      },
+      }),
     };
   }
 
@@ -675,11 +706,11 @@ export async function probeBroker(api: string): Promise<BrokerProbe> {
   if (!clientId) return { kind: 'no-idp' };
   return {
     kind: 'idp',
-    config: {
+    config: validatedIdp({
       clientId,
       deviceEndpoint: str(declared.device_authorization_endpoint) ?? DEFAULT_DEVICE_ENDPOINT,
       tokenEndpoint: str(declared.token_endpoint) ?? DEFAULT_TOKEN_ENDPOINT,
-    },
+    }),
   };
 }
 
@@ -702,9 +733,10 @@ export interface DeviceAuthorization {
 }
 
 export async function requestDeviceAuthorization(cfg: IdpConfig): Promise<DeviceAuthorization> {
+  const { deviceEndpoint } = validatedIdp(cfg);
   let res: HttpResult;
   try {
-    res = await http(cfg.deviceEndpoint, form({ client_id: cfg.clientId }), HTTP_TIMEOUT_MS);
+    res = await http(deviceEndpoint, form({ client_id: cfg.clientId }), HTTP_TIMEOUT_MS);
   } catch (err) {
     throw new LoginError(`Couldn't reach the sign-in provider: ${message(err)}`, 'Check your network and re-run.');
   }
@@ -823,6 +855,7 @@ function httpsHref(url: string): string | undefined {
 }
 
 export async function pollForIdpToken(cfg: IdpConfig, device: DeviceAuthorization): Promise<string> {
+  const { tokenEndpoint } = validatedIdp(cfg);
   let intervalMs = device.intervalS * 1000;
   const deadline = Date.now() + Math.min(device.expiresInS * 1000, MAX_DEVICE_WAIT_MS);
   let transportFailures = 0;
@@ -836,11 +869,12 @@ export async function pollForIdpToken(cfg: IdpConfig, device: DeviceAuthorizatio
     let res: HttpResult;
     try {
       res = await http(
-        cfg.tokenEndpoint,
+        tokenEndpoint,
         form({ grant_type: DEVICE_GRANT_TYPE, device_code: device.deviceCode, client_id: cfg.clientId }),
         HTTP_TIMEOUT_MS,
       );
     } catch (err) {
+      if (err instanceof LoginError) throw err;
       // A closed lid or a flaky hotspot must not cost the user their code, so a
       // transport failure is retried rather than surfaced.
       if (++transportFailures > MAX_POLL_TRANSPORT_FAILURES) {
@@ -927,6 +961,7 @@ export async function startDeviceFlow(apiOverride?: string): Promise<DeviceFlow>
  * docker credential helper).
  */
 export async function finishDeviceFlow({ api, idp, device }: DeviceFlow): Promise<AccountCredential> {
+  api = brokerBase(api);
   const idpToken = await pollForIdpToken(idp, device);
   const { credential } = await enroll(api, {
     method: 'idp',
@@ -939,6 +974,7 @@ export async function finishDeviceFlow({ api, idp, device }: DeviceFlow): Promis
 }
 
 export async function deviceLogin(api: string, cfg: IdpConfig): Promise<EnrollResult> {
+  api = brokerBase(api);
   const device = await requestDeviceAuthorization(cfg);
   const headless = isHeadless();
   // Opened before the card prints, so the card can report what happened.
@@ -1141,7 +1177,7 @@ export async function run(argv: string[]): Promise<void> {
   // has to mean signing in again rather than probing the old one.
   const existing = readAccountCredential();
   if (existing && !opts.force && existing.api !== api) {
-    console.log(`The stored sign-in is for ${existing.api}; signing in to ${api} instead.`);
+    console.log(`The stored sign-in is for a different service; signing in to ${api} instead.`);
   } else if (existing && !opts.force) {
     const probe = await probeSession(existing.api, existing.token);
     if (probe.state === 'ok') {
