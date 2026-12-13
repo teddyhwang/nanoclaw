@@ -48,6 +48,7 @@ import { isUnguarded, type Unguarded } from './guard/index.js';
 import { mapConcurrent } from './concurrency.js';
 import { fanOutboundMessage } from './modules/cross-session-context/index.js';
 import { log } from './log.js';
+import { logId } from './log-id.js';
 import { normalizeOptions } from './channels/ask-question.js';
 import { clearOutbox, readOutboxFiles, withExistingMailboxSession } from './session-manager.js';
 import { pauseTypingRefreshAfterDelivery, setTypingAdapter } from './modules/typing/index.js';
@@ -680,14 +681,22 @@ async function failDelivery(
   msg: OutboundMessage,
   session: Session,
   agentGroup: AgentGroup,
-  err: unknown,
+  failure: unknown,
   attemptRow: DeliveryAttemptRow | undefined,
 ): Promise<void> {
+  // Adapters can echo the destination or reply target in their error text.
+  const original = failure instanceof Error ? failure.message : String(failure);
+  let reason = original;
+  for (const id of [msg.platformId, msg.inReplyTo]) {
+    if (id && reason.includes(id)) reason = reason.replaceAll(id, () => logId(id)!);
+  }
+  const err = reason === original ? failure : new Error(reason);
+
   if (!attemptRow || (attemptRow.attempts === 0 && attemptRow.next_attempt_at === null)) {
     await reportDeliveryFailure(agentGroup.id, session, msg, err, 'retrying');
   }
 
-  if (isChannelUnavailableError(err)) {
+  if (isChannelUnavailableError(failure)) {
     await holdForUnavailableChannel(agentGroup.id, session, msg, attemptRow, err);
     return;
   }
@@ -756,7 +765,7 @@ function parkOverdueDelivery(
         log.warn('Parked send landed after the give-up, the row stays marked failed', {
           messageId: msg.id,
           sessionId: session.id,
-          platformMsgId,
+          platformMsgId: logId(platformMsgId),
         });
         return;
       }
@@ -836,7 +845,7 @@ async function reportDeliveryFailure(
           result: {
             messageId: msg.id,
             channelType: msg.channelType,
-            platformId: msg.platformId,
+            platformId: logId(msg.platformId),
             reason,
             guidance:
               status === 'retrying'
@@ -944,7 +953,7 @@ async function holdForUnavailableChannel(
     messageId: msg.id,
     sessionId: session.id,
     channelType: msg.channelType,
-    platformId: msg.platformId,
+    platformId: logId(msg.platformId),
     retryInMs: UNAVAILABLE_RETRY_MS,
     reason,
   };
@@ -973,7 +982,7 @@ async function withPlatformReplyTarget<
   log.warn('Dropping non-platform reply reference; posting unthreaded', {
     messageId: msg.id,
     sessionId: session.id,
-    inReplyTo: replyTo,
+    inReplyTo: logId(replyTo),
   });
   return { ...msg, inReplyTo: null };
 }
@@ -1068,13 +1077,12 @@ async function deliverMessage(
         ? originMg
         : ((await getMessagingGroupForOwnDestination(session.agent_group_id, msg.channelType, msg.platformId)) ??
           (await getMessagingGroupByPlatform(msg.channelType, msg.platformId)));
+    const destination = `${msg.channelType}/${logId(msg.platformId)}`;
     if (!mg) {
-      throw new Error(`unknown messaging group for ${msg.channelType}/${msg.platformId} (message ${msg.id})`);
+      throw new Error(`unknown messaging group for ${destination} (message ${msg.id})`);
     }
     if (mg.detached_at) {
-      throw new Error(
-        `messaging group ${mg.id} is detached (bot removed from ${mg.channel_type}/${mg.platform_id} at ${mg.detached_at})`,
-      );
+      throw new Error(`messaging group ${mg.id} is detached (bot removed from ${destination} at ${mg.detached_at})`);
     }
 
     const isOriginChat = session.messaging_group_id === mg.id;
@@ -1086,9 +1094,7 @@ async function deliverMessage(
         mg.id,
       );
       if (!row) {
-        throw new Error(
-          `unauthorized channel destination: ${session.agent_group_id} cannot send to ${mg.channel_type}/${mg.platform_id}`,
-        );
+        throw new Error(`unauthorized channel destination: ${session.agent_group_id} cannot send to ${destination}`);
       }
 
       const { runDestinationGuards } = await import('./engine/destination-guards.js');
@@ -1104,7 +1110,7 @@ async function deliverMessage(
       });
       if (!verdict.allowed) {
         throw new Error(
-          `destination guard rejected: ${session.agent_group_id} → ${mg.channel_type}/${mg.platform_id} (${row.local_name}) — ${verdict.reason}`,
+          `destination guard rejected: ${session.agent_group_id} → ${destination} (${row.local_name}) — ${verdict.reason}`,
         );
       }
     }
@@ -1198,8 +1204,8 @@ async function deliverMessage(
   log.info('Message delivered', {
     id: msg.id,
     channelType: msg.channelType,
-    platformId: msg.platformId,
-    platformMsgId,
+    platformId: logId(msg.platformId),
+    platformMsgId: logId(platformMsgId),
     fileCount: files?.length,
   });
 

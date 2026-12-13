@@ -60,6 +60,7 @@ import { createChatSdkBridge } from './channels/chat-sdk-bridge.js';
 import { createDestination } from './modules/agent-to-agent/db/agent-destinations.js';
 import { getAgentMailbox } from './mailbox/index.js';
 import { log } from './log.js';
+import { logId } from './log-id.js';
 import { engineEvents } from './engine/events.js';
 
 function openInboundDb(agentGroupId: string, sessionId: string): Database.Database {
@@ -125,6 +126,34 @@ afterEach(async () => {
   vi.useRealTimers();
   await closeDb();
   if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
+});
+
+describe('deliverSessionMessages — delivery privacy', () => {
+  it('hashes identifiers in success logs but routes and acknowledges the original values', async () => {
+    await seedAgentAndChannel();
+    const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');
+    insertOutbound('ag-1', session.id, 'out-private');
+    const deliver = vi.fn(async () => 'synthetic-receipt');
+    setDeliveryAdapter({ deliver });
+    const info = vi.spyOn(log, 'info').mockImplementation(() => {});
+    try {
+      await deliverSessionMessages(session);
+      expect(deliver.mock.calls[0]).toContain('telegram:123');
+      expect(info).toHaveBeenCalledWith(
+        'Message delivered',
+        expect.objectContaining({
+          platformId: logId('telegram:123'),
+          platformMsgId: logId('synthetic-receipt'),
+        }),
+      );
+      const db = openInboundDb('ag-1', session.id);
+      const row = db.prepare('SELECT platform_message_id FROM delivered WHERE message_out_id = ?').get('out-private');
+      db.close();
+      expect(row).toEqual({ platform_message_id: 'synthetic-receipt' });
+    } finally {
+      info.mockRestore();
+    }
+  });
 });
 
 describe('deliverSessionMessages — concurrent invocations', () => {
@@ -276,7 +305,7 @@ describe('deliverSessionMessages — retry and permanent failure', () => {
     setDeliveryAdapter({
       async deliver() {
         callCount++;
-        throw new Error('network timeout');
+        throw new Error('network timeout for telegram:123');
       },
     });
 
@@ -319,7 +348,13 @@ describe('deliverSessionMessages — retry and permanent failure', () => {
       ['system', 0],
     ]);
     expect(feedback.map((row) => JSON.parse(row.content).status)).toEqual(['retrying', 'failed']);
-    expect(JSON.parse(feedback[1].content).result.reason).toBe('network timeout');
+    expect(failedEvents.join(' ')).not.toContain('telegram:123');
+    for (const row of feedback) {
+      expect(JSON.parse(row.content).result).toMatchObject({
+        platformId: logId('telegram:123'),
+        reason: `network timeout for ${logId('telegram:123')}`,
+      });
+    }
     unsubscribe();
   });
 
@@ -802,6 +837,16 @@ describe('deliverSessionMessages — permission check', () => {
     // Message is marked as permanently failed
     const delivered = await withMailboxSession('ag-1', session.id, (mailbox) => mailbox.getDeliveredIds());
     expect(delivered.has('out-unauth')).toBe(true);
+    const db = openInboundDb('ag-1', session.id);
+    const feedback = db.prepare("SELECT content FROM messages_in WHERE id LIKE 'delivery-feedback:%'").all() as {
+      content: string;
+    }[];
+    db.close();
+    expect(feedback).toHaveLength(2);
+    for (const { content } of feedback) {
+      expect(content).not.toContain('discord:456');
+      expect(JSON.parse(content).result.reason).toContain(`discord/${logId('discord:456')}`);
+    }
   });
 
   it("authorizes and delivers via the sender's own instance when sibling instances share a platform address", async () => {
