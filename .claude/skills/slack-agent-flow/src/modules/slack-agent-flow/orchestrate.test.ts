@@ -953,27 +953,17 @@ describe('slack-aware create_agent — from a template', () => {
     );
   });
 
-  it("builds from the template; the broker gets the ref and the template's description for the avatar", async () => {
-    await runCreateAgent({ name: 'SDR', instructions: 'ignored', template: 'sales/sdr' });
-
-    expect(await getAgentGroupByFolder('sdr')).toBeDefined();
-    expect(mockInitGroupFilesystem).not.toHaveBeenCalled(); // the template path stamps instead
-    const app = fetchCalls.find((c) => c.url.endsWith('/v1/apps'));
-    expect(JSON.parse(app!.body)).toMatchObject({ template: 'sales/sdr' });
-    const avatar = fetchCalls.find((c) => c.url.endsWith('/v1/avatars'));
-    expect(JSON.parse(avatar!.body)).toEqual({ name: 'SDR', description: 'Books meetings with new leads' });
-    expect(notifyTexts().at(-1)).toContain('Agent "SDR" (built from the template "sales/sdr") is live on Slack');
-    assertNoTokenLeak();
-  });
-
-  it('the hold keeps the template and the Slack fields, and the card names the template', async () => {
-    await updateContainerConfigScalars(SRC_GROUP, { cli_scope: 'group' });
-
+  // Optimus cannot bind a mutable template to an immutable approval. Even
+  // a locally installed template must stop before the Slack broker or card.
+  it.each(['global', 'group'] as const)('refuses mutable templates before Slack setup (%s)', async (cli_scope) => {
+    await updateContainerConfigScalars(SRC_GROUP, { cli_scope });
     await runCreateAgent({ name: 'SDR', instructions: 'ignored', template: 'sales/sdr', room: 'none' });
 
+    expect(notifyTexts().at(-1)).toContain('cannot verify an immutable template version');
     expect(await getAgentGroupByFolder('sdr')).toBeUndefined();
-    const opts = mockRequestApproval.mock.calls[0]![0] as { payload: Record<string, unknown>; question: string };
-    expect(opts.payload).toEqual({ name: 'SDR', instructions: null, template: 'sales/sdr', room: 'none' });
-    expect(opts.question).toContain('template "sales/sdr" (already on this machine)');
+    expect(mockInitGroupFilesystem).not.toHaveBeenCalled();
+    expect(mockRequestApproval).not.toHaveBeenCalled();
+    expect(fetchCalls).toHaveLength(0);
+    assertNoTokenLeak();
   });
 });
