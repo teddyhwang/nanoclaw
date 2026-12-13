@@ -95,13 +95,15 @@ export function decideStuckAction(args: {
 }): StuckDecision {
   const {
     now,
-    heartbeatMtimeMs,
+    heartbeatMtimeMs: rawHeartbeatMs,
     containerStartedAtMs,
     containerState,
     claims,
     dueCount = 0,
     idleTimeoutMs = IDLE_TIMEOUT,
   } = args;
+  // Treat invalid times as missing. Clamping to now would renew activity on every sweep.
+  const heartbeatMtimeMs = Number.isFinite(rawHeartbeatMs) && rawHeartbeatMs <= now ? rawHeartbeatMs : 0;
   const declaredBashMs = bashTimeoutMs(containerState);
   const mcpInFlight =
     typeof containerState?.currentTool === 'string' && containerState.currentTool.startsWith('mcp__')
@@ -522,7 +524,7 @@ async function enforceRunningContainerSla(
   const decision = decideStuckAction({
     now,
     heartbeatMtimeMs: gatedHeartbeatMs,
-    containerStartedAtMs: getContainerStartedAtMs(session.id),
+    containerStartedAtMs: getContainerStartedAtMs(session.id) ?? heartbeatFloorMs,
     containerState: outbox.getContainerState(),
     claims: gatedClaims,
     dueCount,
