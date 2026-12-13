@@ -62,7 +62,11 @@ function expectedCodexMounts(groupDir: string, codexShared: string): MountShape[
     { containerPath: '/home/node/.codex', hostPath: codexShared, readonly: false },
     { containerPath: '/workspace/agent/.agents', hostPath: agentsDir, readonly: true },
     { containerPath: '/home/node/.agents', hostPath: agentsDir, readonly: true },
-    { containerPath: '/workspace/agent/AGENTS.md', hostPath: path.join(groupDir, 'AGENTS.md'), readonly: true },
+    {
+      containerPath: '/workspace/agent/AGENTS.md',
+      hostPath: path.join(fs.realpathSync(groupDir), 'AGENTS.md'),
+      readonly: true,
+    },
   ];
 }
 

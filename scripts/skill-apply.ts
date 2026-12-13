@@ -926,7 +926,7 @@ export async function applySkill(skillDir: string, root: string, opts: ApplyOpti
   // Suppress the entire marked invocation, even for mixed public/private fields.
   function executor<T>(run: (cmd: string, context: ExecContext) => T, hidden: boolean) {
     const context = { redact: hidden ? () => '[REDACTED]' : redact };
-    return async (cmd: string) => {
+    return async (cmd: string): Promise<Awaited<T>> => {
       try {
         return await run(cmd, context);
       } catch (error) {

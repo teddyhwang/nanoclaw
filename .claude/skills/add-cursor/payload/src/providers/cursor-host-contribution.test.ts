@@ -61,7 +61,11 @@ function cursorMounts(mounts: readonly MountShape[]): MountShape[] {
 function legacyCursorMounts(groupDir: string, cursorShared: string): MountShape[] {
   return [
     { containerPath: '/home/node/.cursor', hostPath: cursorShared, readonly: false },
-    { containerPath: '/workspace/agent/AGENTS.md', hostPath: path.join(groupDir, 'AGENTS.md'), readonly: true },
+    {
+      containerPath: '/workspace/agent/AGENTS.md',
+      hostPath: path.join(fs.realpathSync(groupDir), 'AGENTS.md'),
+      readonly: true,
+    },
   ];
 }
 
