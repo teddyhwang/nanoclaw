@@ -10,6 +10,12 @@ const state = vi.hoisted(() => ({
 }));
 vi.mock('../log.js', () => ({ log: state }));
 vi.mock('../env.js', () => ({ readEnvFile: () => ({}) }));
+// Fixture bytes are not real audio; stub only the decoder probe so the SDK
+// failure paths under test are reached. Size limits stay real.
+vi.mock('./decoder-limits.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./decoder-limits.js')>()),
+  probeMedia: vi.fn(async () => ({ seconds: 10, hasAudio: true })),
+}));
 vi.mock('@google/genai', () => ({
   GoogleGenAI: class {
     models = { generateContent: state.gemini };

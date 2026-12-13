@@ -891,7 +891,7 @@ async function resolveGatewayRequest(requestId: string): Promise<void> {
 }
 
 /** Bind duplicate/replayed ids to the complete immutable request, independent of object key order. */
-function requestBinding(request: GatewayApprovalRequest): string {
+export function requestBinding(request: GatewayApprovalRequest): string {
   const canonical = (value: unknown): unknown => {
     if (Array.isArray(value)) return value.map(canonical);
     if (value && typeof value === 'object')

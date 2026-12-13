@@ -9,9 +9,11 @@ vi.mock('../install-slug.js', () => ({
 }));
 
 describe('client output', () => {
-  it('preserves server layout lines, not terminal controls, without changing JSON', () => {
+  // Wire text has no provenance for individual line breaks (src/cli/format.ts),
+  // so a server-provided human view prints as one escaped value.
+  it('escapes server human views, including line breaks, without changing JSON', () => {
     const frame = { id: 'test', ok: true, data: 'raw\n\x9b', human: 'Title\n\n  café\r\x1b\u2067\x9b' } as const;
-    expect(formatResponse(frame, 'human')).toBe('Title\n\n  café\\r\\u001b\\u2067\\u009b\n');
+    expect(formatResponse(frame, 'human')).toBe('Title\\n\\n  café\\r\\u001b\\u2067\\u009b\n');
     expect(formatResponse(frame, 'json')).toBe(JSON.stringify(frame, null, 2) + '\n');
   });
 

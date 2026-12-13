@@ -34,6 +34,7 @@ import type { PendingApproval } from '../../types.js';
 import {
   GATEWAY_APPROVAL_ACTION,
   handleGatewayApprovalResponse,
+  requestBinding,
   startGatewayApprovalCoordinator,
   stopGatewayApprovalCoordinator,
 } from '../../gateway-approval-coordinator.js';
@@ -211,18 +212,23 @@ describe('re-attach at startup', () => {
 
 describe('reconnect dedupe', () => {
   it('a redelivered request re-arms the existing card — never a duplicate', async () => {
-    await seedRow({ request_id: 'req-9' });
-    await startGatewayApprovalCoordinator(fakeProvider, captureAdapter, vi.fn());
-    expect(capturedHandler).not.toBeNull();
-
-    const decisionPromise = capturedHandler!({
+    const request: GatewayApprovalRequest = {
       id: 'req-9',
       expiresAt: iso(120_000),
       agentGroupId: 'ag-1',
       createdAt: iso(0),
       title: 'Credentials Request',
       question: 'Allow POST api.example.com/send?',
+    };
+    // The saved card is bound to the complete request it was shown for.
+    await seedRow({
+      request_id: 'req-9',
+      payload: JSON.stringify({ gatewayProvider: 'fake-for-tests', requestBinding: requestBinding(request) }),
     });
+    await startGatewayApprovalCoordinator(fakeProvider, captureAdapter, vi.fn());
+    expect(capturedHandler).not.toBeNull();
+
+    const decisionPromise = capturedHandler!(request);
     // Let the asynchronous DB reads re-arm the callback before clicking the card.
     await new Promise<void>((resolve) => setImmediate(resolve));
     await vi.waitFor(async () => {
@@ -230,6 +236,23 @@ describe('reconnect dedupe', () => {
     });
     await expect(decisionPromise).resolves.toBe('approve');
     // No ask_question card was delivered for the redelivery.
+    expect(delivered.filter((call) => call.content.includes('ask_question'))).toHaveLength(0);
+  });
+
+  it('a redelivery that does not match the saved card binding fails closed without a card', async () => {
+    await seedRow({ request_id: 'req-9' });
+    await startGatewayApprovalCoordinator(fakeProvider, captureAdapter, vi.fn());
+    await expect(
+      capturedHandler!({
+        id: 'req-9',
+        expiresAt: iso(120_000),
+        agentGroupId: 'ag-1',
+        createdAt: iso(0),
+        title: 'Credentials Request',
+        question: 'Allow POST api.example.com/send?',
+      }),
+    ).resolves.toBe('deny');
+    expect(await getPendingApproval('oa-test0001')).toBeDefined();
     expect(delivered.filter((call) => call.content.includes('ask_question'))).toHaveLength(0);
   });
 

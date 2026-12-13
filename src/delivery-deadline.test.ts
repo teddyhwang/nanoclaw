@@ -44,6 +44,7 @@ import {
   setDeliveryAdapter,
 } from './delivery.js';
 import { unguarded } from './guard/index.js';
+import { logId } from './log-id.js';
 import { log } from './log.js';
 import { inboundDbPath, outboundDbPath } from './mailbox/sqlite/paths.js';
 import { resolveSession } from './session-manager.js';
@@ -328,7 +329,7 @@ describe('delivery deadline', () => {
     await vi.waitFor(() =>
       expect(warn).toHaveBeenCalledWith(
         expect.stringContaining('after the give-up'),
-        expect.objectContaining({ messageId: 'out-very-late', platformMsgId: 'pm-very-late' }),
+        expect.objectContaining({ messageId: 'out-very-late', platformMsgId: logId('pm-very-late') }),
       ),
     );
     expect(deliveredRow(session, 'out-very-late')).toEqual({ status: 'failed', platform_message_id: null });
