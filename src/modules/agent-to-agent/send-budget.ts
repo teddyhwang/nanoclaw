@@ -1,5 +1,3 @@
-import { PeerWakeCircuit } from './circuit.js';
-
 /** Per-process sliding window. Charge before enqueue or wake and reserve
  * the maximum transfer upfront so concurrent sends cannot overrun a cap. */
 export const MAX_FILES = 8;
@@ -8,11 +6,9 @@ export const MAX_MESSAGE_FILE_BYTES = 2 * MAX_FILE_BYTES;
 const WINDOW_MS = 60_000;
 
 export class SendBudget {
-  readonly peerWakes = new PeerWakeCircuit();
   private readonly events = new Map<string, Array<{ at: number; files: boolean }>>();
   clear() {
     this.events.clear();
-    this.peerWakes.clear();
   }
   reserve(from: string, to: string, files: boolean, now = Date.now()): boolean {
     const keys = [

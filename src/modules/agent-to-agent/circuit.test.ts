@@ -1,27 +1,30 @@
 import { expect, it } from 'vitest';
-import { PeerWakeCircuit } from './circuit.js';
+import { allowsPeerWake, MAX_RESERVATIONS, type PeerRoute } from './circuit.js';
 
 it.each(['ababa', 'abcabca', 'abcdabcda'])('bounds repeated returns on %s despite unrelated traffic', (walk) => {
-  const circuit = new PeerWakeCircuit();
+  const routes: PeerRoute[] = [];
   for (let i = 1; i < walk.length; i++) {
-    expect(circuit.reserve(walk[i - 1], walk[i], 0)).toBe(true);
-    expect(circuit.reserve('x', 'y', 0)).toBe(true);
+    expect(allowsPeerWake(routes, walk[i - 1], walk[i])).toBe(true);
+    routes.push({ source_group: walk[i - 1], target_group: walk[i] });
+    expect(allowsPeerWake(routes, 'x', 'y')).toBe(true);
+    routes.push({ source_group: 'x', target_group: 'y' });
   }
-  expect(circuit.reserve('a', 'b', 1)).toBe(false);
-  expect(circuit.reserve('a', 'a', 1)).toBe(true);
-  expect(circuit.reserve('a', 'new', 1)).toBe(true);
-  expect(circuit.reserve('x', 'y', 1)).toBe(true);
-  expect(circuit.reserve('a', 'b', 59_999)).toBe(false);
-  expect(circuit.reserve('a', 'b', 60_000)).toBe(true);
+  expect(allowsPeerWake(routes, 'a', 'b')).toBe(false);
+  expect(allowsPeerWake(routes, 'a', 'new')).toBe(true);
+  expect(allowsPeerWake(routes, 'x', 'y')).toBe(true);
 });
 
 it('does not combine parallel arrivals or traverse edges backwards in time', () => {
-  const circuit = new PeerWakeCircuit();
-  for (let i = 0; i < 8; i++) expect(circuit.reserve('a', 'b', i)).toBe(true);
-  expect(circuit.reserve('c', 'a', 9)).toBe(true);
-  expect(circuit.reserve('b', 'c', 10)).toBe(true);
-  expect(circuit.reserve('a', 'b', 11)).toBe(true);
-  expect(circuit.reserve('b', 'a', 12)).toBe(true);
-  expect(circuit.reserve('a', 'b', 13)).toBe(true);
-  expect(circuit.reserve('b', 'a', 14)).toBe(false); // c → a → b → a → b → a
+  const routes: PeerRoute[] = [];
+  for (const edge of [...Array<string>(8).fill('ab'), 'ca', 'bc', 'ab', 'ba', 'ab']) {
+    expect(allowsPeerWake(routes, edge[0], edge[1])).toBe(true);
+    routes.push({ source_group: edge[0], target_group: edge[1] });
+  }
+  expect(allowsPeerWake(routes, 'b', 'a')).toBe(false); // c → a → b → a → b → a
+});
+
+it('keeps the global reservation ceiling', () => {
+  const routes = Array<PeerRoute>(MAX_RESERVATIONS).fill({ source_group: 'x', target_group: 'y' });
+  expect(allowsPeerWake(routes, 'a', 'b')).toBe(false);
+  expect(allowsPeerWake(routes.slice(1), 'a', 'b')).toBe(true);
 });

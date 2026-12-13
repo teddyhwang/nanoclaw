@@ -508,6 +508,8 @@ describe('routeAgentMessage return-path', () => {
       );
     }
     expect(requestWake).toHaveBeenCalledTimes(4);
+    // Clearing process-local transfer limits must not erase the host's wake history.
+    sendBudget.clear();
     const outbound = {
       id: 'blocked',
       platform_id: B,

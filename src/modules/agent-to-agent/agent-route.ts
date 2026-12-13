@@ -19,6 +19,8 @@
  * core throws with a "module not installed" message so retry → mark failed.
  */
 import { createHash } from 'node:crypto';
+import { getDb } from '../../db/connection.js';
+import { reservePeerWake } from './peer-wake-store.js';
 import { getMessagePolicy } from './db/agent-message-policies.js';
 import { AnchoredDir } from '../../anchored-dir.js';
 import { slashCommandName } from '../../slash-command.js';
@@ -351,7 +353,7 @@ async function performAgentRoute(
       throw new GuardDenyError('Agent message retry budget exhausted');
     // Holds don't wake peers. Reserve on actual routing (including approved
     // replays and retries), before even a running target can poll the copy.
-    if (!sendBudget.peerWakes.reserve(session.agent_group_id, targetAgentGroupId))
+    if (!(await reservePeerWake(getDb(), session.agent_group_id, targetAgentGroupId)))
       throw new GuardDenyError('Agent peer wake circuit open');
     const forwardedContent = forwardFileAttachments(msg, a2aMsgId, snapshot, targetAgentGroupId, targetSession.id);
 

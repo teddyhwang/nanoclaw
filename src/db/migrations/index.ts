@@ -39,6 +39,7 @@ import { migration026 as upstreamMigration026PendingQuestionBody } from './026-p
 import { migration027 } from './027-consumed-inbound-messages.js';
 import { migration028 } from './028-pending-inbound-completions.js';
 import { migration029 } from './029-session-scope.js';
+import { migration030 } from './030-peer-wake-reservations.js';
 
 interface MigrationBase {
   version: number;
@@ -114,6 +115,7 @@ export const migrations: Migration[] = [
   migration028,
   upstreamMigration026PendingQuestionBody,
   migration029,
+  migration030,
 ];
 
 /**
