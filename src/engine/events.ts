@@ -36,6 +36,7 @@ export interface EngineEventMap {
     scheduleClaimedAt?: string;
     /** Exact immutable occurrence selected by the scheduler, not a grant by itself. */
     scheduleDefinitionHash?: string;
+    scheduleRevision?: string;
     scheduleRecurrence?: string | null;
     isBotMessage?: boolean;
     sourceUserId?: string | null;

@@ -41,6 +41,7 @@ import path from 'path';
 import { sessionsBaseDir } from '../../session-manager.js';
 import { parseIsoTimestamp, type IsoTimestamp } from '../../mailbox/model.js';
 import { log } from '../../log.js';
+import { checkedRevision, REVISION_SCHEMA } from './definition-revision.js';
 
 export type SeriesStatus = 'pending' | 'paused' | 'cancelled';
 
@@ -69,9 +70,12 @@ CREATE TABLE IF NOT EXISTS task_series (
 );
 CREATE INDEX IF NOT EXISTS idx_task_series_due
   ON task_series (status, process_after);
+${REVISION_SCHEMA}
 `;
 
 export interface TaskSeriesRow {
+  /** Host-only; absent on legacy series. Never included in mailbox snapshots. */
+  scheduleRevision?: string | null;
   series_id: string;
   agent_group_id: string;
   kind: string;
@@ -199,8 +203,9 @@ export function upsertSeries(
   },
 ): void {
   const now = new Date().toISOString();
-  db.prepare(
-    `INSERT INTO task_series
+  const result = db
+    .prepare(
+      `INSERT INTO task_series
        (series_id, agent_group_id, kind, recurrence, process_after, content,
         platform_id, channel_type, thread_id, status, created_at, updated_at)
      VALUES
@@ -214,20 +219,24 @@ export function upsertSeries(
        channel_type  = excluded.channel_type,
        thread_id     = excluded.thread_id,
        status        = excluded.status,
-       updated_at    = excluded.updated_at`,
-  ).run({
-    seriesId: s.seriesId,
-    agentGroupId: s.agentGroupId,
-    kind: s.kind ?? 'task',
-    recurrence: s.recurrence,
-    processAfter: s.processAfter === null ? null : scheduleTimestamp(s.processAfter),
-    content: s.content,
-    platformId: s.platformId,
-    channelType: s.channelType,
-    threadId: s.threadId,
-    status: s.status ?? 'pending',
-    now,
-  });
+       updated_at    = excluded.updated_at
+     WHERE NOT EXISTS (SELECT 1 FROM task_definition_heads WHERE series_id=excluded.series_id)
+       AND NOT EXISTS (SELECT 1 FROM task_definition_revisions WHERE series_id=excluded.series_id)`,
+    )
+    .run({
+      seriesId: s.seriesId,
+      agentGroupId: s.agentGroupId,
+      kind: s.kind ?? 'task',
+      recurrence: s.recurrence,
+      processAfter: s.processAfter === null ? null : scheduleTimestamp(s.processAfter),
+      content: s.content,
+      platformId: s.platformId,
+      channelType: s.channelType,
+      threadId: s.threadId,
+      status: s.status ?? 'pending',
+      now,
+    });
+  if (!result.changes) throw new Error('Cannot replace a protected task series');
 }
 
 /**
@@ -239,7 +248,7 @@ export function upsertSeries(
 export function getDueSeries(db: Database.Database, now: string): TaskSeriesRow[] {
   const rows = db
     .prepare(
-      `SELECT * FROM task_series
+      `SELECT task_series.*, (SELECT revision FROM task_definition_heads h WHERE h.series_id = task_series.series_id) AS scheduleRevision FROM task_series
         WHERE status = 'pending'
           AND process_after IS NOT NULL
           AND julianday(process_after) <= julianday(@now)
@@ -302,10 +311,21 @@ export function claimDueOccurrence(
   claimedAt: string,
 ): string | null {
   if (!observed.process_after || observed.status !== 'pending') return null;
+  const due = observed.process_after;
   claimedAt = scheduleTimestamp(claimedAt);
-  const changes = db
-    .prepare(
-      `UPDATE task_series
+  return db
+    .transaction(() => {
+      // Compare to the same signed-off revision the sweep selected before
+      // awaiting timezone resolution, including when an edit reused the bytes.
+      const head = db
+        .prepare<[string], string>('SELECT revision FROM task_definition_heads WHERE series_id=?')
+        .pluck()
+        .get(observed.series_id);
+      if ((head ?? null) !== (observed.scheduleRevision ?? null)) return null;
+      if (checkedRevision(db, observed) !== (observed.scheduleRevision ?? null)) return null;
+      const changes = db
+        .prepare(
+          `UPDATE task_series
           SET process_after = @nextRun,
               status = CASE WHEN @nextRun IS NULL THEN 'cancelled' ELSE status END,
               updated_at = @claimedAt
@@ -317,22 +337,24 @@ export function claimDueOccurrence(
           AND content = @content AND recurrence IS @recurrence
           AND platform_id IS @platformId AND channel_type IS @channelType
           AND thread_id IS @threadId AND updated_at = @revision`,
-    )
-    .run({
-      seriesId: observed.series_id,
-      observed: scheduleTimestamp(observed.process_after),
-      groupId: observed.agent_group_id,
-      kind: observed.kind,
-      content: observed.content,
-      recurrence: observed.recurrence,
-      platformId: observed.platform_id,
-      channelType: observed.channel_type,
-      threadId: observed.thread_id,
-      revision: observed.updated_at,
-      nextRun: nextRun === null ? null : scheduleTimestamp(nextRun),
-      claimedAt,
-    }).changes;
-  return changes === 1 ? claimedAt : null;
+        )
+        .run({
+          seriesId: observed.series_id,
+          observed: scheduleTimestamp(due),
+          groupId: observed.agent_group_id,
+          kind: observed.kind,
+          content: observed.content,
+          recurrence: observed.recurrence,
+          platformId: observed.platform_id,
+          channelType: observed.channel_type,
+          threadId: observed.thread_id,
+          revision: observed.updated_at,
+          nextRun: nextRun === null ? null : scheduleTimestamp(nextRun),
+          claimedAt,
+        }).changes;
+      return changes === 1 ? claimedAt : null;
+    })
+    .immediate();
 }
 
 /**

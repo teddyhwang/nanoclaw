@@ -126,10 +126,11 @@ export async function handleRecurrence(
             scheduledFor: observed,
             scheduleClaimedAt: claimedAt,
             scheduleRecurrence: series.recurrence,
+            ...(series.scheduleRevision ? { scheduleRevision: series.scheduleRevision } : {}),
             scheduleDefinitionHash: createHash('sha256')
               .update(
                 JSON.stringify([
-                  'task-definition-v1',
+                  series.scheduleRevision ? 'task-definition-v2' : 'task-definition-v1',
                   series.agent_group_id,
                   series.series_id,
                   series.content,
@@ -139,6 +140,7 @@ export async function handleRecurrence(
                   series.recurrence,
                   observed,
                   claimedAt,
+                  ...(series.scheduleRevision ? [series.scheduleRevision] : []),
                 ]),
               )
               .digest('hex'),

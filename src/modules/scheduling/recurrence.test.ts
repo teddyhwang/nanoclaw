@@ -21,6 +21,7 @@ import { addTaskMaterializationGuard } from '../../engine/task-materialization.j
 import { log } from '../../log.js';
 import { engineEvents, type EngineEventMap } from '../../engine/events.js';
 import { handleRecurrence } from './recurrence.js';
+import { sealTaskDefinition } from './definition-revision.js';
 import { _maintainSchedulingForTesting } from '../../host-sweep.js';
 import { listLiveSeries, openScheduleDbAt, pauseSeries, updateSeries, upsertSeries } from './schedule-store.js';
 
@@ -143,6 +144,49 @@ it('binds the recurring definition and exact routed content selected at claim', 
     );
   } finally {
     off();
+  }
+});
+
+it('carries the exact authorized revision even after a subsequent edit', async () => {
+  const due = '2020-01-01T00:00:00.000Z';
+  seedSeries('protected', '0 9 * * *', due);
+  const db = openSchedule();
+  const revision = db.transaction(() => sealTaskDefinition(db, AG, 'protected', 'account:user')).immediate();
+  const events: EngineEventMap['principal.input'][] = [];
+  const off = engineEvents.on('principal.input', (e) => {
+    events.push(e);
+  });
+  try {
+    await sweep();
+    db.transaction(() => {
+      updateSeries(db, 'protected', { prompt: 'new' });
+      sealTaskDefinition(db, AG, 'protected', 'operator');
+    }).immediate();
+    expect(events).toHaveLength(1);
+    const event = events[0];
+    expect(event.scheduleRevision).toBe(revision);
+    expect(event.scheduleDefinitionHash).toBe(
+      createHash('sha256')
+        .update(
+          JSON.stringify([
+            'task-definition-v2',
+            AG,
+            'protected',
+            event.content,
+            null,
+            null,
+            null,
+            '0 9 * * *',
+            due,
+            event.scheduleClaimedAt,
+            revision,
+          ]),
+        )
+        .digest('hex'),
+    );
+  } finally {
+    off();
+    db.close();
   }
 });
 

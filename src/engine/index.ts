@@ -198,6 +198,7 @@ export type { MailboxSession, TaskUpdate, TaskSeriesSnapshotRecord } from '../ma
 // series now live in a host-only schedule.db, not a session inbound.db).
 // Plugins that seed/own a recurring series (Optimus maintenance/dream
 // task) drive it through this surface instead of insertTask.
+export { assertTaskDefinition, sealTaskDefinition } from '../modules/scheduling/definition-revision.js';
 export {
   openScheduleDb,
   scheduleDbPath,
