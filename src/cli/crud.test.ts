@@ -103,6 +103,24 @@ describe('genericList portable filters and ordering', () => {
     expect(rows.map((row) => row.id)).toEqual(['c', 'a', 'b']);
   });
 
+  it('pages within the ordered, filtered rows', async () => {
+    const cmd = lookup('listtests-list')!;
+    const page = cmd.parseArgs({ enabled: 'true', limit: '1', offset: '1' });
+    expect(await cmd.handler(page, hostCtx)).toEqual([expect.objectContaining({ id: 'b' })]);
+    expect(await cmd.handler({ limit: 500, offset: 0 }, hostCtx)).toHaveLength(3);
+  });
+
+  it('validates pagination both at parse time and for direct handler calls', async () => {
+    const cmd = lookup('listtests-list')!;
+    for (const limit of [0, -1, 1.5, NaN, Infinity, 'Infinity', '', '1.1', '501', true, null, [1]]) {
+      expect(() => cmd.parseArgs({ limit })).toThrow('--limit');
+      await expect(cmd.handler({ limit }, hostCtx)).rejects.toThrow('--limit');
+    }
+    for (const offset of [-1, 0.5, 'many', false, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(() => cmd.parseArgs({ offset })).toThrow('--offset');
+    }
+  });
+
   it('rejects invalid typed filters', async () => {
     await expect(lookup('listtests-list')!.handler({ enabled: 'sometimes' }, hostCtx)).rejects.toThrow(
       '--enabled must be true or false',

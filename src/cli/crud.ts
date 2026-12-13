@@ -190,15 +190,34 @@ function listOrder(def: ResourceDef): string {
   return timestamp ? `${timestamp} DESC, ${def.idColumn}` : def.idColumn;
 }
 
+function pageInteger(value: unknown, flag: string, min: number, max: number): number {
+  const n = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
+  if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < min || n > max) {
+    throw new Error(`--${flag} must be an integer between ${min} and ${max}`);
+  }
+  return n;
+}
+
+export function listLimit(value: unknown = 200): number {
+  return pageInteger(value, 'limit', 1, 500);
+}
+
+function listPage(args: Record<string, unknown>) {
+  return {
+    limit: listLimit(args.limit),
+    offset: args.offset === undefined ? 0 : pageInteger(args.offset, 'offset', 0, Number.MAX_SAFE_INTEGER),
+  };
+}
+
 function genericList(def: ResourceDef) {
   const cols = visibleColumns(def).join(', ');
   const filterableColumns = new Map(def.columns.filter((c) => !c.generated).map((c) => [c.name, c]));
   return async (args: Record<string, unknown>) => {
-    const limit = args.limit !== undefined ? Math.max(1, Number(args.limit)) : 200;
+    const { limit, offset } = listPage(args);
     const filters: string[] = [];
     const params: unknown[] = [];
     for (const [k, v] of Object.entries(args)) {
-      if (k === 'id' || k === 'limit') continue;
+      if (k === 'id' || k === 'limit' || k === 'offset') continue;
       const column = filterableColumns.get(k);
       if (column) {
         filters.push(`${k} = ?`);
@@ -206,11 +225,14 @@ function genericList(def: ResourceDef) {
       }
     }
     const where = filters.length > 0 ? ` WHERE ${filters.join(' AND ')}` : '';
-    params.push(limit);
+    params.push(limit, offset);
     // Newest first: without an ORDER BY the LIMIT silently hides the most
     // recently inserted rows once a table outgrows it (bit `sessions list`
     // past 200 sessions — a just-created session was invisible).
-    return getDb().all(`SELECT ${cols} FROM ${def.table}${where} ORDER BY ${listOrder(def)} LIMIT ?`, ...params);
+    return getDb().all(
+      `SELECT ${cols} FROM ${def.table}${where} ORDER BY ${listOrder(def)} LIMIT ? OFFSET ?`,
+      ...params,
+    );
   };
 }
 
@@ -456,7 +478,11 @@ export function registerResource(def: ResourceDef): void {
       access: def.operations.list,
       resource: def.plural,
       generic: 'list',
-      parseArgs: (raw) => normalizeArgs(raw),
+      parseArgs: (raw) => {
+        const args = normalizeArgs(raw);
+        listPage(args);
+        return args;
+      },
       handler: genericList(def),
     });
   }

@@ -61,7 +61,8 @@ vi.mock('../db/messaging-groups.js', () => ({
 // dispatch's post-handler looks up the resource's `scopeField` via getResource.
 // The real resources aren't registered in this unit test, so mock it.
 const mockGetResource = vi.fn();
-vi.mock('./crud.js', () => ({
+vi.mock('./crud.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./crud.js')>()),
   getResource: (...args: unknown[]) => mockGetResource(...args),
 }));
 
@@ -270,7 +271,7 @@ register({
 
 import { MAX_CARD_QUESTION_LENGTH } from '../channels/ask-question.js';
 import { dispatch } from './dispatch.js';
-import type { CallerContext } from './frame.js';
+import type { CallerContext, RequestFrame } from './frame.js';
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -304,6 +305,62 @@ function agentCtx(overrides?: Partial<Extract<CallerContext, { caller: 'agent' }
 }
 
 // --- Tests ---
+
+describe('request bounds', () => {
+  it('rejects malformed frames before routing and never echoes an invalid id', async () => {
+    const send = (raw: unknown) => dispatch(raw as RequestFrame, agentCtx());
+    const valid = { command: 'groups-test', args: {} };
+    for (const frame of [null, [], ...[undefined, 1, '', 'x'.repeat(129)].map((id) => ({ ...valid, id }))]) {
+      expect(await send(frame)).toMatchObject({
+        id: '',
+        ok: false,
+        error: { code: 'invalid-args' },
+      });
+    }
+    for (const command of [undefined, null, 1, [], {}, '', ' ', 'groups-test-\n', 'groups-test-' + 'x'.repeat(501)]) {
+      expect(await send({ id: '1', command, args: {} })).toMatchObject({
+        id: '1',
+        ok: false,
+        error: { code: 'invalid-args' },
+      });
+    }
+    for (const args of [null, [], 'text']) {
+      expect(await send({ ...valid, id: '1', args })).toMatchObject({
+        id: '1',
+        ok: false,
+        error: { code: 'invalid-args' },
+      });
+    }
+    expect(mockGetContainerConfig).not.toHaveBeenCalled();
+    expect(approvalState.requestApproval).not.toHaveBeenCalled();
+  });
+});
+
+register({
+  name: 'samples-list',
+  description: 'Synthetic formatted list',
+  access: 'open',
+  parseArgs: (raw) => raw,
+  handler: async (args) => [args.value],
+  formatHuman: (data) => String(data),
+});
+
+describe('list bounds', () => {
+  it('checks custom list limits after permission checks', async () => {
+    const frame = { id: '1', command: 'tasks-list', args: { limit: 501 } };
+    mockGetContainerConfig.mockReturnValue({ cli_scope: 'disabled' });
+    expect(await dispatch(frame, agentCtx())).toMatchObject({ ok: false, error: { code: 'forbidden' } });
+    expect(await dispatch(frame, { caller: 'host' })).toMatchObject({ ok: false, error: { code: 'invalid-args' } });
+  });
+
+  it('counts UTF-8 bytes of the whole list frame, including the human view', async () => {
+    const list = (value: string) => dispatch({ id: '1', command: 'samples-list', args: { value } }, { caller: 'host' });
+    expect(await list('small')).toEqual({ id: '1', ok: true, data: ['small'], human: 'small' });
+    const response = await list('界'.repeat(180_000));
+    expect(response).toMatchObject({ id: '1', ok: false, error: { code: 'invalid-args' } });
+    expect(JSON.stringify(response).length).toBeLessThan(256);
+  });
+});
 
 describe('host-only commands (operator-only)', () => {
   it('rejects an agent caller even at global scope', async () => {

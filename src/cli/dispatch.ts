@@ -24,9 +24,17 @@ import type { PendingApproval } from '../types.js';
 import type { CallerContext, ErrorCode, RequestFrame, ResponseFrame } from './frame.js';
 import { normalizeArgs } from './args.js';
 import { localizeIsoTimestamps } from './format.js';
-import { getResource } from './crud.js';
+import { getResource, listLimit } from './crud.js';
 import { listVerbs, renderVerbHelp } from './help-render.js';
 import { commandGuard, listCommands, lookup } from './registry.js';
+
+const MAX_ID_LENGTH = 128;
+const MAX_COMMAND_LENGTH = 512; // Includes any dash-joined positional ID.
+const MAX_LIST_BYTES = 1024 * 1024;
+
+function validField(value: unknown, max: number): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= max && !/\s|\p{Cc}/u.test(value);
+}
 
 type DispatchOptions = {
   /** Verified approval row when a command is replayed after approval. */
@@ -44,6 +52,21 @@ export async function dispatch(
   ctx: CallerContext,
   opts: DispatchOptions = {},
 ): Promise<ResponseFrame> {
+  if (!req || typeof req !== 'object' || Array.isArray(req) || !validField(req.id, MAX_ID_LENGTH)) {
+    return err(
+      '',
+      'invalid-args',
+      `Expected a request with a nonempty string id of at most ${MAX_ID_LENGTH} characters.`,
+    );
+  }
+  if (!validField(req.command, MAX_COMMAND_LENGTH)) {
+    return err(
+      req.id,
+      'invalid-args',
+      `Expected a nonempty command without whitespace or controls (max ${MAX_COMMAND_LENGTH} characters).`,
+    );
+  }
+
   // Canonical keys from here on: auto-fill, the guard and the handler all
   // read the same object, so no spelling of a flag can reach one but not
   // another.
@@ -197,8 +220,11 @@ export async function dispatch(
     return err(req.id, 'approval-pending', 'Approval request sent to admin. You will be notified of the result.');
   }
 
+  const isList = cmd.generic === 'list' || cmd.name.endsWith('-list');
   let parsed: unknown;
   try {
+    // Custom lists retain their own argument types and defaults.
+    if (isList && !cmd.generic && req.args.limit !== undefined) listLimit(req.args.limit);
     parsed = cmd.parseArgs(req.args);
   } catch (e) {
     return err(req.id, 'invalid-args', errMsg(e));
@@ -249,14 +275,18 @@ export async function dispatch(
     // the Bun container client (which can't import host formatters) — prints
     // one canonical rendering. Runs after scope filtering; a throwing
     // formatter degrades to plain `data`, never fails the response.
+    const response: ResponseFrame = { id: req.id, ok: true, data };
     if (cmd.formatHuman) {
       try {
-        return { id: req.id, ok: true, data, human: cmd.formatHuman(data) };
+        response.human = cmd.formatHuman(data);
       } catch {
         // fall through to the plain frame
       }
     }
-    return { id: req.id, ok: true, data };
+    if (isList && Buffer.byteLength(JSON.stringify(response)) > MAX_LIST_BYTES) {
+      return err(req.id, 'invalid-args', 'List response exceeds 1 MiB. Narrow the filters or request a smaller page.');
+    }
+    return response;
   } catch (e) {
     return err(req.id, 'handler-error', errMsg(e));
   }
