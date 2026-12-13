@@ -286,7 +286,9 @@ export function advanceRecurrence(
  * sessions of one agent group share this schedule.db and each sweep reads the
  * due set before awaiting; without a claim, two of them could materialize the
  * same tick. Only the caller that still sees the series pending at
- * `observedProcessAfter` wins: the row moves to `nextRun` (or is cancelled
+ * the observed instant with the same full definition wins. Compare bytes as
+ * well as timestamps: two edits can share a millisecond. The row moves to
+ * `nextRun` (or is cancelled
  * for a one-shot, `nextRun` null) and every other session finds it no longer
  * due. `last_fired_at` is untouched — a claim is not a fire (see
  * `markSeriesFired`). Returns the claim stamp to pass to
@@ -295,11 +297,11 @@ export function advanceRecurrence(
  */
 export function claimDueOccurrence(
   db: Database.Database,
-  seriesId: string,
-  observedProcessAfter: string,
+  observed: Readonly<TaskSeriesRow>,
   nextRun: string | null,
   claimedAt: string,
 ): string | null {
+  if (!observed.process_after || observed.status !== 'pending') return null;
   claimedAt = scheduleTimestamp(claimedAt);
   const changes = db
     .prepare(
@@ -310,11 +312,23 @@ export function claimDueOccurrence(
         WHERE series_id = @seriesId
           AND status = 'pending'
           AND process_after IS NOT NULL
-          AND julianday(process_after) = julianday(@observed)`,
+          AND julianday(process_after) = julianday(@observed)
+          AND agent_group_id = @groupId AND kind = @kind
+          AND content = @content AND recurrence IS @recurrence
+          AND platform_id IS @platformId AND channel_type IS @channelType
+          AND thread_id IS @threadId AND updated_at = @revision`,
     )
     .run({
-      seriesId,
-      observed: scheduleTimestamp(observedProcessAfter),
+      seriesId: observed.series_id,
+      observed: scheduleTimestamp(observed.process_after),
+      groupId: observed.agent_group_id,
+      kind: observed.kind,
+      content: observed.content,
+      recurrence: observed.recurrence,
+      platformId: observed.platform_id,
+      channelType: observed.channel_type,
+      threadId: observed.thread_id,
+      revision: observed.updated_at,
       nextRun: nextRun === null ? null : scheduleTimestamp(nextRun),
       claimedAt,
     }).changes;

@@ -50,6 +50,7 @@ export async function handleRecurrence(
   try {
     due = getDueSeries(schedule, new Date().toISOString());
     for (const series of due) {
+      if (series.agent_group_id !== session.agent_group_id) continue;
       // Set once this sweep owns the tick; cleared once its occurrence is
       // written (or deliberately skipped). Still set in `catch` = give it back.
       let claimedAt: string | null = null;
@@ -62,7 +63,7 @@ export async function handleRecurrence(
         // Expiry is end-exclusive: a series never materializes at or after
         // its bound. This also safely retires an overdue series after downtime.
         if (expiresAt !== null && firedAt >= expiresAt) {
-          if (claimDueOccurrence(schedule, series.series_id, observed, null, firedAt)) {
+          if (claimDueOccurrence(schedule, series, null, firedAt)) {
             markSeriesFired(schedule, series.series_id, firedAt);
             log.info('Expired scheduled series', { seriesId: series.series_id, expiresAt });
           }
@@ -77,7 +78,7 @@ export async function handleRecurrence(
         // group sweeps the same schedule.db and read this due set before its
         // first await, so without the compare-and-set two sessions could both
         // pass the guard and materialize the same tick. The loser stops here.
-        claimedAt = claimDueOccurrence(schedule, series.series_id, observed, nextRun, new Date().toISOString());
+        claimedAt = claimDueOccurrence(schedule, series, nextRun, new Date().toISOString());
         if (claimedAt === null) {
           log.debug('Scheduled occurrence already claimed or changed elsewhere', {
             seriesId: series.series_id,

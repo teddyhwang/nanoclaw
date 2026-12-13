@@ -75,7 +75,7 @@ describe('schedule-store — series lifecycle (S405 structural fix)', () => {
         claimedAt = '2026-10-19T00:00:01.001Z',
         firedAt = '2026-10-19T00:00:01.000Z';
       schedule(db, 'one-shot', { processAfter: due });
-      expect(claimDueOccurrence(db, 'one-shot', due, null, claimedAt)).toBe(claimedAt);
+      expect(claimDueOccurrence(db, getDueSeries(db, due)[0], null, claimedAt)).toBe(claimedAt);
       if (concurrentEdit)
         db.prepare("UPDATE task_series SET updated_at='intervening-owner-edit' WHERE series_id='one-shot'").run();
       markSeriesFired(db, 'one-shot', firedAt);
@@ -87,6 +87,29 @@ describe('schedule-store — series lifecycle (S405 structural fix)', () => {
       db.close();
     }
   });
+  it.each([
+    'content',
+    'agent_group_id',
+    'kind',
+    'recurrence',
+    'platform_id',
+    'channel_type',
+    'thread_id',
+    'updated_at',
+  ])('refuses a changed %s even when the due instant has not moved', (column) => {
+    const db = freshDb();
+    try {
+      const due = '2026-10-19T00:00:00.000Z';
+      schedule(db, 'snapshot', { processAfter: due });
+      const observed = getDueSeries(db, due)[0];
+      db.prepare(`UPDATE task_series SET ${column}=? WHERE series_id=?`).run('different', 'snapshot');
+      expect(claimDueOccurrence(db, observed, null, due)).toBeNull();
+      expect(getDueSeries(db, due)).toHaveLength(1);
+    } finally {
+      db.close();
+    }
+  });
+
   it('schedules a series and surfaces it as due once process_after has elapsed', () => {
     const db = freshDb();
     schedule(db, 'task-1', { recurrence: '*/5 * * * *' });
@@ -169,7 +192,7 @@ describe('schedule-store — series lifecycle (S405 structural fix)', () => {
       const due = '2026-10-20T12:59:59.000Z';
       const claimedAt = new Date().toISOString();
       schedule(db, 'claimed-one-shot', { processAfter: due });
-      expect(claimDueOccurrence(db, 'claimed-one-shot', due, null, claimedAt)).toBe(claimedAt);
+      expect(claimDueOccurrence(db, getDueSeries(db, due)[0], null, claimedAt)).toBe(claimedAt);
       expect(cancelSeries(db, 'claimed-one-shot')).toBe(1);
       const read = () =>
         db.prepare("SELECT status,updated_at,recurrence FROM task_series WHERE series_id='claimed-one-shot'").get();
