@@ -125,6 +125,11 @@ export type ReplyContextExtractor = (
   raw: Record<string, any>,
 ) => ReplyContext | null | Promise<ReplyContext | null>;
 
+const MAX_ATTACHMENTS = 10;
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const MAX_MESSAGE_BYTES = 20 * 1024 * 1024;
+const MAX_ACTIVE_HYDRATIONS = 4;
+
 interface RawAttachmentLike {
   filename?: unknown;
   content_type?: unknown;
@@ -182,13 +187,14 @@ function collectRawAttachments(raw: Record<string, unknown> | undefined): unknow
   if (!raw) return [];
   const attachments: unknown[] = [];
   if (Array.isArray(raw.attachments)) {
-    attachments.push(...raw.attachments);
+    attachments.push(...raw.attachments.slice(0, MAX_ATTACHMENTS));
   }
   if (Array.isArray(raw.message_snapshots)) {
-    for (const snapshot of raw.message_snapshots as RawMessageSnapshotLike[]) {
+    for (const snapshot of raw.message_snapshots.slice(0, MAX_ATTACHMENTS) as RawMessageSnapshotLike[]) {
+      if (attachments.length >= MAX_ATTACHMENTS) break;
       const snapshotAttachments = snapshot?.message?.attachments;
       if (Array.isArray(snapshotAttachments)) {
-        attachments.push(...snapshotAttachments);
+        attachments.push(...snapshotAttachments.slice(0, MAX_ATTACHMENTS - attachments.length));
       }
     }
   }
@@ -1139,59 +1145,110 @@ export function isSelfAuthoredChatSdkMessage(author: { isMe?: boolean; isBot?: b
   return author?.isMe === true || author?.isBot === true;
 }
 
+function attachmentMetadata(att: Attachment): Record<string, unknown> {
+  return {
+    type: att.type,
+    name: att.name,
+    mimeType: att.mimeType,
+    size: att.size,
+    width: att.width,
+    height: att.height,
+    ...(typeof att.url === 'string' && { url: att.url }),
+  };
+}
+
+// Process-wide admission, not a semaphore with an unbounded waiter list.
+// A saturated bridge still forwards the caption and bounded metadata.
+let activeHydrations = 0;
+
+async function fetchAttachment(
+  att: Attachment,
+  limit: number,
+  account: (size: number) => boolean,
+): Promise<Buffer | null> {
+  if (att.fetchData) {
+    try {
+      // The SDK hands us a complete allocation. Check before copying, media
+      // processing or encoding; never retry an oversized result via URL.
+      const data: Buffer | ArrayBuffer | Uint8Array = await att.fetchData();
+      if (!account(data.byteLength)) return null;
+      return data instanceof Uint8Array
+        ? Buffer.from(data.buffer, data.byteOffset, data.byteLength)
+        : Buffer.from(data);
+      // eslint-disable-next-line no-catch-all/no-catch-all -- best-effort CDN fallback; never expose SDK diagnostics
+    } catch {
+      // Adapter errors can contain the full signed URL.
+      log.warn('Attachment SDK download failed');
+    }
+  }
+  if (!att.url) return null;
+
+  const res = await fetch(att.url, { signal: AbortSignal.timeout(30_000) });
+  if (!res.body) return null;
+  const reader = res.body.getReader();
+  try {
+    const length = res.headers.get('content-length');
+    if (!res.ok) return null;
+    if (length !== null) {
+      if (!/^\d+$/.test(length) || Number(length) > limit) return null;
+      account(Number(length));
+    }
+    // Grow a single bounded buffer rather than retaining a record per chunk.
+    let buffer = Buffer.alloc(0);
+    let bytes = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return buffer.subarray(0, bytes);
+      const next = bytes + value.byteLength;
+      if (!account(next)) return null;
+      if (next > buffer.length) {
+        const larger = Buffer.alloc(Math.min(limit, Math.max(next, 65536, 2 * buffer.length)));
+        buffer.copy(larger);
+        buffer = larger;
+      }
+      buffer.set(value, bytes);
+      bytes = next;
+    }
+  } finally {
+    await reader.cancel();
+  }
+}
+
+async function withHydrationSlot(work: () => Promise<void>): Promise<void> {
+  if (activeHydrations >= MAX_ACTIVE_HYDRATIONS) return;
+  activeHydrations++;
+  try {
+    await work();
+  } finally {
+    activeHydrations--;
+  }
+}
+
 export async function enrichAttachments(attachments: Attachment[]): Promise<Array<Record<string, unknown>>> {
-  const enriched: Array<Record<string, unknown>> = [];
-  for (const att of attachments) {
-    const entry: Record<string, unknown> = {
-      type: att.type,
-      name: att.name,
-      mimeType: att.mimeType,
-      size: att.size,
-      width: (att as unknown as Record<string, unknown>).width,
-      height: (att as unknown as Record<string, unknown>).height,
-      ...(typeof att.url === 'string' && { url: att.url }),
+  const bounded = attachments.slice(0, MAX_ATTACHMENTS);
+  const entries = bounded.map(attachmentMetadata);
+  await withHydrationSlot(() => hydrateAttachments(bounded, entries));
+  return entries;
+}
+
+async function hydrateAttachments(bounded: Attachment[], entries: Record<string, unknown>[]): Promise<void> {
+  let remaining = MAX_MESSAGE_BYTES;
+  for (const [i, att] of bounded.entries()) {
+    const declared = att.size ?? 0;
+    const limit = Math.min(remaining, MAX_ATTACHMENT_BYTES);
+    if (limit <= 0) break;
+    if (!Number.isSafeInteger(declared) || declared < 0 || declared > limit) continue;
+    const entry = entries[i];
+    // Charge the largest of declared, downloaded and transformed sizes,
+    // including bytes observed before a stream failed or exceeded its cap.
+    let charged = declared;
+    const account = (size: number) => {
+      charged = Math.max(charged, size);
+      return size <= limit;
     };
-    // Two paths to populate `data`:
-    //   (1) `fetchData()` — preferred when the adapter exposes it;
-    //       handles auth automatically (Slack private URLs etc.).
-    //   (2) `url` fallback — public CDN URLs (Discord attachments).
-    //       Discord's chat-adapter populates `url` but does NOT expose
-    //       `fetchData`, so without this fallback every Discord image
-    //       lands in the container with metadata only and the agent
-    //       sees no bytes ("I can't pull the screenshot in"). Observed
-    //       live on 2026-05-09 with Adrian's Google-reconnect
-    //       screenshot in boysnight.
-    let buffer: Buffer | null = null;
-    if (att.fetchData) {
-      try {
-        // Adapters may return ArrayBuffer (Telegram since 4.39); see attachmentBytesToBase64.
-        const data: Buffer | ArrayBuffer | Uint8Array = await att.fetchData();
-        buffer = Buffer.isBuffer(data)
-          ? data
-          : data instanceof Uint8Array
-            ? Buffer.from(data.buffer, data.byteOffset, data.byteLength)
-            : Buffer.from(data);
-      } catch (err) {
-        log.warn('Failed to fetchData attachment', { type: att.type, name: att.name, err });
-      }
-    }
-    if (!buffer && att.url) {
-      try {
-        const res = await fetch(att.url);
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status} ${res.statusText}`);
-        }
-        buffer = Buffer.from(await res.arrayBuffer());
-      } catch (err) {
-        log.warn('Failed to fetch attachment by url', {
-          type: att.type,
-          name: att.name,
-          url: att.url,
-          err,
-        });
-      }
-    }
-    if (buffer) {
+    try {
+      let buffer = await fetchAttachment(att, limit, account);
+      if (!buffer) continue;
       // Resize oversized images (>~3.5MB raw) so the base64 payload
       // stays under Anthropic's 5MB per-image cap. Static formats
       // (JPEG/PNG/WebP) get resized to 1024px-max + JPEG q85;
@@ -1200,6 +1257,7 @@ export async function enrichAttachments(attachments: Attachment[]): Promise<Arra
       if (att.type === 'image' && att.mimeType) {
         const { maybeResizeImage } = await import('../media/image-processing.js');
         buffer = await maybeResizeImage(buffer, att.mimeType);
+        if (!account(buffer.length)) continue;
       }
       // Animated content transcode — see media/image-processing.ts for
       // the full rationale. Three cases land here:
@@ -1224,12 +1282,7 @@ export async function enrichAttachments(attachments: Attachment[]): Promise<Arra
             entry.mimeType = result.mimeType;
             entry.type = 'image';
           } else {
-            log.warn('Animated attachment transcode failed; dropping bytes', {
-              name: att.name,
-              sourceType: att.type,
-              sourceMime: att.mimeType,
-              reason: result.reason,
-            });
+            log.warn('Animated attachment transcode failed; dropping bytes');
             // Skip the data payload. The bridge still emits the metadata
             // entry below — but without `data`, the container poll-loop's
             // image extractor passes over it and the agent sees nothing
@@ -1238,29 +1291,14 @@ export async function enrichAttachments(attachments: Attachment[]): Promise<Arra
           }
         }
       }
-      if (buffer) entry.data = buffer.toString('base64');
-      // Audio transcription is no longer done here. The engine's
-      // session-manager.extractAttachmentFiles runs a single
-      // transcription pass for every adapter (chat-sdk channels +
-      // native WhatsApp). Doing it inline here would re-transcribe
-      // the same buffer; doing it host-side meant standalone
-      // NanoClaw silently skipped it for lack of host wiring. Both
-      // issues resolved by the engine-side single site.
-    } else if (att.type === 'image' || att.type === 'video' || att.type === 'audio') {
-      // Loud failure for media types — text/file we can fall through
-      // and the agent's formatter will render `[file: name]`. Media
-      // without bytes is silently broken from the agent's POV
-      // (the recurring "I can't pull the screenshot" failure mode).
-      log.error('Attachment media bytes unavailable — agent will see metadata only', {
-        type: att.type,
-        name: att.name,
-        hasFetchData: !!att.fetchData,
-        hasUrl: !!att.url,
-      });
+      if (buffer && account(buffer.length)) entry.data = buffer.toString('base64');
+      // eslint-disable-next-line no-catch-all/no-catch-all -- media failures must not lose the caption or leak URLs
+    } catch {
+      log.warn('Attachment processing failed; keeping metadata only');
+    } finally {
+      remaining -= charged;
     }
-    enriched.push(entry);
   }
-  return enriched;
 }
 
 /** How long split-reply progress is kept for a retry, host downtime included. */
@@ -1552,7 +1590,12 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
   let chat: Chat;
   let state: SqliteStateAdapter;
   let setupConfig: ChannelSetup;
+  // Keep fetchers out of serialized content. Only the policy's continuation
+  // can hydrate a message; drops leave no pending entry strongly reachable.
+  const pendingHydration = new WeakMap<object, () => Promise<void>>();
   let gatewayAbort: AbortController | null = null;
+  let localWebhook: ReturnType<typeof startLocalWebhookServer> | undefined;
+  let gatewayRetry: ReturnType<typeof setTimeout> | undefined;
   let pollVoteDebouncer: PollVoteDebouncer | null = null;
   // Every message id forwarded to onInbound (live or recovered); recovery
   // skips these so reconnect replays are exactly-once per process.
@@ -1564,43 +1607,39 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
     forwardedIds.add(inbound.id);
   }
 
+  async function extractReply(raw: Record<string, unknown> | undefined) {
+    if (!config.extractReplyContext || !raw) return null;
+    try {
+      return await config.extractReplyContext(raw);
+      // eslint-disable-next-line no-catch-all/no-catch-all -- keep the message even if the platform lookup fails
+    } catch {
+      log.warn('Reply extraction failed; keeping original message');
+      return null;
+    }
+  }
+
   async function messageToInbound(
     message: ChatMessage,
     isMention: boolean,
     isGroup?: boolean,
   ): Promise<InboundMessage> {
+    // The SDK maps every attachment in toJSON. Bound its view without
+    // mutating a message shared with other SDK handlers.
+    const direct = message.attachments?.length
+      ? message.attachments.slice(0, MAX_ATTACHMENTS)
+      : rawAttachmentsToSdkAttachments(message.raw as Record<string, unknown> | undefined);
+    const view: ChatMessage =
+      message.attachments?.length > MAX_ATTACHMENTS
+        ? Object.create(message, { attachments: { value: direct } })
+        : message;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const serialized = message.toJSON() as Record<string, any>;
-
-    // Download attachment data before serialization loses fetchData().
-    const sdkAttachments =
-      message.attachments && message.attachments.length > 0
-        ? message.attachments
-        : rawAttachmentsToSdkAttachments(message.raw as Record<string, unknown> | undefined);
-    const enrichedAttachments = sdkAttachments.length > 0 ? await enrichAttachments(sdkAttachments) : [];
-    if (enrichedAttachments.length > 0) {
-      serialized.attachments = enrichedAttachments;
-    }
+    const serialized = view.toJSON() as Record<string, any>;
+    const entries = direct.map(attachmentMetadata);
+    if (direct.length || serialized.attachments) serialized.attachments = entries;
 
     // Recover platform content the Chat SDK omitted, while raw is still here.
     if (message.raw) {
       appendRawText(serialized, message.raw as Record<string, unknown>, config.extractRawText);
-    }
-
-    // Extract reply context via platform-specific hook. Awaited so async
-    // extractors (e.g. Discord's reply-chain walker) can fetch ancestors
-    // before we hand the serialized message to the router.
-    if (config.extractReplyContext && message.raw) {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const replyTo = await config.extractReplyContext(message.raw as Record<string, any>);
-      if (replyTo) {
-        const { attachments, ...replyContext } = replyTo;
-        serialized.replyTo = replyContext;
-        if (attachments && attachments.length > 0) {
-          const quoted = await enrichAttachments(attachments);
-          serialized.attachments = [...enrichedAttachments, ...quoted];
-        }
-      }
     }
 
     // Project chat-sdk's nested author into the flat sender fields the router
@@ -1652,46 +1691,63 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
           const existing = typeof serialized.text === 'string' ? serialized.text.trim() : '';
           serialized.text = existing ? `${existing}\n\n${pollSummary}` : pollSummary;
         }
-      } catch (err) {
+      } catch {
         log.warn('extractPollSummary failed; message kept without poll text', {
           messageId: message.id,
-          err: err instanceof Error ? err.message : String(err),
         });
       }
     }
 
-    // Last-resort visibility for unhandled content. If, after every extractor
-    // above, the message STILL has no text AND no usable attachments, but the
-    // raw payload carries something we don't render (interactive components, an
-    // unknown embed type, …), surface a stub so the agent perceives the gap and
-    // can escalate via report_unfulfillable. Gated on genuinely-empty so a
-    // normal attachment-only post (already represented via content.attachments)
-    // is never stubbed. Best-effort: a describer throw must not drop the message.
-    const hasText = typeof serialized.text === 'string' && serialized.text.trim().length > 0;
-    const hasAttachments = Array.isArray(serialized.attachments) && serialized.attachments.length > 0;
-    const describeUnsupportedContent = config.describeUnsupportedContent;
-    const shouldDescribeUnsupported =
-      describeUnsupportedContent &&
-      message.raw &&
-      !hasText &&
-      (!hasAttachments || hasForwardedMessageSnapshot(message.raw));
-    if (shouldDescribeUnsupported) {
-      try {
-        const stub = describeUnsupportedContent(message.raw as Record<string, unknown>);
-        if (stub) {
-          serialized.text = stub;
-          log.info('Surfaced unsupported content as a stub for agent visibility', {
-            messageId: message.id,
-            stub,
-          });
-        }
-      } catch (err) {
-        log.warn('describeUnsupportedContent failed; message kept as-is', {
-          messageId: message.id,
-          err: err instanceof Error ? err.message : String(err),
+    pendingHydration.set(serialized, async () => {
+      const raw = message.raw as Record<string, unknown> | undefined;
+      if (direct.length || (config.extractReplyContext && raw)) {
+        await withHydrationSlot(async () => {
+          const reply = await extractReply(raw);
+          if (reply) {
+            const { attachments, ...context } = reply;
+            serialized.replyTo = context;
+            const quoted = attachments?.slice(0, MAX_ATTACHMENTS - direct.length) ?? [];
+            if (quoted.length) {
+              direct.push(...quoted);
+              entries.push(...quoted.map(attachmentMetadata));
+              serialized.attachments = entries;
+            }
+          }
+          await hydrateAttachments(direct, entries);
         });
       }
-    }
+
+      // Last-resort visibility for unhandled content. If, after every extractor
+      // above, the message STILL has no text AND no usable attachments, but the
+      // raw payload carries something we don't render (interactive components, an
+      // unknown embed type, …), surface a stub so the agent perceives the gap and
+      // can escalate via report_unfulfillable. Gated on genuinely-empty so a
+      // normal attachment-only post (already represented via content.attachments)
+      // is never stubbed. Best-effort: a describer throw must not drop the message.
+      const hasText = typeof serialized.text === 'string' && serialized.text.trim().length > 0;
+      const hasAttachments = Array.isArray(serialized.attachments) && serialized.attachments.length > 0;
+      const describeUnsupportedContent = config.describeUnsupportedContent;
+      const shouldDescribeUnsupported =
+        describeUnsupportedContent &&
+        message.raw &&
+        !hasText &&
+        (!hasAttachments || hasForwardedMessageSnapshot(message.raw));
+      if (shouldDescribeUnsupported) {
+        try {
+          const stub = describeUnsupportedContent(message.raw as Record<string, unknown>);
+          if (stub) {
+            serialized.text = stub;
+            log.info('Surfaced unsupported content as a stub for agent visibility', {
+              messageId: message.id,
+            });
+          }
+        } catch {
+          log.warn('describeUnsupportedContent failed; message kept as-is', {
+            messageId: message.id,
+          });
+        }
+      }
+    });
 
     // Drop raw to save DB space (can be very large)
     serialized.raw = undefined;
@@ -1770,7 +1826,19 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
       // through — means one policy covers onSubscribedMessage, onNewMention,
       // onDirectMessage and onNewMessage alike.
       const inboundPolicy = bridgeInboundPolicies.get(adapter.name);
-      setupConfig = inboundPolicy ? await inboundPolicy(hostConfig, instanceKey) : hostConfig;
+      const destination: ChannelSetup = {
+        ...hostConfig,
+        async onInbound(platformId, threadId, inbound) {
+          const content = inbound.content;
+          if (content && typeof content === 'object') {
+            const hydrate = pendingHydration.get(content);
+            pendingHydration.delete(content);
+            await hydrate?.();
+          }
+          return hostConfig.onInbound(platformId, threadId, inbound);
+        },
+      };
+      setupConfig = inboundPolicy ? await inboundPolicy(destination, instanceKey) : destination;
 
       // State namespace: ONLY for a named non-default instance. A skill
       // that explicitly names the primary instance after the platform
@@ -2028,13 +2096,16 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
           },
         });
 
-        const webhookUrl = await startLocalWebhookServer(
+        const { signal } = gatewayAbort;
+        localWebhook = startLocalWebhookServer(
+          signal,
           gatewayAdapter,
           config.botToken,
           resolveClick,
           pollVoteDebouncer ?? undefined,
           (type) => reconnects.onEvent(type),
         );
+        const { url: webhookUrl } = await localWebhook;
 
         // Exponential backoff capped at 1h. Without this, an unrecoverable
         // failure (e.g., TokenInvalid) restarts ~10×/sec and Discord's
@@ -2042,7 +2113,7 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
         // longer than 5 minutes counts as healthy and resets the counter.
         let consecutiveFailures = 0;
         const startGateway = () => {
-          if (gatewayAbort?.signal.aborted) return;
+          if (signal.aborted) return;
           const startedAt = Date.now();
           // Capture the long-running listener promise via waitUntil
           let listenerPromise: Promise<unknown> | undefined;
@@ -2053,14 +2124,14 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
               },
             },
             24 * 60 * 60 * 1000,
-            gatewayAbort!.signal,
+            signal,
             webhookUrl,
           ).then(() => {
             // startGatewayListener resolves immediately with a Response;
             // the actual work is in the listenerPromise passed to waitUntil
             if (!listenerPromise) return;
             const reschedule = (err?: unknown) => {
-              if (gatewayAbort?.signal.aborted) return;
+              if (signal.aborted) return;
               reconnects.onListenerEnded();
               const ranForMs = Date.now() - startedAt;
               if (ranForMs > 5 * 60 * 1000) consecutiveFailures = 0;
@@ -2080,7 +2151,7 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
                   delayMs,
                 });
               }
-              setTimeout(startGateway, delayMs);
+              gatewayRetry = setTimeout(startGateway, delayMs);
             };
             void listenerPromise.then(() => reschedule()).catch(reschedule);
           });
@@ -2365,7 +2436,16 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
 
     async teardown() {
       gatewayAbort?.abort();
+      clearTimeout(gatewayRetry);
       pollVoteDebouncer?.clear();
+      if (localWebhook) {
+        const { server } = await localWebhook;
+        await new Promise<void>((resolve) => {
+          server.close(() => resolve());
+          server.closeAllConnections();
+        });
+        localWebhook = undefined;
+      }
       await chat.shutdown();
       log.info('Chat SDK bridge shut down', { adapter: adapter.name });
     },
@@ -2742,14 +2822,16 @@ export function createPollVoteDebouncer(
  * here: it sends the bot token in x-discord-gateway-token on every forward.
  */
 function startLocalWebhookServer(
+  signal: AbortSignal,
   adapter: GatewayAdapter,
   botToken: string | undefined,
   resolveClick: ResolveClick,
   pollVotes?: PollVoteDebouncer,
   onGatewayEvent?: (type: string) => void,
-): Promise<string> {
-  return new Promise((resolve) => {
+): Promise<{ url: string; server: http.Server }> {
+  return new Promise((resolve, reject) => {
     const server = http.createServer((req, res) => {
+      if (signal.aborted) return res.writeHead(503).end();
       if (!gatewayTokenMatches(req.headers['x-discord-gateway-token'], botToken)) {
         res.writeHead(401, { 'Content-Type': 'application/json' });
         res.end('{"error":"unauthorized"}');
@@ -2758,6 +2840,7 @@ function startLocalWebhookServer(
       const chunks: Buffer[] = [];
       req.on('data', (chunk: Buffer) => chunks.push(chunk));
       req.on('end', () => {
+        if (signal.aborted) return res.writeHead(503).end();
         const body = Buffer.concat(chunks).toString();
         handleForwardedEvent(body, adapter, botToken, resolveClick, pollVotes, onGatewayEvent)
           .then(() => {
@@ -2772,11 +2855,12 @@ function startLocalWebhookServer(
       });
     });
 
+    server.once('error', reject);
     server.listen(0, '127.0.0.1', () => {
       const addr = server.address() as { port: number };
       const url = `http://127.0.0.1:${addr.port}/webhook`;
       log.info('Local webhook server started', { port: addr.port });
-      resolve(url);
+      resolve({ url, server });
     });
   });
 }

@@ -144,6 +144,57 @@ describe('registerBridgeInboundPolicy', () => {
     await bridge.teardown();
   });
 
+  it('hydrates only accepted messages, sharing the cap across direct and quoted media', async () => {
+    const { adapter, chat } = makeStubAdapter('slack');
+    const { hostConfig, calls } = makeHostConfig();
+    const fetchData = vi.fn(async () => Buffer.from('ok'));
+    const media = { type: 'file' as const, fetchData };
+    const extractReplyContext = vi.fn(() => ({ sender: 'parent', text: 'quote', attachments: [media, media] }));
+    const bridge = createChatSdkBridge({ adapter, supportsThreads: true, extractReplyContext });
+    await bridge.setup(hostConfig);
+    const send = (text: string) =>
+      chat().processMessage(adapter, 'slack:C1:T1', {
+        ...makeMessage(text),
+        raw: {},
+        attachments: Array(9).fill(media),
+      });
+    try {
+      await send('BLOCK');
+      expect(extractReplyContext).not.toHaveBeenCalled();
+      expect(fetchData).not.toHaveBeenCalled();
+      await send('caption');
+      expect(fetchData).toHaveBeenCalledTimes(10);
+      expect(calls).toHaveLength(1);
+      expect(calls[0].message.content).toMatchObject({
+        text: 'caption',
+        replyTo: { text: 'quote' },
+        policyTag: 'wrapped:slack',
+      });
+      expect((calls[0].message.content as { attachments: unknown[] }).attachments).toHaveLength(10);
+    } finally {
+      await bridge.teardown();
+    }
+  });
+
+  it('keeps the caption when every direct attachment is over budget', async () => {
+    const { adapter, chat } = makeStubAdapter('slack');
+    const { hostConfig, calls } = makeHostConfig();
+    const bridge = createChatSdkBridge({ adapter, supportsThreads: true });
+    await bridge.setup(hostConfig);
+    const fetchData = vi.fn();
+    try {
+      await chat().processMessage(adapter, 'slack:C1:T1', {
+        ...makeMessage('kept'),
+        attachments: Array(20).fill({ type: 'file', size: 50 * 1024 * 1024, fetchData }),
+      });
+      expect(fetchData).not.toHaveBeenCalled();
+      expect(calls[0].message.content).toMatchObject({ text: 'kept' });
+      expect((calls[0].message.content as { attachments: unknown[] }).attachments).toHaveLength(10);
+    } finally {
+      await bridge.teardown();
+    }
+  });
+
   it('leaves unregistered channel types untouched (no wrap, no tag, no drop)', async () => {
     const { adapter, chat } = makeStubAdapter('discord');
     const { hostConfig, calls } = makeHostConfig();

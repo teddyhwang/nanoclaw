@@ -3249,6 +3249,13 @@ describe('createChatSdkBridge — local Gateway webhook', () => {
     }
   });
 
+  it('closes the owned listener and refuses new events after teardown', async () => {
+    const { bridge, post, handleWebhook } = await startGateway(BOT_TOKEN);
+    await bridge.teardown();
+    await expect(post(message, { 'x-discord-gateway-token': BOT_TOKEN })).rejects.toThrow();
+    expect(handleWebhook).not.toHaveBeenCalled();
+  });
+
   it('answers 401 without waiting for the request body', async () => {
     const { bridge, webhookUrl } = await startGateway(BOT_TOKEN);
     try {
