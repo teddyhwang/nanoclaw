@@ -519,6 +519,11 @@ async function spawnContainer(session: Session): Promise<void> {
   await writeSessionRouting(agentGroup.id, session.id);
   const mailboxKey = { agentGroupId: agentGroup.id, sessionId: session.id };
   const mailbox = getAgentMailbox();
+  // Embedded hosts with principal-scoped reads must retire legacy shared
+  // snapshots before any new runner can mount an existing mailbox.
+  if (process.env.NANOCLAW_TASK_SNAPSHOT === 'disabled') {
+    await mailbox.session(mailboxKey, (m) => m.replaceTaskSeriesSnapshot([]));
+  }
   writeSessionContext(agentGroup.id, session.id, await mailbox.runnerContext(mailboxKey));
 
   // Materialize container.json from DB — writes fresh file and returns

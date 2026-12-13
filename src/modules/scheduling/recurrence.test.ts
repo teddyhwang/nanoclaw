@@ -270,6 +270,24 @@ describe('handleRecurrence', () => {
 });
 
 describe('S405 task-series projection', () => {
+  it('clears legacy snapshots on opt-out without cancelling series or suppressing due occurrences', async () => {
+    seedSeries('future', '0 9 * * *', '2999-01-01T00:00:00.000Z');
+    const inbound = openInboundDb(IN_DB);
+    try {
+      const mailbox = wrapSqliteInbound(inbound);
+      await _maintainSchedulingForTesting(mailbox, session(), openSchedule);
+      expect(inbound.prepare('SELECT series_id FROM task_series').all()).toHaveLength(1);
+      vi.stubEnv('NANOCLAW_TASK_SNAPSHOT', 'disabled');
+      seedSeries('due', null, '2020-01-01T00:00:00.000Z');
+      await _maintainSchedulingForTesting(mailbox, session(), openSchedule);
+      expect(inbound.prepare('SELECT series_id FROM task_series').all()).toEqual([]);
+      expect(seriesRow('future').status).toBe('pending');
+      expect(inboundTaskRows().map((row) => row.series_id)).toEqual(['due']);
+    } finally {
+      vi.unstubAllEnvs();
+      inbound.close();
+    }
+  });
   it('replaces the container-visible snapshot without exposing schedule.db', () => {
     seedSeries('task-live', '0 9 * * *', '2999-01-01T00:00:00.000Z');
     const schedule = openSchedule();

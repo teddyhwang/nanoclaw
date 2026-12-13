@@ -176,6 +176,11 @@ async function maintainScheduling(
   }
 
   try {
+    // Recurrence above is independent of optional group-wide inspection.
+    if (process.env.NANOCLAW_TASK_SNAPSHOT === 'disabled') {
+      mailbox.replaceTaskSeriesSnapshot([]);
+      return;
+    }
     const { listLiveSeries, openScheduleDb } = await import('./modules/scheduling/schedule-store.js');
     const schedule = (openSchedule ?? openScheduleDb)(session.agent_group_id);
     try {
