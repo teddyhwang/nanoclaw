@@ -27,6 +27,7 @@ import {
   normalizeOptions,
   type RawOption,
 } from '../../channels/ask-question.js';
+import { getDb } from '../../db/connection.js';
 import { getMessagingGroup } from '../../db/messaging-groups.js';
 import { createPendingApproval, deletePendingApproval, getSession } from '../../db/sessions.js';
 import { getDeliveryAdapter } from '../../delivery.js';
@@ -36,7 +37,8 @@ import { log } from '../../log.js';
 import { logId } from '../../log-id.js';
 import { writeSessionMessage } from '../../session-manager.js';
 import type { MessagingGroup, PendingApproval, Session } from '../../types.js';
-import { getAdminsOfAgentGroup, getGlobalAdmins, getOwners } from '../permissions/db/user-roles.js';
+import { getMessagePolicy } from '../agent-to-agent/db/agent-message-policies.js';
+import { getAdminsOfAgentGroup, getGlobalAdmins, getOwners, hasAdminPrivilege } from '../permissions/db/user-roles.js';
 import { ensureUserDm } from '../permissions/user-dm.js';
 
 /**
@@ -294,7 +296,7 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<voi
 
   const approvalId = `appr-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const normalizedOptions = normalizeOptions(APPROVAL_OPTIONS);
-  await createPendingApproval({
+  const row = {
     approval_id: approvalId,
     session_id: session.id,
     request_id: approvalId,
@@ -314,7 +316,28 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<voi
     // The DM'd approver is the identity this card was routed to; recording it
     // makes resolution exact — only that user may decide the row.
     approver_user_id: approverUserId ?? target.userId ?? null,
-  });
+  };
+  // DM resolution can yield while authority changes. Serialize the final
+  // check and insert with invalidation, never the delivery itself.
+  if (action === 'create_agent' || action === 'a2a_message_gate') {
+    const recorded = await getDb().transaction(async () => {
+      if (action === 'create_agent') {
+        if (!(await hasAdminPrivilege(target.userId, session.agent_group_id))) return false;
+      } else {
+        if (payload.sourceAgentGroupId !== session.agent_group_id || typeof payload.platform_id !== 'string')
+          return false;
+        const policy = await getMessagePolicy(session.agent_group_id, payload.platform_id);
+        if (!policy || policy.approver !== target.userId || policy.created_at !== payload.policyVersion) return false;
+      }
+      return createPendingApproval(row);
+    });
+    if (!recorded) {
+      await notifyAgent(session, `${action} failed: approval authority changed. Request a new approval.`);
+      return;
+    }
+  } else {
+    await createPendingApproval(row);
+  }
 
   const adapter = getDeliveryAdapter();
   if (!adapter) {

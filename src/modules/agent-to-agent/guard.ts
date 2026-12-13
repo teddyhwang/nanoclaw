@@ -70,8 +70,13 @@ export const agentsCreate = defineGuardedAction({
     if (input.actor.kind !== 'agent') return DENY('create_agent is a container-originated action.');
     const cliScope = (await getContainerConfig(input.actor.agentGroupId))?.cli_scope ?? 'group';
     if (input.grant) {
-      const approver = await currentApprover(input.grant, input.actor.sessionId);
-      if (!approver || !(await hasAdminPrivilege(approver, input.actor.agentGroupId)))
+      // Read the grant last so invalidation during role lookup is visible.
+      const approver = input.grant.approver_user_id;
+      if (
+        !approver ||
+        !(await hasAdminPrivilege(approver, input.actor.agentGroupId)) ||
+        (await currentApprover(input.grant, input.actor.sessionId)) !== approver
+      )
         return DENY('Agent creation needs a current administrator approval');
       // Even a scope upgrade cannot make a mismatched replay valid.
       return HOLD('Check the approved creation request', approver);

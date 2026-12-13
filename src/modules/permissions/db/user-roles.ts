@@ -1,5 +1,6 @@
 import type { UserRole, UserRoleKind } from '../../../types.js';
 import { getDb } from '../../../db/connection.js';
+import { expireUnauthorizedCreates } from '../../agent-to-agent/approval-invalidation.js';
 
 /**
  * Grant a role. Owner rows must have agent_group_id = null (enforced here,
@@ -9,24 +10,32 @@ export async function grantRole(row: UserRole): Promise<void> {
   if (row.role === 'owner' && row.agent_group_id !== null) {
     throw new Error('owner role must be global (agent_group_id = null)');
   }
-  await getDb().run(
-    `INSERT INTO user_roles (user_id, role, agent_group_id, granted_by, granted_at)
+  const db = getDb();
+  await db.transaction(async () => {
+    // A new grant must not revive a card issued before authority was granted.
+    await expireUnauthorizedCreates(row.user_id, row.agent_group_id);
+    await db.run(
+      `INSERT INTO user_roles (user_id, role, agent_group_id, granted_by, granted_at)
      VALUES (@user_id, @role, @agent_group_id, @granted_by, @granted_at)`,
-    row,
-  );
+      row,
+    );
+  });
 }
 
 export async function revokeRole(userId: string, role: UserRoleKind, agentGroupId: string | null): Promise<void> {
-  if (agentGroupId === null) {
-    await getDb().run('DELETE FROM user_roles WHERE user_id = ? AND role = ? AND agent_group_id IS NULL', userId, role);
-  } else {
-    await getDb().run(
-      'DELETE FROM user_roles WHERE user_id = ? AND role = ? AND agent_group_id = ?',
-      userId,
-      role,
-      agentGroupId,
-    );
-  }
+  const db = getDb();
+  await db.transaction(async () => {
+    const result =
+      agentGroupId === null
+        ? await db.run('DELETE FROM user_roles WHERE user_id = ? AND role = ? AND agent_group_id IS NULL', userId, role)
+        : await db.run(
+            'DELETE FROM user_roles WHERE user_id = ? AND role = ? AND agent_group_id = ?',
+            userId,
+            role,
+            agentGroupId,
+          );
+    if (result.changes) await expireUnauthorizedCreates(userId, agentGroupId);
+  });
 }
 
 export async function getUserRoles(userId: string): Promise<UserRole[]> {

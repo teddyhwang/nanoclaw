@@ -60,6 +60,7 @@ function makeSession(id: string, agentGroupId: string): Session {
   return {
     id,
     agent_group_id: agentGroupId,
+    session_mode: 'agent-shared',
     messaging_group_id: null,
     thread_id: null,
     agent_provider: null,
@@ -316,6 +317,20 @@ describe('agent message policies', () => {
     },
   );
 
+  it('expires a claimed card even when a removed policy returns with the identical version', async () => {
+    const stamp = now();
+    await setMessagePolicy(A, B, 'telegram:dana', stamp);
+    const payload = { id: 'held', platform_id: B, content: JSON.stringify({ text: 'test' }), in_reply_to: null };
+    const approval = await seedA2aHold('held', payload);
+    await removeMessagePolicy(A, B);
+    expect((await getPendingApproval('held'))?.status).toBe('expired');
+    await setMessagePolicy(A, B, 'telegram:dana', stamp);
+    const notify = vi.fn();
+    await applyA2aMessageGate({ session: SA, userId: 'telegram:dana', notify, payload, approval });
+    expect(notify).toHaveBeenCalledOnce();
+    expect(readInbound(B, SB.id)).toHaveLength(0);
+  });
+
   it.each([true, false])('binds the exact held bytes to the card (changed=%s)', async (changed) => {
     await setMessagePolicy(A, B, 'telegram:dana', now());
     const dir = sessionDir(A, SA.id) + '/outbox/held';
@@ -349,7 +364,11 @@ describe('agent message policies', () => {
   it('deleteAllDestinationsTouching drops policies on both sides', async () => {
     await setMessagePolicy(A, B, 'telegram:dana', now());
     await setMessagePolicy(B, A, 'telegram:dana', now());
+    await seedA2aHold('forward', { platform_id: B });
+    await seedA2aHold('reverse', { sourceAgentGroupId: B, platform_id: A });
     await deleteAllDestinationsTouching(A);
+    expect((await getPendingApproval('forward'))?.status).toBe('expired');
+    expect((await getPendingApproval('reverse'))?.status).toBe('expired');
     expect(await getMessagePolicy(A, B)).toBeUndefined();
     expect(await getMessagePolicy(B, A)).toBeUndefined();
   });

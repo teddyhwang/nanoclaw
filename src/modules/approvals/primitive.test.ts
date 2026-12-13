@@ -26,7 +26,8 @@ import { writeSessionMessage } from '../../session-manager.js';
 import type { Session } from '../../types.js';
 import { upsertUser } from '../permissions/db/users.js';
 import { upsertUserDm } from '../permissions/db/user-dms.js';
-import { grantRole } from '../permissions/db/user-roles.js';
+import { grantRole, revokeRole } from '../permissions/db/user-roles.js';
+import { setMessagePolicy } from '../agent-to-agent/db/agent-message-policies.js';
 import { requestApproval } from './primitive.js';
 
 vi.mock('../../container-runner.js', () => ({
@@ -112,6 +113,33 @@ function lastNotifyText(): string | undefined {
   if (!call) return undefined;
   return (JSON.parse(call[2].content) as { text: string }).text;
 }
+
+describe('approval authority at issuance', () => {
+  it.each(['create_agent', 'a2a_message_gate'])('does not issue a stale %s card', async (action) => {
+    const deliver = vi.fn();
+    setDeliveryAdapter({ deliver });
+    const approverUserId = 'slack:admin-1';
+    const payload = { sourceAgentGroupId: session.agent_group_id, platform_id: 'ag-2', policyVersion: now() };
+    if (action === 'create_agent') await revokeRole(approverUserId, 'owner', null);
+    else {
+      await createAgentGroup({ id: 'ag-2', name: 'Other', folder: 'other', agent_provider: null, created_at: now() });
+      await setMessagePolicy(session.agent_group_id, 'ag-2', approverUserId, payload.policyVersion);
+      await setMessagePolicy(session.agent_group_id, 'ag-2', approverUserId, payload.policyVersion);
+    }
+    await requestApproval({
+      session,
+      agentName: 'Agent',
+      action,
+      payload,
+      approverUserId,
+      title: 'Test',
+      question: 'Approve?',
+    });
+    expect(deliver).not.toHaveBeenCalled();
+    expect(await getPendingApprovalsByAction(action)).toHaveLength(0);
+    expect(lastNotifyText()).toMatch(/authority changed/);
+  });
+});
 
 describe('requestApproval delivery failure', () => {
   it('removes the pending approval row and notifies the agent when delivery throws', async () => {
