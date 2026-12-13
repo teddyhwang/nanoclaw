@@ -77,6 +77,17 @@ describe('applyInstallPackages', () => {
     expect(killContainer).toHaveBeenCalledOnce();
   });
 
+  it('does not announce or activate a build superseded while running', async () => {
+    vi.mocked(buildAgentGroupImage).mockImplementationOnce(async () => {
+      await updateContainerConfigJson('ag-1', 'packages_apt', ['manual']);
+    });
+    await applyInstallPackages({ apt: ['new'] }, session);
+    expect((await getContainerConfig('ag-1'))!.packages_apt).toBe('["manual"]');
+    expect(notifyAgent).toHaveBeenCalledWith(session, expect.stringContaining('changed'));
+    expect(writeSessionMessage).not.toHaveBeenCalled();
+    expect(killContainer).not.toHaveBeenCalled();
+  });
+
   it('leaves both lists unchanged if only the final combined set exceeds the limit', async () => {
     await updateContainerConfigJson(
       'ag-1',
@@ -109,6 +120,15 @@ describe('applyAddMcpServer', () => {
     await applyAddMcpServer({ name: 'docs', command: 'new' }, session);
     expect(JSON.parse((await getContainerConfig('ag-1'))!.mcp_servers)).toEqual(manual);
     expect(notifyAgent).toHaveBeenCalledWith(session, expect.stringContaining('changed'));
+    expectNoActivation();
+  });
+
+  it('does not treat an add approval as permission to replace a manual server', async () => {
+    const manual = { docs: { command: 'manual' } };
+    await updateContainerConfigJson('ag-1', 'mcp_servers', manual);
+    await applyAddMcpServer({ name: 'docs', command: 'new' }, session);
+    expect(JSON.parse((await getContainerConfig('ag-1'))!.mcp_servers)).toEqual(manual);
+    expect(notifyAgent).toHaveBeenCalledWith(session, expect.stringContaining('already exists'));
     expectNoActivation();
   });
 

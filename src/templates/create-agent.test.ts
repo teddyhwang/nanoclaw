@@ -32,12 +32,12 @@ vi.mock('../modules/self-mod/request.js', () => ({
 
 import { closeDb, getAllAgentGroups, initTestDb, runMigrations } from '../db/index.js';
 import { createAgentGroup } from '../db/agent-groups.js';
-import { getContainerConfig } from '../db/container-configs.js';
+import { getContainerConfig, updateContainerConfigJson } from '../db/container-configs.js';
 import { PERSONA_PREPEND_FILE } from '../group-persona.js';
 import { openScheduleDb } from '../modules/scheduling/schedule-store.js';
 import { NANOCLAW_EXTENSION_NS } from './extension.js';
 import { MCP_SCHEMA_URL, PLUGIN_SCHEMA_URL } from './manifest.js';
-import { createAgentFromTemplate } from './create-agent.js';
+import { createAgentFromTemplate, stampPluginServers } from './create-agent.js';
 
 const TPL = path.join(TEMPLATES_DIR, 'sales', 'sdr');
 
@@ -137,6 +137,25 @@ describe('createAgentFromTemplate', () => {
     // Declared cwd wins; an omitted one defaults to the plugin root (spec §7.2.1).
     expect(servers.hubspot.cwd).toBe('${PLUGIN_DATA}/state');
     expect(servers.search.cwd).toBe('${PLUGIN_ROOT}');
+  });
+
+  it('replaces only the planned plugin slice and rejects a stale stamp', async () => {
+    const { group } = await createAgentFromTemplate('sales/sdr');
+    const original = (await getContainerConfig(group.id))!;
+    const retained = { manual: { command: 'keep' }, foreign: { command: 'other', plugin: 'other' } };
+    await updateContainerConfigJson(group.id, 'mcp_servers', { ...JSON.parse(original.mcp_servers), ...retained });
+    const prior = (await getContainerConfig(group.id))!;
+    await expect(stampPluginServers(original, 'sdr', {})).rejects.toThrow(/changed/);
+    expect(await getContainerConfig(group.id)).toEqual(prior);
+    await stampPluginServers(prior, 'sdr', {
+      manual: { command: 'collision' },
+      foreign: { command: 'collision' },
+      search: { command: 'new' },
+    });
+    expect(JSON.parse((await getContainerConfig(group.id))!.mcp_servers)).toEqual({
+      ...retained,
+      search: { command: 'new', plugin: 'sdr', pluginRoot: '/workspace/agent/plugins/sdr', cwd: '${PLUGIN_ROOT}' },
+    });
   });
 
   it('refuses a template whose task names collide on the truncated id slug', async () => {

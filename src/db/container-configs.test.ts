@@ -18,6 +18,7 @@ import { createAgentGroup } from './agent-groups.js';
 import {
   compareAndSwapSelfModConfig,
   createContainerConfig,
+  createContainerConfigIfAbsent,
   ensureContainerConfig,
   getContainerConfig,
   updateContainerConfigJson,
@@ -64,6 +65,7 @@ describe('package policy on config writes', () => {
       expect.any(String),
       'ag',
       row.packages_apt,
+      row.packages_npm,
     );
     run.mockResolvedValueOnce({ changes: 0 });
     await expect(updateContainerConfigJson('ag', 'packages_apt', [])).rejects.toThrow(/retry/);
@@ -95,6 +97,36 @@ describe('self-mod configuration compare-and-swap', () => {
       expect(await getContainerConfig('ag')).toEqual({ ...prior, [column]: manual });
     },
   );
+
+  it.each(['skills', 'additional_mounts', 'mcp_servers', 'packages_apt', 'packages_npm'] as const)(
+    'rejects a stale %s edit but allows complete setup replacements',
+    async (column) => {
+      const prior = (await getContainerConfig('ag'))!;
+      const manual = column === 'mcp_servers' ? { docs: { command: 'manual' } } : ['manual'];
+      await updateContainerConfigJson('ag', column, manual, prior);
+      const replacement = column === 'mcp_servers' ? {} : [];
+      await expect(updateContainerConfigJson('ag', column, replacement, prior)).rejects.toThrow(/changed/);
+      expect((await getContainerConfig('ag'))![column]).toBe(JSON.stringify(manual));
+      await updateContainerConfigJson('ag', column, replacement);
+      expect((await getContainerConfig('ag'))![column]).toBe(JSON.stringify(replacement));
+    },
+  );
+
+  it('checks the original sibling list and group identity', async () => {
+    const prior = (await getContainerConfig('ag'))!;
+    await updateContainerConfigJson('ag', 'packages_apt', ['manual']);
+    await expect(updateContainerConfigJson('ag', 'packages_npm', ['new'], prior)).rejects.toThrow(/changed/);
+    await expect(updateContainerConfigJson('other', 'skills', [], prior)).rejects.toThrow(/mismatch/);
+  });
+
+  it('lets concurrent initialization win over backfill without weakening strict insert', async () => {
+    const prior = (await getContainerConfig('ag'))!;
+    expect(await createContainerConfigIfAbsent({ ...prior, model: 'legacy' })).toBe(false);
+    expect(await getContainerConfig('ag')).toEqual(prior);
+    await expect(createContainerConfig(prior)).rejects.toThrow();
+    await makeGroup('fresh');
+    expect(await createContainerConfigIfAbsent({ ...prior, agent_group_id: 'fresh' })).toBe(true);
+  });
 
   it('compares the raw stored JSON and leaves unrelated settings untouched', async () => {
     await connection

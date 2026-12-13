@@ -2,11 +2,12 @@ import { randomUUID } from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
-import { CONTAINER_PLUGINS_DIR } from '../container-config.js';
+import { CONTAINER_PLUGINS_DIR, mcpServerPluginOwner } from '../container-config.js';
 import { DATA_DIR, TIMEZONE } from '../config.js';
 import { createAgentGroup, getAgentGroupByFolder } from '../db/agent-groups.js';
 import {
   ensureContainerConfig,
+  getContainerConfig,
   updateContainerConfigJson,
   updateContainerConfigScalars,
 } from '../db/container-configs.js';
@@ -18,7 +19,7 @@ import { stageGroupPersona } from '../group-persona.js';
 import { log } from '../log.js';
 import { normalizeName } from '../modules/agent-to-agent/db/agent-destinations.js';
 import { createScheduledTask } from '../modules/scheduling/create.js';
-import type { AgentGroup } from '../types.js';
+import type { AgentGroup, ContainerConfigRow } from '../types.js';
 import { resolveLocalTemplate } from './local-dir.js';
 import { pluginDataCwdSubpaths } from './mcp.js';
 import { prepareTemplateTasks } from './tasks.js';
@@ -66,6 +67,22 @@ export function markPluginServers(
         : { cwd: '${PLUGIN_ROOT}', ...server, plugin: pluginName, pluginRoot },
     ]),
   );
+}
+
+/** Replace only this plugin's slice, using the same snapshot as the stamp plan.
+ * A manual or foreign server wins a name collision, including on first stamp. */
+export async function stampPluginServers(
+  prior: ContainerConfigRow,
+  pluginName: string,
+  servers: Record<string, McpServerConfig>,
+): Promise<void> {
+  const existing = JSON.parse(prior.mcp_servers) as Record<string, McpServerConfig>;
+  if (!existing || typeof existing !== 'object' || Array.isArray(existing)) {
+    throw new Error('Invalid stored MCP configuration');
+  }
+  const retained = Object.entries(existing).filter(([, server]) => mcpServerPluginOwner(server) !== pluginName);
+  const next = { ...markPluginServers(servers, pluginName), ...Object.fromEntries(retained) };
+  await updateContainerConfigJson(prior.agent_group_id, 'mcp_servers', next, prior);
 }
 
 /**
@@ -163,7 +180,9 @@ export async function createAgentFromTemplate(ref: string, opts?: CreateAgentOpt
     fs.mkdirSync(path.join(groupDir, 'plugin-data', tpl.name, sub), { recursive: true });
   }
 
-  await updateContainerConfigJson(id, 'mcp_servers', markPluginServers(tpl.mcpServers, tpl.name));
+  const config = await getContainerConfig(id);
+  if (!config) throw new Error(`No container config for group: ${id}`);
+  await stampPluginServers(config, tpl.name, tpl.mcpServers);
 
   // Per-group skills overlay — keyed by group id, never shared. Copied through
   // the hardened copier like everything else that leaves the plugin.

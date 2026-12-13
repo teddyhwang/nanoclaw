@@ -67,6 +67,17 @@ export async function applyInstallPackages(payload: Record<string, unknown>, ses
   log.info('Package install approved', { agentGroupId: session.agent_group_id });
   try {
     await buildAgentGroupImage(session.agent_group_id);
+    // A successful build does not mean the approved configuration is still current.
+    const current = await getContainerConfig(agentGroup.id);
+    if (
+      !current ||
+      current.packages_apt !== JSON.stringify(stored.apt) ||
+      current.packages_npm !== JSON.stringify(stored.npm) ||
+      current.mcp_servers !== configRow.mcp_servers
+    ) {
+      await notifyAgent(session, 'Container config changed during rebuild. Not restarting; review and request again.');
+      return;
+    }
     await writeSessionMessage(session.agent_group_id, session.id, {
       id: `appr-note-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       kind: 'chat',
@@ -146,6 +157,14 @@ export async function applyAddMcpServer(payload: Record<string, unknown>, sessio
       session,
       `add_mcp_server approved but server "${name}" is owned by plugin "${owner}" — ` +
         'plugin servers can only be changed by updating the plugin and re-stamping.',
+    );
+    return;
+  }
+  // An add approval has no reviewed before-image authorizing replacement.
+  if (Object.hasOwn(servers, name)) {
+    await notifyAgent(
+      session,
+      `add_mcp_server not applied: server "${name}" already exists. Review and request again.`,
     );
     return;
   }

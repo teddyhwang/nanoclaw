@@ -15,7 +15,7 @@ import path from 'path';
 
 import type { McpServerConfig, AdditionalMountConfig } from './container-config.js';
 import { getAllAgentGroups } from './db/agent-groups.js';
-import { getContainerConfig, createContainerConfig } from './db/container-configs.js';
+import { getContainerConfig, createContainerConfigIfAbsent } from './db/container-configs.js';
 import { resolveGroupDir } from './engine/paths.js';
 import { log } from './log.js';
 import type { ContainerConfigRow } from './types.js';
@@ -90,8 +90,7 @@ export async function backfillContainerConfigs(): Promise<void> {
       updated_at: new Date().toISOString(),
     };
 
-    await createContainerConfig(row);
-    backfilled++;
+    if (await createContainerConfigIfAbsent(row)) backfilled++;
   }
 
   if (backfilled > 0) {

@@ -45,8 +45,17 @@ export async function getSensitiveGateMode(agentGroupId: string): Promise<Sensit
 
 /** Insert a new config row. Caller must supply all JSON fields (use defaults for empty). */
 export async function createContainerConfig(config: ContainerConfigRow): Promise<void> {
+  await insertContainerConfig(config, false);
+}
+
+/** A group can be initialized while startup backfill is reading its legacy file. */
+export function createContainerConfigIfAbsent(config: ContainerConfigRow): Promise<boolean> {
+  return insertContainerConfig(config, true);
+}
+
+async function insertContainerConfig(config: ContainerConfigRow, ifAbsent: boolean): Promise<boolean> {
   parseStoredPackages(config);
-  await getDb().run(
+  const result = await getDb().run(
     `INSERT INTO container_configs (
         agent_group_id, provider, model, effort, image_tag, assistant_name,
         max_messages_per_prompt, skills, mcp_servers, packages_apt, packages_npm,
@@ -57,9 +66,10 @@ export async function createContainerConfig(config: ContainerConfigRow): Promise
         @max_messages_per_prompt, @skills, @mcp_servers, @packages_apt, @packages_npm,
         @additional_mounts, @cli_scope, @suppress_embeds, @assistant_prefix_separator,
         @timezone, @speed, @updated_at
-      )`,
+      )${ifAbsent ? ' ON CONFLICT (agent_group_id) DO NOTHING' : ''}`,
     config,
   );
+  return result.changes === 1;
 }
 
 /**
@@ -153,37 +163,42 @@ export async function compareAndSwapSelfModConfig(
   return result.changes === 1;
 }
 
-/** Overwrite a JSON column wholesale. Used for skills, mcp_servers, packages_*, additional_mounts. */
+/** Pass the original row for every read/modify/write. Omit it only for intentional
+ * complete replacement (setup/import). A conflict requires a fresh decision. */
 export async function updateContainerConfigJson(
   agentGroupId: string,
   column: 'skills' | 'mcp_servers' | 'packages_apt' | 'packages_npm' | 'additional_mounts',
   value: unknown,
+  prior?: ContainerConfigRow,
 ): Promise<void> {
   if (!JSON_COLUMNS.has(column)) throw new Error(`Invalid JSON column: ${column}`);
+  if (prior && prior.agent_group_id !== agentGroupId) throw new Error('Container config group mismatch');
   if (column === 'packages_apt' || column === 'packages_npm') {
     const encoded = JSON.stringify(validatePackageList(column, value));
-    const row = await getContainerConfig(agentGroupId);
+    const row = prior ?? (await getContainerConfig(agentGroupId));
     if (!row) throw new Error('Container config not found');
     parseStoredPackages({ ...row, [column]: encoded });
-    // A concurrent edit to the other list could invalidate the combined limit.
-    const other = column === 'packages_apt' ? 'packages_npm' : 'packages_apt';
+    // The combined limit depends on both lists, even for a one-list change.
     const result = await getDb().run(
-      `UPDATE container_configs SET ${column} = ?, updated_at = ? WHERE agent_group_id = ? AND ${other} = ?`,
+      `UPDATE container_configs SET ${column} = ?, updated_at = ?
+       WHERE agent_group_id = ? AND packages_apt = ? AND packages_npm = ?`,
       encoded,
       new Date().toISOString(),
       agentGroupId,
-      row[other],
+      row.packages_apt,
+      row.packages_npm,
     );
     if (!result.changes) throw new Error('Package configuration changed; retry the update');
     return;
   }
-  const now = new Date().toISOString();
-  await getDb().run(
-    `UPDATE container_configs SET ${column} = ?, updated_at = ? WHERE agent_group_id = ?`,
+  const result = await getDb().run(
+    `UPDATE container_configs SET ${column} = ?, updated_at = ? WHERE agent_group_id = ?${prior ? ` AND ${column} = ?` : ''}`,
     JSON.stringify(value),
-    now,
+    new Date().toISOString(),
     agentGroupId,
+    ...(prior ? [prior[column]] : []),
   );
+  if (!result.changes) throw new Error('Container configuration changed or missing; retry the update');
 }
 
 export async function deleteContainerConfig(agentGroupId: string): Promise<void> {
