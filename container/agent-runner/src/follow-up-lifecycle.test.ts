@@ -67,7 +67,7 @@ function chat(id: string, sender = 'Teddy', trigger = 1): void {
     (id,kind,timestamp,status,trigger,platform_id,channel_type,content)
     VALUES (?,'chat',datetime('now'),'pending',?,'room','discord',?)`,
     )
-    .run(id, trigger, JSON.stringify({ sender, text: id, isMention: trigger === 1 }));
+    .run(id, trigger, JSON.stringify({ sender, senderId: `discord:${sender}`, text: id, isMention: trigger === 1 }));
 }
 function reflection(): void {
   getInboundDb()
@@ -212,10 +212,7 @@ describe('deferred work must not preempt any unfinished input', () => {
     }
   });
 
-  it("carries other people's unaddressed room context with a same-sender follow-up", async () => {
-    // Boys Night 2026-10-23: Mack/Will/Josh posted bets as ambient rows, then
-    // Teddy mentioned the agent in his warm turn. Their context was deferred
-    // by sender, so the agent saw only Teddy's own bet.
+  it('claims room context but only pushes matching sender context with a personal follow-up', async () => {
     const primary = new ControlledProvider();
     const { done, query } = start(primary);
     try {
@@ -226,9 +223,10 @@ describe('deferred work must not preempt any unfinished input', () => {
       chat('teddy-937', 'Teddy', 0);
       chat('lock-these');
       await waitFor(() => primary.pushes.length === 1);
-      for (const id of ['mack-856', 'will-900', 'teddy-937', 'lock-these']) {
-        expect(primary.pushes[0]).toContain(id);
-      }
+      expect(primary.pushes[0]).toContain('lock-these');
+      expect(primary.pushes[0]).toContain('teddy-937');
+      expect(primary.pushes[0]).not.toContain('mack-856');
+      expect(primary.pushes[0]).not.toContain('will-900');
       result(primary, 'Locked');
       await waitFor(() => texts().includes('Locked'));
       await waitFor(() => getPendingMessages().length === 0);

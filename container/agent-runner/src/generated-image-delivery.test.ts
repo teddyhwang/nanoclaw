@@ -23,7 +23,9 @@ beforeEach(() => {
   initTestSessionDb();
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'native-image-'));
   process.env.NANOCLAW_OUTBOX_ROOT = path.join(tmp, 'outbox');
-  image = path.join(tmp, 'native.png');
+  process.env.NANOCLAW_WORKSPACE_ROOT = tmp;
+  fs.mkdirSync(path.join(tmp, 'output'));
+  image = path.join(tmp, 'output', 'native.png');
   fs.writeFileSync(image, 'image-bytes');
   for (const name of ['tico', 'other']) {
     getInboundDb()
@@ -37,6 +39,7 @@ beforeEach(() => {
 afterEach(() => {
   closeSessionDb();
   delete process.env.NANOCLAW_OUTBOX_ROOT;
+  delete process.env.NANOCLAW_WORKSPACE_ROOT;
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -73,7 +76,7 @@ describe('native image then explicit send_file', () => {
   });
   it('preserves sibling attachments in a duplicate image caption', async () => {
     await deliverGeneratedImage(image, route, tmp);
-    const pdf = path.join(tmp, 'shopping.pdf');
+    const pdf = path.join(tmp, 'output', 'shopping.pdf');
     fs.writeFileSync(pdf, 'pdf-bytes');
     await sendFile.handler({
       to: 'tico',

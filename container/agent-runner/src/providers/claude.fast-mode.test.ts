@@ -74,10 +74,10 @@ describe('flag-level settings: claude.ai sync opt-out always, fastMode when enab
     expect(lastOptions?.settings).toEqual(POLICY_SETTINGS);
   });
 
-  it('leaves the settingSources chain untouched either way', async () => {
+  it('keeps filesystem settings disabled at either speed', async () => {
     await drive({ speed: 'fast' });
-    expect(lastOptions?.settingSources).toEqual(['project', 'user', 'local']);
+    expect(lastOptions?.settingSources).toEqual([]);
     await drive({});
-    expect(lastOptions?.settingSources).toEqual(['project', 'user', 'local']);
+    expect(lastOptions?.settingSources).toEqual([]);
   });
 });

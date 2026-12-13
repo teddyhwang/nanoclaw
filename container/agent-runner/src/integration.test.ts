@@ -1370,7 +1370,7 @@ describe('poll loop — provider error recovery', () => {
   it('carries a failed chat request into the next turn on the same route', async () => {
     insertMessage(
       'm1',
-      { sender: 'Nicole', text: 'What are top dishes' },
+      { sender: 'Nicole', senderId: 'discord:u1', text: 'What are top dishes' },
       { platformId: 'chan-1', channelType: 'discord' },
     );
     const failing = new ThrowingProvider('native_terminal');
@@ -1383,7 +1383,7 @@ describe('poll loop — provider error recovery', () => {
 
     insertMessage(
       'm2',
-      { sender: 'Nicole', text: 'What is this tree' },
+      { sender: 'Nicole', senderId: 'discord:u1', text: 'What is this tree' },
       { platformId: 'chan-1', channelType: 'discord' },
     );
     const prompts: string[] = [];
@@ -1409,7 +1409,7 @@ describe('poll loop — provider error recovery', () => {
   it('a failure-notice wake on the same route neither sees nor consumes the reminder', async () => {
     insertMessage(
       'm1',
-      { sender: 'Nicole', text: 'What are top dishes' },
+      { sender: 'Nicole', senderId: 'discord:u1', text: 'What are top dishes' },
       { platformId: 'chan-1', channelType: 'discord' },
     );
     const failing = new ThrowingProvider('native_terminal');
@@ -1444,7 +1444,7 @@ describe('poll loop — provider error recovery', () => {
   it('does not carry a failed request into another chat sharing the session', async () => {
     insertMessage(
       'm1',
-      { sender: 'Nicole', text: 'What are top dishes' },
+      { sender: 'Nicole', senderId: 'discord:u1', text: 'What are top dishes' },
       { platformId: 'chan-1', channelType: 'discord' },
     );
     const failing = new ThrowingProvider('native_terminal');
@@ -1454,7 +1454,12 @@ describe('poll loop — provider error recovery', () => {
     c1.abort();
     await loop1.catch(() => {});
 
-    insertMessage('m2', { sender: 'Bob', text: 'hello' }, { platformId: 'chan-2', channelType: 'discord' });
+    // Keep the verified sender fixed so the route alone must prevent disclosure.
+    insertMessage(
+      'm2',
+      { sender: 'Nicole', senderId: 'discord:u1', text: 'hello' },
+      { platformId: 'chan-2', channelType: 'discord' },
+    );
     const prompts: string[] = [];
     const provider = new MockProvider({}, (prompt) => {
       prompts.push(prompt);
