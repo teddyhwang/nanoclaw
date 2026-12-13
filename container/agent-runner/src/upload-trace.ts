@@ -8,137 +8,92 @@ import './provider-contracts/index.js';
 import { readProviderTrace } from './provider-contracts/realize.js';
 import { commandText, slashCommandName } from './slash-command.generated.js';
 
-/**
- * `/upload-trace` command: upload this session's transcript to the user's
- * own private `{hf_user}/nanoclaw-traces` dataset, browsable in the HF Agent
- * Trace Viewer. The active provider's contract locates the trace
- * (`history.readTrace`); for Claude that is the newest
- * `~/.claude/projects/<dir>/<sessionId>.jsonl`, already in the format the
- * viewer auto-detects, so this just pushes it.
- *
- * Auth is the credential gateway's job: curl goes out through the injected
- * proxy, which adds the user's HF token. We never see the raw token, and a 401
- * from `whoami` is our "not signed in" signal.
- */
-
-/**
- * Narrow check for /upload-trace — the runner handles this command directly
- * (no LLM turn). Admin-gated by the host router before it reaches the container.
- */
+/** Explicit, host-admin-gated command handled by the runner without an LLM turn. */
 export function isUploadTraceCommand(msg: MessageInRow): boolean {
-  // Exact name, never a prefix: the host gate only admin-checks '/upload-trace'.
   return slashCommandName(commandText(msg.content)) === '/upload-trace';
 }
 
-function curl(args: string[], input?: string): { ok: boolean; out: string } {
-  const r = spawnSync('curl', args, { input, encoding: 'utf-8' });
-  return { ok: r.status === 0, out: (r.stdout ?? '') + (r.stderr ?? '') };
+const hub = 'https://huggingface.co';
+const dataset = 'nanoclaw-traces';
+const unverified = 'Could not verify a private Hugging Face dataset owned by your account. No trace was uploaded.';
+const failed = 'Could not confirm the trace upload to Hugging Face.';
+
+// Authentication stays at the gateway. Ignore curl configuration (in particular
+// redirects), keep stderr separate and never surface remote diagnostics or URLs.
+function curl(args: string[], input?: string): string {
+  const result = spawnSync('curl', ['-q', '-s', '-w', '\n%{http_code}', ...args], { input, encoding: 'utf-8' });
+  if (result.error || result.status !== 0) throw new Error('Request failed');
+  return result.stdout;
 }
 
-/**
- * Setup instructions for when whoami fails. `body` is the gateway's error
- * JSON (when the configured gateway provides one). We surface the URL it
- * hands back — `secret_url` for an unknown host (HF's case), `connect_url`
- * for an OAuth app, `manage_url` when the secret exists but this agent lacks
- * access — so the link always points at the right gateway (local or hosted).
- */
-function notSignedInMessage(body: string): string {
-  let setupUrl: string | undefined;
+const traceIO = {
+  locate: readProviderTrace,
+  read: (file: string) => fs.readFileSync(file).toString('base64'),
+  curl,
+};
+
+/** Only read and publish the trace after a fresh, authenticated dataset lookup. */
+export function uploadTrace(providerName: string, io = traceIO): string {
+  let committing = false;
   try {
-    const e = JSON.parse(body) as { secret_url?: string; connect_url?: string; manage_url?: string };
-    if (e.secret_url) {
-      // The pre-filled `path` defaults to the failing request path
-      // (/api/whoami-v2), which scopes the secret to that one endpoint. Blank
-      // it so the secret matches all of huggingface.co — the upload endpoints
-      // included, not just whoami.
-      setupUrl = e.secret_url.replace(/([?&]path=)[^&]*/, '$1');
-    } else {
-      setupUrl = e.connect_url ?? e.manage_url;
+    const file = io.locate(providerName);
+    if (!file) return 'No transcript to upload for this session yet.';
+
+    function request(endpoint: string, input?: string, type = 'application/json') {
+      const args = [`${hub}/api/${endpoint}`];
+      if (input !== undefined) args.push('-H', `Content-Type: ${type}`, '--data-binary', '@-');
+      const output = io.curl(args, input);
+      const split = output.lastIndexOf('\n');
+      if (split < 0) throw new Error('Missing HTTP status');
+      const status = output.slice(split + 1);
+      const body = output.slice(0, split);
+      function json(): Record<string, unknown> {
+        const data = JSON.parse(body);
+        if (!data || typeof data !== 'object' || Array.isArray(data) || 'error' in data || 'errors' in data) {
+          throw new Error('Invalid Hub response');
+        }
+        return data;
+      }
+      return { status, json };
     }
+
+    const who = request('whoami-v2');
+    if (who.status === '401') {
+      return 'Check Hugging Face write access in your credential gateway, then run /upload-trace again.';
+    }
+    if (who.status !== '200') return unverified;
+    const user = who.json().name;
+    if (typeof user !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(user)) return unverified;
+
+    const repo = `${user}/${dataset}`;
+    const endpoint = `datasets/${repo}`;
+    let info = request(endpoint);
+    if (info.status === '404') {
+      const created = request('repos/create', JSON.stringify({ type: 'dataset', name: dataset, private: true }));
+      if (created.status !== '200' && created.status !== '201') return unverified;
+      const result = created.json();
+      if (result.url !== `${hub}/${endpoint}` || ('private' in result && result.private !== true)) return unverified;
+      // A successful create does not establish the resulting visibility.
+      info = request(endpoint);
+    }
+    if (info.status !== '200') return unverified;
+    const metadata = info.json();
+    if (metadata.id !== repo || metadata.author !== user || metadata.private !== true) return unverified;
+
+    const repoPath = `sessions/${path.basename(file)}`;
+    const ndjson =
+      JSON.stringify({ key: 'header', value: { summary: 'add session trace' } }) +
+      '\n' +
+      JSON.stringify({ key: 'file', value: { path: repoPath, encoding: 'base64', content: io.read(file) } }) +
+      '\n';
+
+    committing = true;
+    const commit = request(`${endpoint}/commit/main`, ndjson, 'application/x-ndjson');
+    if (commit.status !== '200' && commit.status !== '201') return failed;
+    const oid = commit.json().commitOid;
+    if (typeof oid !== 'string' || !oid) return failed;
+    return `Uploaded → ${hub}/${endpoint}/blob/main/${repoPath}`;
   } catch {
-    /* non-JSON body (e.g. HF's own error, or no gateway) — generic fallback */
+    return committing ? failed : unverified;
   }
-  const lines = [
-    "Can't upload — no Hugging Face token is available to this agent. To set it up:",
-    '',
-    '1. Create a token with WRITE access at https://huggingface.co/settings/tokens',
-    '   (New token → type "Write" → copy it).',
-    '',
-    setupUrl
-      ? `2. Add it to your credential gateway here: ${setupUrl}`
-      : '2. Add it to your credential gateway for host huggingface.co',
-    '',
-    'Then run /upload-trace again.',
-  ];
-  return lines.join('\n');
-}
-
-/** Returns a user-facing status line. Never throws. `providerName` is the session's active provider. */
-export function uploadTrace(providerName: string): string {
-  const file = readProviderTrace(providerName);
-  if (!file) return 'No transcript to upload for this session yet.';
-
-  // whoami, capturing the body + HTTP status (no -f, so the gateway's error
-  // JSON survives a 401). When no token is available, a capable gateway
-  // returns a setup URL pre-filled for *this* gateway — so we never hardcode
-  // local-vs-hosted dashboard links, and never have to know which it is.
-  const who = curl(['-s', '-w', '\n%{http_code}', 'https://huggingface.co/api/whoami-v2']);
-  const nl = who.out.lastIndexOf('\n');
-  const body = nl === -1 ? '' : who.out.slice(0, nl);
-  const status = nl === -1 ? who.out.trim() : who.out.slice(nl + 1).trim();
-
-  if (status !== '200') {
-    return notSignedInMessage(body);
-  }
-  let user: string | undefined;
-  try {
-    user = JSON.parse(body)?.name;
-  } catch {
-    /* fall through */
-  }
-  if (!user) return 'Could not resolve your Hugging Face username.';
-
-  const repo = `${user}/nanoclaw-traces`;
-  // Idempotent create — ignore failure (already exists / no-op). The
-  // Content-Type header is required: without it curl sends form-encoding and
-  // the Hub rejects the body with 400 (expected string at "name").
-  curl([
-    '-sf',
-    '-X',
-    'POST',
-    'https://huggingface.co/api/repos/create',
-    '-H',
-    'Content-Type: application/json',
-    '-d',
-    JSON.stringify({ type: 'dataset', name: 'nanoclaw-traces', private: true }),
-  ]);
-
-  const content = fs.readFileSync(file).toString('base64');
-  const repoPath = `sessions/${path.basename(file)}`;
-  const ndjson =
-    JSON.stringify({ key: 'header', value: { summary: 'add session trace' } }) +
-    '\n' +
-    JSON.stringify({
-      key: 'file',
-      value: { path: repoPath, encoding: 'base64', content },
-    }) +
-    '\n';
-
-  const commit = curl(
-    [
-      '-sf',
-      '-X',
-      'POST',
-      `https://huggingface.co/api/datasets/${repo}/commit/main`,
-      '-H',
-      'Content-Type: application/x-ndjson',
-      '--data-binary',
-      '@-',
-    ],
-    ndjson,
-  );
-  if (!commit.ok) {
-    return 'Upload to Hugging Face failed (the transcript may be too large for an inline commit).';
-  }
-  return `Uploaded → https://huggingface.co/datasets/${repo}/blob/main/${repoPath}`;
 }
