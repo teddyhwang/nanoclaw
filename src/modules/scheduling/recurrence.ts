@@ -10,6 +10,7 @@
  * drops that one tick rather than double-firing it. The container never opens
  * schedule.db.
  */
+import { createHash } from 'node:crypto';
 import type Database from 'better-sqlite3';
 
 import { resolveGroupTimezone } from '../../container-config.js';
@@ -49,8 +50,11 @@ export async function handleRecurrence(
   let due: TaskSeriesRow[];
   try {
     due = getDueSeries(schedule, new Date().toISOString());
-    for (const series of due) {
-      if (series.agent_group_id !== session.agent_group_id) continue;
+    for (const selected of due) {
+      if (selected.agent_group_id !== session.agent_group_id) continue;
+      // The same snapshot must reach the claim, mailbox and principal event,
+      // even when a materialization policy yields to an authorized edit.
+      const series = Object.freeze({ ...selected });
       // Set once this sweep owns the tick; cleared once its occurrence is
       // written (or deliberately skipped). Still set in `catch` = give it back.
       let claimedAt: string | null = null;
@@ -121,6 +125,23 @@ export async function handleRecurrence(
             seriesId: series.series_id,
             scheduledFor: observed,
             scheduleClaimedAt: claimedAt,
+            scheduleRecurrence: series.recurrence,
+            scheduleDefinitionHash: createHash('sha256')
+              .update(
+                JSON.stringify([
+                  'task-definition-v1',
+                  series.agent_group_id,
+                  series.series_id,
+                  series.content,
+                  series.channel_type,
+                  series.platform_id,
+                  series.thread_id,
+                  series.recurrence,
+                  observed,
+                  claimedAt,
+                ]),
+              )
+              .digest('hex'),
             content: series.content,
             channelType: series.channel_type,
             platformId: series.platform_id,

@@ -1,6 +1,7 @@
 /** S405 schedule.db fire-time materialization tests. */
 import fs from 'fs';
 import path from 'path';
+import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../delivery.js', () => ({ getDeliveryAdapter: vi.fn(() => null) }));
@@ -74,10 +75,72 @@ it('emits the native due instant and claim stamp after one-shot cursor consumpti
         seriesId: 'one-shot-claim',
         scheduledFor: due,
         scheduleClaimedAt: row.updated_at,
+        scheduleRecurrence: null,
+        scheduleDefinitionHash: createHash('sha256')
+          .update(
+            JSON.stringify([
+              'task-definition-v1',
+              AG,
+              'one-shot-claim',
+              captured[0].content,
+              null,
+              null,
+              null,
+              null,
+              due,
+              row.updated_at,
+            ]),
+          )
+          .digest('hex'),
       });
     } finally {
       schedule.close();
     }
+  } finally {
+    off();
+  }
+});
+
+it('binds the recurring definition and exact routed content selected at claim', async () => {
+  const due = '2020-01-01T00:00:00.000Z';
+  const content = JSON.stringify({ prompt: 'fixture', script: null });
+  const cron = '0 9 * * *';
+  seedSeries('recurring-proof', cron, due, content);
+  const schedule = openSchedule();
+  try {
+    schedule
+      .prepare('UPDATE task_series SET channel_type=?, platform_id=?, thread_id=? WHERE series_id=?')
+      .run('test', 'channel', 'thread', 'recurring-proof');
+  } finally {
+    schedule.close();
+  }
+  const inputs: EngineEventMap['principal.input'][] = [];
+  const off = engineEvents.on('principal.input', (input) => {
+    inputs.push(input);
+  });
+  try {
+    await sweep();
+    expect(inputs).toHaveLength(1);
+    const event = inputs[0];
+    expect(event.scheduleRecurrence).toBe(cron);
+    expect(event.scheduleDefinitionHash).toBe(
+      createHash('sha256')
+        .update(
+          JSON.stringify([
+            'task-definition-v1',
+            AG,
+            'recurring-proof',
+            content,
+            'test',
+            'channel',
+            'thread',
+            cron,
+            due,
+            event.scheduleClaimedAt,
+          ]),
+        )
+        .digest('hex'),
+    );
   } finally {
     off();
   }

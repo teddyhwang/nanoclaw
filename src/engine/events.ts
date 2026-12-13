@@ -34,6 +34,9 @@ export interface EngineEventMap {
     /** Native scheduler claim, never supplied by a container or mailbox. */
     scheduledFor?: string;
     scheduleClaimedAt?: string;
+    /** Exact immutable occurrence selected by the scheduler, not a grant by itself. */
+    scheduleDefinitionHash?: string;
+    scheduleRecurrence?: string | null;
     isBotMessage?: boolean;
     sourceUserId?: string | null;
   };
