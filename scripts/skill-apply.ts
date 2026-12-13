@@ -637,6 +637,25 @@ function dotPath(obj: unknown, path: string): unknown {
   return cur;
 }
 
+// Like a prompt, a capture can declare `secret` (or `private`) for the whole
+// result. `secret:a,b` / `private:a,b` select destination names, not source
+// paths. Reject unknown names before execution rather than silently publishing.
+function privateCaptures(d: Directive): Set<string> {
+  const names = new Set<string>();
+  if (d.kind !== 'run' || typeof d.attrs.capture !== 'string') return names;
+  const targets = d.attrs.capture.split(',').map((pair) => pair.split('=')[0].trim());
+  for (const flag of ['secret', 'private']) {
+    const selection = d.attrs[flag];
+    if (d.args.includes(flag) || String(selection) === 'true') return new Set(targets);
+    if (typeof selection !== 'string') continue;
+    for (const name of selection.split(',')) {
+      if (!name || !targets.includes(name)) throw new Error(`unknown ${flag} capture target`);
+      names.add(name);
+    }
+  }
+  return names;
+}
+
 // Bind a `run capture:<spec>` from a command's stdout into one or more {{vars}}.
 //   • bare `capture:var`           → binds the trimmed stdout as-is (unchanged).
 //   • `capture:a=.x,b=.owner.id`   → parses the stdout as JSON and binds each var
@@ -654,29 +673,42 @@ function dotPath(obj: unknown, path: string): unknown {
 // bounce reason reaches the terminal and the setup assistant.
 function bindCapture(
   spec: string,
-  stdout: string,
+  output: string | Record<string, string>,
   validate: string | undefined,
   vars: Map<string, { value: string; secret: boolean }>,
+  privateNames: Set<string>,
 ): void {
+  const values = new Map<string, string>();
+  if (typeof output === 'string' && !spec.includes('=')) {
+    values.set(spec, output);
+  } else {
+    let json: unknown;
+    if (typeof output === 'string') {
+      try {
+        json = JSON.parse(output);
+      } catch {
+        // eslint-disable-next-line preserve-caught-error -- the parser may quote private output in its cause
+        throw new Error('capture output is not valid JSON');
+      }
+    }
+    for (const pair of spec.split(',')) {
+      const eq = pair.indexOf('=');
+      if (eq < 1) continue;
+      const source = pair.slice(eq + 1).trim();
+      const value = typeof output === 'string' ? String(dotPath(json, source) ?? '') : (output[source] ?? '').trim();
+      values.set(pair.slice(0, eq).trim(), value);
+    }
+  }
   const re = validate ? new RegExp(validate) : undefined;
-  const set = (name: string, value: string): void => {
+  for (const [name, value] of values) {
     if (re && !re.test(value)) throw new Error(`captured ${name} does not match validate:${validate}`);
-    vars.set(name, { value, secret: [...vars.values()].some((v) => v.secret && v.value && value.includes(v.value)) });
-  };
-  if (!spec.includes('=')) {
-    set(spec, stdout);
-    return;
   }
-  let json: unknown;
-  try {
-    json = JSON.parse(stdout);
-  } catch {
-    throw new Error('capture output is not valid JSON'); // → outer catch bounces
-  }
-  for (const pair of spec.split(',')) {
-    const eq = pair.indexOf('=');
-    if (eq < 1) continue;
-    set(pair.slice(0, eq).trim(), String(dotPath(json, pair.slice(eq + 1).trim()) ?? ''));
+  // Include private siblings before binding, regardless of declaration order.
+  const secrets = [...vars.values()].filter((v) => v.secret).map((v) => v.value);
+  for (const name of privateNames) secrets.push(values.get(name) ?? '');
+  for (const [name, value] of values) {
+    const secret = privateNames.has(name) || secrets.some((s) => s && value.includes(s));
+    vars.set(name, { value, secret });
   }
 }
 
@@ -693,6 +725,7 @@ async function applyOne(
     resolveDependencyCommand?: (request: DependencyCommandRequest) => string;
     vars: Map<string, { value: string; secret: boolean }>;
     journal: JournalEntry[];
+    privateNames: Set<string>;
     mode: 'install' | 'refresh';
   },
 ): Promise<void> {
@@ -800,17 +833,8 @@ async function applyOne(
         if (!ctx.execStream)
           throw new Error('effect:step needs a streaming exec — an agent runs the step from the prose');
         const { ok, fields } = await ctx.execStream(substitute(d.body.join('\n'), vars));
-        if (!ok) throw new StepFailure(fields.ERROR);
-        if (capture) {
-          for (const pair of capture.split(',')) {
-            const eq = pair.indexOf('=');
-            if (eq < 1) continue;
-            vars.set(pair.slice(0, eq).trim(), {
-              value: (fields[pair.slice(eq + 1).trim()] ?? '').trim(),
-              secret: false,
-            });
-          }
-        }
+        if (!ok) throw new StepFailure(ctx.privateNames.size ? undefined : fields.ERROR);
+        if (capture) bindCapture(capture, fields, undefined, vars, ctx.privateNames);
         journal.push({ op: 'ran', cmd: d.body.join('\n') });
         break;
       }
@@ -823,7 +847,7 @@ async function applyOne(
         // Last command wins for capture (a capture run should be a single command).
         // bindCapture binds stdout-as-is OR a multi-field JSON spec, and enforces
         // validate:<re> — a mismatch / unparseable JSON throws → bounced to an agent.
-        if (capture) bindCapture(capture, typeof out === 'string' ? out.trim() : '', validate, vars);
+        if (capture) bindCapture(capture, typeof out === 'string' ? out.trim() : '', validate, vars, ctx.privateNames);
         // Journal the ORIGINAL command (placeholders intact) — never the
         // substituted form — so a secret interpolated into a run never lands in
         // the journal (or a remove replay).
@@ -896,7 +920,22 @@ export async function applySkill(skillDir: string, root: string, opts: ApplyOpti
     for (const secret of secrets.sort((a, b) => b.length - a.length)) text = text.split(secret).join('[REDACTED]');
     return text;
   };
-  const exec = (cmd: string) => execute(cmd, { redact });
+  // The value isn't known yet when an executor streams output or throws.
+  // Suppress the entire marked invocation, even for mixed public/private fields.
+  function executor<T>(run: (cmd: string, context: ExecContext) => T, hidden: boolean) {
+    const context = { redact: hidden ? () => '[REDACTED]' : redact };
+    return async (cmd: string) => {
+      try {
+        return await run(cmd, context);
+      } catch (error) {
+        if (hidden) {
+          // eslint-disable-next-line preserve-caught-error -- executor errors can carry the captured bytes
+          throw new Error('private capture command failed');
+        }
+        throw error;
+      }
+    };
+  }
   const res: ApplyResult = {
     applied: [],
     skipped: [],
@@ -1006,7 +1045,7 @@ export async function applySkill(skillDir: string, root: string, opts: ApplyOpti
         // programmatic caller can relay/output them. {{vars}} render so a
         // resolved value can be shown (throws → deferred if a referenced var is
         // unset — the whole block defers before any event fires).
-        const text = substitute(d.body.join('\n'), vars);
+        const text = redact(substitute(d.body.join('\n'), vars));
         res.operatorMessages.push(text);
         // The core seam: emit the rendered block and AWAIT the consumer before
         // evaluating the next directive — that ordering is what lets a consumer
@@ -1050,11 +1089,14 @@ export async function applySkill(skillDir: string, root: string, opts: ApplyOpti
       const label = stepLabel(d, md);
       if (opts.onEvent) await opts.onEvent({ type: 'step-start', kind: d.kind, line: d.line, label });
       inFlight = { label, at: Date.now() };
+      const privateNames = privateCaptures(d);
+      const hidden = privateNames.size > 0;
       await applyOne(d, {
         root,
         skillDir,
-        exec,
-        execStream: opts.execStream ? (cmd) => opts.execStream!(cmd, { redact }) : undefined,
+        privateNames,
+        exec: executor(execute, hidden),
+        execStream: opts.execStream ? executor(opts.execStream, hidden) : undefined,
         resolveRemote,
         resolveDependencyCommand: opts.resolveDependencyCommand,
         vars,

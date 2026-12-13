@@ -578,6 +578,92 @@ ncl messaging-groups create --channel-type slack --platform-id slack:{{dm_channe
 \`\`\`
 `;
 
+describe('nc:run capture privacy', () => {
+  const sample = 'violet-sample';
+  const fixture = (attrs: string, tail = '') =>
+    writeFileSync(join(skillDir, 'SKILL.md'), `\`\`\`nc:run ${attrs}\nproduce\n\`\`\`\n${tail}`);
+
+  it.each([
+    ['capture:item secret', sample, {}],
+    [
+      'capture:label=.label,item=.item private:item',
+      JSON.stringify({ label: 'blue', item: sample }),
+      { label: 'blue' },
+    ],
+    ['effect:step capture:label=LABEL,item=ITEM secret:item', '', { label: 'blue' }],
+  ] as const)('keeps marked output internal: %s', async (attrs, output, expected) => {
+    fixture(attrs, '```nc:run capture:copy\nconsume {{item}}\n```\n```nc:operator\nValue: {{item}}\n```\n');
+    const diagnostics: string[] = [];
+    const events: ApplyEvent[] = [];
+    const commands: string[] = [];
+    const result = await applySkill(skillDir, root, {
+      onEvent: (event) => void events.push(event),
+      exec(cmd, context) {
+        commands.push(cmd);
+        diagnostics.push(context!.redact(cmd === 'produce' ? 'unknown chunk' : cmd));
+        return cmd === 'produce' ? output : sample;
+      },
+      async execStream(cmd, context) {
+        commands.push(cmd);
+        diagnostics.push(context!.redact('unknown chunk'));
+        return { ok: true, fields: { LABEL: 'blue', ITEM: sample } };
+      },
+    });
+    expect(fullyApplied(result)).toBe(true);
+    expect(commands).toEqual(['produce', `consume ${sample}`]);
+    expect(diagnostics).toEqual(['[REDACTED]', 'consume [REDACTED]']);
+    expect(result.vars).toEqual(expected);
+    expect(result.journal).toContainEqual({ op: 'ran', cmd: 'consume {{item}}' });
+    expect(JSON.stringify({ result, events })).not.toContain(sample);
+  });
+
+  it.each(['throw', 'reject', 'reported'])('suppresses private failure diagnostics: %s', async (mode) => {
+    fixture(mode === 'throw' ? 'capture:item private' : 'effect:step capture:item=ITEM secret');
+    const events: ApplyEvent[] = [];
+    const result = await applySkill(skillDir, root, {
+      onEvent: (event) => void events.push(event),
+      exec() {
+        throw new Error(sample);
+      },
+      async execStream() {
+        if (mode === 'reject') throw new Error(sample);
+        return { ok: false, fields: { ERROR: sample } };
+      },
+    });
+    expect(result.agentTasks).toHaveLength(1);
+    expect(result.vars).toEqual({});
+    expect(JSON.stringify({ result, events })).not.toContain(sample);
+  });
+
+  it('rejects an unknown private target before calling the executor', async () => {
+    fixture('capture:item=.item private:other');
+    const { exec, cmds } = recordingExec();
+    const result = await applySkill(skillDir, root, { exec });
+    expect(cmds).toEqual([]);
+    expect(result.agentTasks).toHaveLength(1);
+  });
+
+  it('keeps earlier aliases of a private field out of public results', async () => {
+    fixture('capture:alias=.item,item=.item secret:item');
+    const result = await applySkill(skillDir, root, { exec: () => JSON.stringify({ item: sample }) });
+    expect(fullyApplied(result)).toBe(true);
+    expect(result.vars).toEqual({});
+  });
+
+  it('preserves unmarked output and diagnostics', async () => {
+    fixture('capture:item');
+    const diagnostics: string[] = [];
+    const result = await applySkill(skillDir, root, {
+      exec: (_, context) => {
+        diagnostics.push(context!.redact('visible'));
+        return 'blue';
+      },
+    });
+    expect(diagnostics).toEqual(['visible']);
+    expect(result.vars).toEqual({ item: 'blue' });
+  });
+});
+
 describe('nc:run capture', () => {
   let croot: string;
   let cskill: string;
