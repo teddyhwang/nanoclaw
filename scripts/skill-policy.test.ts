@@ -45,12 +45,15 @@ describe('gatePolicy — §5.1 parity table (real skills)', () => {
     expect(d[3].flavor).toBe('completed');
   });
 
-  it('telegram: each pairing operator gains a readiness pause before its own effect:step', () => {
+  it('telegram: the second-bot BotFather and each pairing operator gain a readiness pause before their effect:step', () => {
     const d = decisions(loadSkill('telegram'));
-    // BotFather → prompt; second-bot BotFather → its own prompt; default-bot
-    // pairing → its step (the second-bot operator and step are guard-incompatible,
-    // when:add_another=yes, and skipped); second-bot pairing → its own --instance step.
-    expect(d.map((g) => g.needsConfirm)).toEqual([false, false, true, true]);
+    // BotFather → prompt; second-bot BotFather → the hidden terminal token read
+    // (an effect:step, so the user confirms the new token is in hand first);
+    // default-bot pairing → its step (the second-bot operator and step are
+    // guard-incompatible, when:add_another=yes, and skipped); second-bot
+    // pairing → its own --instance step.
+    expect(d.map((g) => g.needsConfirm)).toEqual([false, true, true, true]);
+    expect(d[1].flavor).toBe('readiness'); // "copy the token it gives you"
     expect(d[2].flavor).toBe('readiness'); // "a pairing code is about to appear"
     expect(d[3].flavor).toBe('readiness');
   });
