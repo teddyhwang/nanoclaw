@@ -11,6 +11,7 @@
  *    container woken
  *  - Deny path: pending row deleted, no member added
  */
+import { setApprovalPromptDisabled } from '../approvals/recipient-policy.js';
 import fs from 'fs';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -167,6 +168,28 @@ async function expectAsyncDelivery(action: () => Promise<void>): Promise<void> {
 }
 
 describe('unknown-sender request_approval flow', () => {
+  it('blocks new admission and owner FYI, not the decline', async () => {
+    const { requestSenderApproval, declineAndNotify } = await import('./sender-approval.js');
+    const input = {
+      messagingGroupId: 'mg-chat',
+      agentGroupId: 'ag-1',
+      senderIdentity: 'tg:stranger',
+      senderName: 'Stranger',
+      event: stranger('hi'),
+    };
+    const veto = vi.fn((id: string) => id === 'telegram:owner');
+    setApprovalPromptDisabled(veto);
+    try {
+      await requestSenderApproval(input);
+      expect(deliverMock).not.toHaveBeenCalled();
+      await declineAndNotify(input);
+      expect(veto).toHaveBeenCalledTimes(2);
+      expect(deliverMock).toHaveBeenCalledTimes(1);
+      expect(deliverMock.mock.calls[0][1]).toBe('chat-123');
+    } finally {
+      setApprovalPromptDisabled(null);
+    }
+  });
   it('delivers an approval card on first unknown message', async () => {
     const { routeInbound } = await import('../../router.js');
     await expectAsyncDelivery(() => routeInbound(stranger('hi')));

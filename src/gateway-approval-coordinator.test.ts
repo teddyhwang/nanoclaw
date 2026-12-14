@@ -1,3 +1,4 @@
+import { setApprovalPromptDisabled } from './modules/approvals/recipient-policy.js';
 import { CardTooLongError } from './channels/ask-question.js';
 import fs from 'node:fs';
 import * as approvalDb from './db/sessions.js';
@@ -159,6 +160,18 @@ describe('gateway approval coordinator', () => {
     expect(delivered).toHaveLength(0);
   });
 
+  it('denies instead of delivering to a noninteractive recipient', async () => {
+    const coordinator = await import('./gateway-approval-coordinator.js');
+    await coordinator.startGatewayApprovalCoordinator(provider(), delivery, vi.fn());
+    setApprovalPromptDisabled((id) => id === 'fixture:owner');
+    try {
+      expect(await decide(request({}))).toBe('deny');
+      expect(delivered).toHaveLength(0);
+    } finally {
+      setApprovalPromptDisabled(null);
+      await coordinator.stopGatewayApprovalCoordinator();
+    }
+  });
   it('delivers and persists the same shared structured card', async () => {
     const coordinator = await import('./gateway-approval-coordinator.js');
     await coordinator.startGatewayApprovalCoordinator(provider(), delivery, vi.fn());

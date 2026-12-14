@@ -337,6 +337,7 @@ export {
   type SensitiveGateDecision,
 } from '../modules/approvals/sensitive-gate.js';
 
+export { setApprovalPromptDisabled } from '../modules/approvals/recipient-policy.js';
 // Self-confirmation primitive + approval-handler registry, for host plugins
 // that drive their own in-channel approval flows (e.g. auto-escalation's
 // owner approval). Engine-side because the delivery adapter + response

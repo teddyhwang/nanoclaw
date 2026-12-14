@@ -31,6 +31,7 @@
  * deduped per (sender, messaging group) per 24h via a persisted decline
  * stamp reusing this table's UNIQUE key. See declineAndNotify at the bottom.
  */
+import { approvalPromptDisabled } from '../approvals/recipient-policy.js';
 import { normalizeOptions, type RawOption } from '../../channels/ask-question.js';
 import { quoteForCard } from '../../card-text.js';
 import { getAllAgentGroups } from '../../db/agent-groups.js';
@@ -109,6 +110,10 @@ export async function requestSenderApproval(input: RequestSenderApprovalInput): 
     return;
   }
 
+  if (approvalPromptDisabled(target.userId)) {
+    log.warn('Sender admission refused: approval prompting disabled');
+    return;
+  }
   const approvalId = generateId();
   const senderDisplay = quoteForCard(senderName && senderName.length > 0 ? senderName : senderIdentity);
   const originName = originMg?.name ? quoteForCard(originMg.name) : `a ${originChannelType} channel`;
@@ -314,6 +319,10 @@ export async function declineAndNotify(input: DeclineAndNotifyInput): Promise<vo
     return;
   }
 
+  if (approvalPromptDisabled(target.userId)) {
+    log.info('Owner FYI skipped: approval prompting disabled');
+    return;
+  }
   const senderDisplay = senderName && senderName.length > 0 ? senderName : senderIdentity;
   const who = !senderDisplay
     ? 'An unknown sender'

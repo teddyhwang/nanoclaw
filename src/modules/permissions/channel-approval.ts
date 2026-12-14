@@ -51,6 +51,7 @@
  *     undeliverable handler is told, so the owner hears another way).
  *   - Delivery adapter missing (undeliverable handler too).
  */
+import { approvalPromptDisabled } from '../approvals/recipient-policy.js';
 import { normalizeOptions, type NormalizedOption, type RawOption } from '../../channels/ask-question.js';
 import { escapeInvisibles, quoteForCard } from '../../card-text.js';
 import { resolveWiringDefaults } from '../../channels/channel-defaults.js';
@@ -426,6 +427,11 @@ export async function requestChannelApproval(input: RequestChannelApprovalInput)
   let rowCreated = false;
   let attempts = 0;
   for await (const delivery of approvalDeliveryCandidates(approvers, originChannelType, originMg?.instance)) {
+    if (approvalPromptDisabled(delivery.userId)) {
+      if (rowCreated) await deletePendingChannelApproval(messagingGroupId);
+      log.warn('Channel admission refused: approval prompting disabled');
+      return;
+    }
     const options = normalizeOptions(await buildApprovalOptions(agentGroups, delivery.userId));
     if (!rowCreated) {
       await createPendingChannelApproval({
