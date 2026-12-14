@@ -240,7 +240,7 @@ async function dispatchResolved(
     const status = slot.admit(req, await getPendingApprovalsByAction('cli_command'));
     if (status !== 'ready') return refused(req.id, status);
 
-    await requestApproval({
+    const submission = await requestApproval({
       session,
       agentName,
       action: 'cli_command',
@@ -249,6 +249,8 @@ async function dispatchResolved(
       question,
     });
 
+    if (submission === 'refused')
+      return err(req.id, 'forbidden', 'Approval required but prompting is disabled. No request submitted.');
     return err(req.id, 'approval-pending', 'Approval request sent to admin. You will be notified of the result.');
   }
 

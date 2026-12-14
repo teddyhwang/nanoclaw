@@ -305,7 +305,7 @@ async function routeOne(
     const targetName = (await getAgentGroup(targetAgentGroupId))?.name ?? targetAgentGroupId;
     const policy = await getMessagePolicy(sourceAgentGroupId, targetAgentGroupId);
     if (!policy || policy.approver !== decision.approverUserId) throw new GuardDenyError('Message policy changed');
-    await requestApproval({
+    const submission = await requestApproval({
       session,
       agentName: sourceName,
       action: A2A_MESSAGE_GATE_ACTION,
@@ -322,6 +322,7 @@ async function routeOne(
         in_reply_to: msg.in_reply_to,
       },
     });
+    if (submission === 'refused') return;
     log.info('Agent message held for approval', {
       from: sourceAgentGroupId,
       to: targetAgentGroupId,

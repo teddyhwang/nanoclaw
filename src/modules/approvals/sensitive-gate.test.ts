@@ -45,6 +45,7 @@ import { createMessagingGroup } from '../../db/messaging-groups.js';
 import { setDeliveryAdapter, type ChannelDeliveryAdapter } from '../../delivery.js';
 import {
   decideSensitiveGate,
+  checkSensitiveGateWithoutPrompt,
   namespaceActorId,
   evaluatePolicy,
   parseCallClassification,
@@ -249,6 +250,16 @@ describe('decideSensitiveGate — grant + policy path', async () => {
     const r = await decideSensitiveGate(base);
     expect(r.decision).toBe('confirm');
     expect(delivered).toHaveLength(1);
+  });
+
+  it('noninteractive requests keep policy allows but never submit a confirmation', async () => {
+    await seedGroupAndSession(0);
+    expect(await checkSensitiveGateWithoutPrompt(base)).toMatchObject({ decision: 'fail_closed' });
+    expect(await checkSensitiveGateWithoutPrompt({ ...base, classification: { risk: 'read', pii: false } })).toEqual({
+      decision: 'allow',
+      reason: 'policy_allow',
+    });
+    expect(delivered).toHaveLength(0);
   });
 
   it('read-classified call, no grant → allow (policy_allow), no card', async () => {

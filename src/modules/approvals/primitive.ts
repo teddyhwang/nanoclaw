@@ -27,6 +27,7 @@ import {
   normalizeOptions,
   type RawOption,
 } from '../../channels/ask-question.js';
+import { approvalPromptDisabled } from './recipient-policy.js';
 import { getDb } from '../../db/connection.js';
 import { getMessagingGroup } from '../../db/messaging-groups.js';
 import { createPendingApproval, deletePendingApproval, getSession } from '../../db/sessions.js';
@@ -269,7 +270,7 @@ export interface RequestApprovalOptions {
  * caller's perspective — the admin's response kicks off the registered
  * approval handler for this action via the response dispatcher.
  */
-export async function requestApproval(opts: RequestApprovalOptions): Promise<void> {
+export async function requestApproval(opts: RequestApprovalOptions): Promise<void | 'refused'> {
   const { session, action, payload, title, question, agentName, approverUserId } = opts;
 
   // The approver must see the whole request: refuse what a card can't show in full.
@@ -295,6 +296,10 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<voi
   }
 
   const approvalId = `appr-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  if (approvalPromptDisabled(target.userId)) {
+    await notifyAgent(session, action + ' refused: approval required but prompting is disabled. No request submitted.');
+    return 'refused';
+  }
   const normalizedOptions = normalizeOptions(APPROVAL_OPTIONS);
   const row = {
     approval_id: approvalId,

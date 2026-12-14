@@ -13,6 +13,7 @@
  * Setup mirrors reason-capture.test.ts: real central DB, fake delivery
  * adapter, writeSessionMessage mocked to read back agent-facing text.
  */
+import { setApprovalPromptDisabled } from './recipient-policy.js';
 import * as fs from 'fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -164,6 +165,31 @@ describe('requestApproval delivery failure', () => {
     expect(lastNotifyText()).toMatch(/test_action failed: could not deliver/);
   });
 
+  it.each(['cli_command', 'create_agent', 'a2a_message_gate', 'self_mod'])(
+    'refuses %s before storing or sending a new card',
+    async (action) => {
+      const deliver = vi.fn();
+      setDeliveryAdapter({ deliver });
+      setApprovalPromptDisabled((id) => id === 'slack:admin-1');
+      try {
+        expect(
+          await requestApproval({
+            session,
+            agentName: 'Agent',
+            action,
+            payload: {},
+            title: 'Test',
+            question: 'Approve?',
+          }),
+        ).toBe('refused');
+        expect(deliver).not.toHaveBeenCalled();
+        expect(await getPendingApprovalsByAction(action)).toHaveLength(0);
+        expect(lastNotifyText()).toContain('prompting is disabled');
+      } finally {
+        setApprovalPromptDisabled(null);
+      }
+    },
+  );
   it('keeps the pending approval row when delivery succeeds', async () => {
     const okAdapter: ChannelDeliveryAdapter = {
       async deliver() {

@@ -13,6 +13,7 @@
  *  - No-owner install: no card, no row
  *  - No agent groups configured: no card, no row
  */
+import { setApprovalPromptDisabled } from '../approvals/recipient-policy.js';
 import fs from 'fs';
 import path from 'path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -291,6 +292,22 @@ function slackGroupMention(platformId: string) {
 }
 
 describe('unknown-channel registration flow', () => {
+  it('stops at the selected disabled recipient without submitting or falling back', async () => {
+    const { requestChannelApproval } = await import('./channel-approval.js');
+    const fallback = vi.fn();
+    setChannelApprovalUndeliverableHandler(fallback);
+    const veto = vi.fn((id: string) => id === 'telegram:owner');
+    setApprovalPromptDisabled(veto);
+    try {
+      await requestChannelApproval({ messagingGroupId: 'mg-dm-owner', event: groupMention('dm-owner') });
+      expect(veto).toHaveBeenCalledWith('telegram:owner');
+      expect(deliverMock).not.toHaveBeenCalled();
+      expect(fallback).not.toHaveBeenCalled();
+    } finally {
+      setApprovalPromptDisabled(null);
+      setChannelApprovalUndeliverableHandler(null);
+    }
+  });
   it('delivers an approval card on mention into an unwired group', async () => {
     const { routeInbound } = await import('../../router.js');
     await expectAsyncDelivery(() => routeInbound(groupMention('chat-new')));

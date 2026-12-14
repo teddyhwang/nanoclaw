@@ -1,3 +1,4 @@
+import { approvalPromptDisabled } from './modules/approvals/recipient-policy.js';
 import { CardTooLongError } from './channels/ask-question.js';
 import { gatewayApprovalPresentation } from './gateway-approval-presentation.js';
 import { permitsConfiguredGatewayRead, permitsUncredentialedGatewayRead } from './gateway-read-policy.js';
@@ -450,6 +451,10 @@ async function processGatewayRequest(
         : null
       : await pickApprovalDelivery(approvers, originChannelType, request.approverInstance);
     if (!target || !adapter) return unavailableDecision();
+    if (approvalPromptDisabled(target.userId)) {
+      log.warn('Gateway request denied: approval prompting disabled');
+      return 'deny';
+    }
     if (
       request.approverInstance &&
       (target.messagingGroup.instance ?? target.messagingGroup.channel_type) !== request.approverInstance
