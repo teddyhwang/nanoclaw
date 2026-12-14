@@ -324,6 +324,7 @@ export { routeInbound } from '../router.js';
 // knowledge/projects/sensitive-action-approvals.md.
 export {
   decideSensitiveGate,
+  checkSensitiveGateWithoutPrompt,
   // The single source of actor-id namespacing — a host plugin that mints
   // its own self-confirm card MUST namespace the raw platform sender id
   // with this before passing it to requestConfirmation, or clicker-auth

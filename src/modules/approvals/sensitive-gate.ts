@@ -202,6 +202,15 @@ export type SensitiveGateDecision =
  * NEVER a silent allow. A security gate that fails open is not a gate.
  */
 export async function decideSensitiveGate(input: SensitiveGateInput): Promise<SensitiveGateDecision> {
+  return checkGate(input, true);
+}
+
+/** Separate entry point so an older engine cannot silently ignore a no-prompt flag. */
+export async function checkSensitiveGateWithoutPrompt(input: SensitiveGateInput): Promise<SensitiveGateDecision> {
+  return checkGate(input, false);
+}
+
+async function checkGate(input: SensitiveGateInput, interactive: boolean): Promise<SensitiveGateDecision> {
   const { groupFolder, integration, tool, rawSenderId, senderDisplayName, sourceChannelType, sourcePlatformId } = input;
   const classification = parseCallClassification(input.classification);
 
@@ -286,6 +295,13 @@ export async function decideSensitiveGate(input: SensitiveGateInput): Promise<Se
   const policy = evaluatePolicy({ classification, isPublicChannel });
   if (policy === 'allow') {
     return { decision: 'allow', reason: 'policy_allow' };
+  }
+
+  if (!interactive) {
+    return {
+      decision: 'fail_closed',
+      reason: 'Confirmation required but prompting is disabled. Nothing was executed.',
+    };
   }
 
   // 3. require_confirmation — fire the in-channel card and tell the
