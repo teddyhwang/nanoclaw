@@ -4,12 +4,44 @@ import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 
-import { bindIdentityTurn, extendIdentityTurn, hasCommandReceipt, protectedContinuation } from './turn-identity.js';
+import {
+  beforeProvider,
+  bindIdentityTurn,
+  extendIdentityTurn,
+  hasCommandReceipt,
+  protectedContinuation,
+} from './turn-identity.js';
 import { runPollLoop } from './poll-loop.js';
 import { initTestSessionDb, closeSessionDb, getInboundDb } from './mailbox/sqlite/connection.js';
 import { getUndeliveredMessages } from './db/messages-out.js';
 import type { AgentProvider } from './providers/types.js';
 
+it('requires current dispatch correlation and reports disposition separately', async () => {
+  let turnId: string | null = null,
+    dispatched = 'stale',
+    pending = '',
+    outcome = '';
+  const release = await bindIdentityTurn(['fixture'], {
+    file: 'fixture',
+    read: () => ({ turnId, protectDispatch: true, dispatched }),
+    send: async (action, id, _ids, request, disposition) => {
+      if (action === 'identity_turn_begin') turnId = id;
+      if (action === 'identity_provider_start') pending = request!;
+      if (action === 'identity_turn_end') {
+        outcome = disposition!;
+        turnId = null;
+      }
+    },
+    wait: async () => {
+      dispatched = pending;
+    },
+  });
+  await beforeProvider();
+  expect(dispatched).not.toBe('stale');
+  expect(dispatched).toBeTruthy();
+  await release('provider-error');
+  expect(outcome).toBe('provider-error');
+});
 let root: string;
 beforeEach(() => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'runner-turn-'));

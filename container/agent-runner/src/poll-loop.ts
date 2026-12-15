@@ -1,4 +1,11 @@
-import { bindIdentityTurn, extendIdentityTurn, hasCommandReceipt, protectedContinuation } from './turn-identity.js';
+import {
+  beforeProvider,
+  type TurnDisposition,
+  bindIdentityTurn,
+  extendIdentityTurn,
+  hasCommandReceipt,
+  protectedContinuation,
+} from './turn-identity.js';
 import {
   confirmationGatePaused,
   isAwaitingSensitiveConfirmation,
@@ -788,6 +795,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
     // Bind before commands or pre-task scripts, not merely before the model:
     // scripts can call MCP and must use the same host-verified principal.
     const releaseIdentity = await bindIdentityTurn(claimed.filter((m) => m.trigger === 1).map((m) => m.id));
+    let disposition: TurnDisposition = 'before-provider';
     try {
       const batch = scopedClaim(claimed);
       const ids = batch.map((m) => m.id);
@@ -1029,6 +1037,8 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         }
       }
 
+      await beforeProvider();
+      disposition = 'provider-error';
       const query = config.provider.query({
         prompt: promptForQuery,
         continuation,
@@ -1102,6 +1112,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
           config.isDreamRun ? undefined : keep,
         );
         sawResult = Boolean(result.sawResult);
+        disposition = queryMessageOutcome.failed.size ? 'provider-error' : sawResult ? 'result' : 'no-result';
         if (result.pressureRotated) {
           // processQuery already cleared the persisted continuation rows and
           // wrote the rotation notice; drop the in-memory id too, or the next
@@ -1249,7 +1260,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         }
       }
     } finally {
-      await releaseIdentity();
+      await releaseIdentity(interruptRequested || shuttingDown ? 'interrupted' : disposition);
     }
   }
 }

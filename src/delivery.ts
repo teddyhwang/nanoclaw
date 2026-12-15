@@ -43,7 +43,7 @@ import {
   type DeliveryGuardSpec,
   type GuardedDeliveryHandler,
 } from './delivery-guard.js';
-import { emitEngineEvent } from './engine/events.js';
+import { emitEngineEvent, type EngineEventMap } from './engine/events.js';
 import { isUnguarded, type Unguarded } from './guard/index.js';
 import { mapConcurrent } from './concurrency.js';
 import { fanOutboundMessage } from './modules/cross-session-context/index.js';
@@ -386,6 +386,22 @@ export function onDeliveryAdapterReady(cb: AdapterReadyCallback): void {
   }
 }
 
+type Attempt = EngineEventMap['outbound.attempt'];
+let deliveryJournal: ((attempt: Attempt) => void) | undefined;
+/** Synchronous host persistence barrier before adapter dispatch. Once the
+ * adapter may have acted, journal errors must never cause a second send. */
+export function setDeliveryJournal(journal?: (attempt: Attempt) => void): void {
+  deliveryJournal = journal;
+}
+function recordAttempt(event: Attempt): void {
+  try {
+    deliveryJournal?.(event);
+  } catch (err) {
+    if (event.phase === 'submit') throw err;
+    log.error('Delivery journal outcome unavailable', { phase: event.phase });
+  }
+  emitEngineEvent('outbound.attempt', event);
+}
 export function setDeliveryAdapter(adapter: ChannelDeliveryAdapter): void {
   deliveryAdapter = adapter;
   // Forward to the typing module so it can fire setTyping on its own
@@ -602,7 +618,7 @@ async function sendMessage(
   session: Session,
   msg: OutboundMessage,
 ): Promise<string | undefined> {
-  return deliverMessage(await withPlatformReplyTarget(agentGroup.id, session, msg), session);
+  return deliverMessage(await withPlatformReplyTarget(agentGroup.id, session, msg), session, msg.inReplyTo);
 }
 
 /** True when `promise` settles, either way, within `ms`. Never rejects. */
@@ -1001,6 +1017,7 @@ async function deliverMessage(
     inReplyTo: string | null;
   },
   session: Session,
+  originalReply: string | null,
 ): Promise<string | undefined> {
   if (!deliveryAdapter) {
     log.warn('No delivery adapter configured, dropping message', { id: msg.id });
@@ -1197,25 +1214,32 @@ async function deliverMessage(
     channelType: msg.channelType,
     platformId: msg.platformId,
     threadId: msg.threadId,
-    replyTo: msg.inReplyTo,
+    deliveryId,
+    replyTo: originalReply,
     failureNotice: content.failureNotice === true,
   };
-  emitEngineEvent('outbound.attempt', { ...attempt, phase: 'submit' });
-  const platformMsgId = await deliveryAdapter.deliver(
-    msg.channelType,
-    msg.platformId,
-    msg.threadId,
-    msg.kind,
-    deliveredContent,
-    files,
-    msg.inReplyTo,
-    assistantName,
-    assistantPrefixSeparator,
-    suppressEmbeds,
-    deliverInstance,
-    deliveryId,
-  );
-  emitEngineEvent('outbound.attempt', { ...attempt, phase: 'ack', receipt: platformMsgId });
+  recordAttempt({ ...attempt, phase: 'submit' });
+  let platformMsgId: string | undefined;
+  try {
+    platformMsgId = await deliveryAdapter.deliver(
+      msg.channelType,
+      msg.platformId,
+      msg.threadId,
+      msg.kind,
+      deliveredContent,
+      files,
+      msg.inReplyTo,
+      assistantName,
+      assistantPrefixSeparator,
+      suppressEmbeds,
+      deliverInstance,
+      deliveryId,
+    );
+  } catch (err) {
+    recordAttempt({ ...attempt, phase: 'uncertain' });
+    throw err;
+  }
+  recordAttempt({ ...attempt, phase: 'ack', receipt: platformMsgId });
   log.info('Message delivered', {
     id: msg.id,
     channelType: msg.channelType,

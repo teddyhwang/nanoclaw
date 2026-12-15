@@ -49,6 +49,7 @@ import {
   registerDeliveryBatchPreview,
   registerPostDeliveryHook,
   setDeliveryAdapter,
+  setDeliveryJournal,
 } from './delivery.js';
 import {
   createChannelDeliveryAdapter,
@@ -583,13 +584,26 @@ describe('deliverSessionMessages — host-synthesized reply references (2026-10-
     setDeliveryAdapter({
       async deliver(_ct, _pid, _tid, _kind, _content, _files, inReplyTo) {
         replyTargets.push(inReplyTo);
+        expect(attempts).toHaveLength(1);
         return 'plat-1';
       },
     });
-
-    await deliverSessionMessages(session);
-    await deliverSessionMessages(session);
-    unsubscribe();
+    const attempts: unknown[] = [];
+    setDeliveryJournal((e) => {
+      attempts.push(e);
+      if (e.phase === 'ack') throw Error('fixture lost ack');
+    });
+    try {
+      await deliverSessionMessages(session);
+      await deliverSessionMessages(session);
+    } finally {
+      setDeliveryJournal();
+      unsubscribe();
+    }
+    expect(attempts).toMatchObject([
+      { phase: 'submit', replyTo: id, deliveryId: session.id + ':out-nudge-reply' },
+      { phase: 'ack', replyTo: id, receipt: 'plat-1' },
+    ]);
 
     expect(replyTargets).toEqual([null]);
     expect(failed).toEqual([]);

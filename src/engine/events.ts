@@ -200,7 +200,8 @@ export interface EngineEventMap {
     threadId: string | null;
     replyTo: string | null;
     failureNotice: boolean;
-    phase: 'submit' | 'ack';
+    deliveryId: string;
+    phase: 'submit' | 'ack' | 'uncertain';
     receipt?: string;
   };
   'outbound.delivered': { sessionId: string; agentGroupId: string; channelType: string; platformId: string };
