@@ -18,6 +18,8 @@ interface BindingDeps {
   file?: string;
   read(): {
     commandReceipts?: CommandReceipt[];
+    continuation?: string;
+    protectedContinuations?: boolean;
     admissionId?: string;
     turnId?: string | null;
     followupRequestId?: string;
@@ -103,6 +105,14 @@ export function hasCommandReceipt(
 
 /** Same-actor warm inputs require their own host-selected immutable extension
  * before scripts/provider push. An opaque request id is only an ACK reference. */
+export function protectedContinuation() {
+  const binding = activeBinding;
+  if (!binding) return;
+  const ack = binding.deps.read();
+  if (!ack?.protectedContinuations || ack.turnId !== binding.turnId) return;
+  // Only the active host acknowledgement supplies context. It is never parsed as a slash command.
+  return typeof ack.continuation === 'string' && ack.continuation.length <= 65536 ? ack.continuation : '';
+}
 export async function extendIdentityTurn(triggerIds: string[]): Promise<boolean> {
   if (!process.env.OPTIMUS_TURN_IDENTITY_FILE && !activeBinding) return true;
   const binding = activeBinding;

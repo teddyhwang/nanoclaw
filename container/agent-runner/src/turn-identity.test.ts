@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 
-import { bindIdentityTurn, extendIdentityTurn, hasCommandReceipt } from './turn-identity.js';
+import { bindIdentityTurn, extendIdentityTurn, hasCommandReceipt, protectedContinuation } from './turn-identity.js';
 import { runPollLoop } from './poll-loop.js';
 import { initTestSessionDb, closeSessionDb, getInboundDb } from './mailbox/sqlite/connection.js';
 import { getUndeliveredMessages } from './db/messages-out.js';
@@ -112,6 +112,26 @@ it('waits for its own generation rather than accepting the previous turn', async
   expect(waits).toBe(1);
   expect(requested).not.toBe('old-turn');
   await release();
+});
+it('exposes protected recovery context only inside the matching binding', async () => {
+  let ack: { turnId: string | null; protectedContinuations: boolean; continuation: string } = {
+    turnId: null,
+    protectedContinuations: true,
+    continuation: 'fixture',
+  };
+  const release = await bindIdentityTurn(['row'], {
+    file: 'synthetic',
+    read: () => ack,
+    send: async (action, turnId) => {
+      ack.turnId = action === 'identity_turn_begin' ? turnId : null;
+    },
+    wait: async () => {},
+  });
+  expect(protectedContinuation()).toBe('fixture');
+  ack = { ...ack, turnId: 'other' };
+  expect(protectedContinuation()).toBeUndefined();
+  await release();
+  expect(protectedContinuation()).toBeUndefined();
 });
 it('the real poll loop binds its selected batch before provider.query and releases it afterward', async () => {
   const file = path.join(root, 'sender-identity.json');

@@ -1,4 +1,4 @@
-import { bindIdentityTurn, extendIdentityTurn, hasCommandReceipt } from './turn-identity.js';
+import { bindIdentityTurn, extendIdentityTurn, hasCommandReceipt, protectedContinuation } from './turn-identity.js';
 import {
   confirmationGatePaused,
   isAwaitingSensitiveConfirmation,
@@ -1019,7 +1019,10 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       // turns neither consume nor see it, nor do routes that could never have
       // recorded one (a2a, failure-notice wakes). Works on resumed and fresh threads.
       if (!config.isDreamRun && taskFireContexts.length === 0 && failedTurnEligible(routing, false)) {
-        const failedNotice = consumeFailedTurnNotice(routing);
+        const recovered = protectedContinuation();
+        if (recovered)
+          promptForQuery = '<historical_request_data>' + recovered + '</historical_request_data>\n' + promptForQuery;
+        const failedNotice = recovered === undefined ? consumeFailedTurnNotice(routing) : undefined;
         if (failedNotice) {
           log('Prepending failed-turn notice to prompt');
           promptForQuery = `<system>${failedNotice}</system>\n\n${promptForQuery}`;
@@ -2222,6 +2225,8 @@ export async function processQuery(
           .filter((c): c is TaskFireContext => c !== undefined);
         registerPushContexts(pushTaskContexts);
         const pushIsChat = keep.some((m) => m.kind === 'chat' || m.kind === 'chat-sdk');
+        const prior = pushIsChat && protectedContinuation();
+        if (prior) prompt = '<historical_request_data>' + prior + '</historical_request_data>\n' + prompt;
         // Read immediately before push(): the provider's fold-vs-queue choice
         // is made synchronously from the same state.
         const waitsFor = pushIsChat && query.pushWaitsFor ? query.pushWaitsFor(prompt) : 0;
@@ -2928,6 +2933,7 @@ function snapshotRequest(routing: RoutingContext, rows: MessageInRow[]): FailedT
 
 /** Start the TTL at failure, not when the request entered the queue. */
 function rememberFailedTurn(request: FailedTurnRecord): void {
+  if (protectedContinuation() !== undefined) return;
   try {
     recordFailedTurn({ ...request, failedAt: new Date().toISOString() });
   } catch (err) {

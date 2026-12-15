@@ -613,8 +613,19 @@ describe('deliverSessionMessages — host-synthesized reply references (2026-10-
       },
     });
 
-    await deliverSessionMessages(session);
-
+    const stages: unknown[] = [];
+    const off = engineEvents.on('outbound.attempt', (e) => {
+      stages.push(e);
+    });
+    try {
+      await deliverSessionMessages(session);
+    } finally {
+      off();
+    }
+    expect(stages).toMatchObject([
+      { phase: 'submit', messageId: 'out-real-reply', replyTo: id, sessionId: session.id },
+      { phase: 'ack', receipt: 'plat-2', messageId: 'out-real-reply', replyTo: id },
+    ]);
     expect(replyTargets).toEqual([id]);
   });
 });

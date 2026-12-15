@@ -1190,6 +1190,17 @@ async function deliverMessage(
       : withPlatformMessageId(content, msg.content, session.agent_group_id);
   // A row id is unique only within its session's mailbox; the session id makes it unique host-wide.
   const deliveryId = `${session.id}:${msg.id}`;
+  const attempt = {
+    sessionId: session.id,
+    agentGroupId: session.agent_group_id,
+    messageId: msg.id,
+    channelType: msg.channelType,
+    platformId: msg.platformId,
+    threadId: msg.threadId,
+    replyTo: msg.inReplyTo,
+    failureNotice: content.failureNotice === true,
+  };
+  emitEngineEvent('outbound.attempt', { ...attempt, phase: 'submit' });
   const platformMsgId = await deliveryAdapter.deliver(
     msg.channelType,
     msg.platformId,
@@ -1204,6 +1215,7 @@ async function deliverMessage(
     deliverInstance,
     deliveryId,
   );
+  emitEngineEvent('outbound.attempt', { ...attempt, phase: 'ack', receipt: platformMsgId });
   log.info('Message delivered', {
     id: msg.id,
     channelType: msg.channelType,

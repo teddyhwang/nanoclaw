@@ -189,6 +189,20 @@ export interface EngineEventMap {
     messagingGroupId: string;
     sessionsRefreshed: number;
   };
+  /** Adapter submission and acknowledgement; an outbox id alone isn't a receipt.
+   * Reply association is a routing hint, never proof of intent or completion. */
+  'outbound.attempt': {
+    sessionId: string;
+    agentGroupId: string;
+    messageId: string;
+    channelType: string;
+    platformId: string;
+    threadId: string | null;
+    replyTo: string | null;
+    failureNotice: boolean;
+    phase: 'submit' | 'ack';
+    receipt?: string;
+  };
   'outbound.delivered': { sessionId: string; agentGroupId: string; channelType: string; platformId: string };
   /**
    * Fires after any host caller successfully sends, edits, or deletes a
