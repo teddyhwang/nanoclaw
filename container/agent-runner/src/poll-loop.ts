@@ -5,6 +5,7 @@ import {
   extendIdentityTurn,
   hasCommandReceipt,
   protectedContinuation,
+  protectedResult,
 } from './turn-identity.js';
 import {
   confirmationGatePaused,
@@ -562,6 +563,15 @@ export function _resetShutdownStateForTests(): void {
  * its own result; inputs still without a result when the stream ends are
  * `unresolved`. Reset by the caller before each processQuery.
  */
+function isProtectedRetry(row: MessageInRow): boolean {
+  if (!process.env.OPTIMUS_TURN_IDENTITY_FILE || row.trigger !== 1 || !['chat', 'chat-sdk'].includes(row.kind))
+    return false;
+  try {
+    return /^(?:please\s+)?(?:retry\b|try\b.*\bagain\b)/i.test(String(JSON.parse(row.content).text).trim());
+  } catch {
+    return false;
+  }
+}
 function isHostResult(row: MessageInRow): boolean {
   if (!row.id.startsWith('sys-escresume-')) return false;
   try {
@@ -799,7 +809,9 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
     const isolation = selectInitialBatch(messages);
     for (const line of isolation.logs) log(line);
     const hostResult = isolation.batch.find((row) => row.trigger === 1 && isHostResult(row));
-    const claimed = hostResult ? [hostResult] : isolation.batch;
+    const retry = isolation.batch.find(isProtectedRetry);
+    const isolated = hostResult ?? retry;
+    const claimed = isolated ? [isolated] : isolation.batch;
 
     markProcessing(claimed.map((m) => m.id));
     // Bind before commands or pre-task scripts, not merely before the model:
@@ -814,11 +826,11 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       // A host result is terminal. Never put it, or its originating
       // request, into a provider session, script or command parser.
       const direct = protectedContinuation();
-      if (direct || hostResult) {
+      if (direct || hostResult || (retry && process.env.OPTIMUS_TURN_IDENTITY_FILE)) {
         if (direct && batch.filter((m) => m.trigger === 1).length === 1) {
           await writeMessageOut({
-            id: generateId(),
-            in_reply_to: routing.inReplyTo,
+            id: (protectedResult() ? 'continuation-' : '') + generateId(),
+            in_reply_to: batch.find((m) => m.trigger === 1)!.id,
             kind: 'chat',
             platform_id: routing.platformId,
             channel_type: routing.channelType,
@@ -1058,8 +1070,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       // turns neither consume nor see it, nor do routes that could never have
       // recorded one (a2a, failure-notice wakes). Works on resumed and fresh threads.
       if (!config.isDreamRun && taskFireContexts.length === 0 && failedTurnEligible(routing, false)) {
-        const recovered = protectedContinuation();
-        const failedNotice = recovered === undefined ? consumeFailedTurnNotice(routing) : undefined;
+        const failedNotice = consumeFailedTurnNotice(routing);
         if (failedNotice) {
           log('Prepending failed-turn notice to prompt');
           promptForQuery = `<system>${failedNotice}</system>\n\n${promptForQuery}`;
@@ -2100,7 +2111,7 @@ export async function processQuery(
           return;
         }
 
-        if (newMessages.some(isHostResult)) {
+        if (newMessages.some((row) => isHostResult(row) || isProtectedRetry(row))) {
           if (mayEndDeferredQuery() && !endedForCommand) {
             endedForCommand = true;
             query.end();
@@ -2978,7 +2989,6 @@ function snapshotRequest(routing: RoutingContext, rows: MessageInRow[]): FailedT
 
 /** Start the TTL at failure, not when the request entered the queue. */
 function rememberFailedTurn(request: FailedTurnRecord): void {
-  if (protectedContinuation() !== undefined) return;
   try {
     recordFailedTurn({ ...request, failedAt: new Date().toISOString() });
   } catch (err) {

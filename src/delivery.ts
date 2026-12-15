@@ -389,14 +389,16 @@ export function onDeliveryAdapterReady(cb: AdapterReadyCallback): void {
 
 type Attempt = EngineEventMap['outbound.attempt'];
 let deliveryJournal: ((attempt: Attempt) => void) | undefined;
-/** Synchronous host persistence barrier before adapter dispatch. Once the
+/** Await host authorization and persistence before adapter dispatch. Once the
  * adapter may have acted, journal errors must never cause a second send. */
 export function setDeliveryJournal(journal?: (attempt: Attempt) => void): void {
   deliveryJournal = journal;
 }
-function recordAttempt(event: Attempt): void {
+async function recordAttempt(event: Attempt): Promise<void> {
   try {
-    deliveryJournal?.(event);
+    if (event.phase === 'submit' && event.messageId.startsWith('continuation-') && !deliveryJournal)
+      throw Error('No protected result verifier');
+    await deliveryJournal?.(event);
   } catch (err) {
     if (event.phase === 'submit') throw err;
     log.error('Delivery journal outcome unavailable', { phase: event.phase });
@@ -1223,7 +1225,7 @@ async function deliverMessage(
         ? createHash('sha256').update(content.text).digest('hex')
         : undefined,
   };
-  recordAttempt({ ...attempt, phase: 'submit' });
+  await recordAttempt({ ...attempt, phase: 'submit' });
   let platformMsgId: string | undefined;
   try {
     platformMsgId = await deliveryAdapter.deliver(
@@ -1241,10 +1243,10 @@ async function deliverMessage(
       deliveryId,
     );
   } catch (err) {
-    recordAttempt({ ...attempt, phase: 'uncertain' });
+    await recordAttempt({ ...attempt, phase: 'uncertain' });
     throw err;
   }
-  recordAttempt({ ...attempt, phase: 'ack', receipt: platformMsgId });
+  await recordAttempt({ ...attempt, phase: 'ack', receipt: platformMsgId });
   log.info('Message delivered', {
     id: msg.id,
     channelType: msg.channelType,

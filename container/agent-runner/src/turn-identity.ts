@@ -20,6 +20,8 @@ interface BindingDeps {
   read(): {
     commandReceipts?: CommandReceipt[];
     continuation?: string;
+    continuationVersion?: number;
+    protectedResult?: boolean;
     protectedContinuations?: boolean;
     protectDispatch?: boolean;
     dispatched?: string;
@@ -52,7 +54,7 @@ function defaults(): BindingDeps {
       await writeMessageOut({
         id: `identity-${randomUUID()}`,
         kind: 'system',
-        content: JSON.stringify({ action, turnId, triggerIds, requestId, disposition }),
+        content: JSON.stringify({ action, turnId, triggerIds, requestId, disposition, continuationVersion: 2 }),
       });
     },
     wait: () => new Promise((resolve) => setTimeout(resolve, 50)),
@@ -114,6 +116,11 @@ export function hasCommandReceipt(
 
 /** Same-actor warm inputs require their own host-selected immutable extension
  * before scripts/provider push. An opaque request id is only an ACK reference. */
+export function protectedResult() {
+  const b = activeBinding;
+  const ack = b?.deps.read();
+  return !!b && ack?.turnId === b.turnId && ack.protectedResult === true;
+}
 export function protectedContinuation() {
   const binding = activeBinding;
   if (!binding) return;
@@ -166,6 +173,8 @@ export async function bindIdentityTurn(
   for (let i = 0; i < 600; i++) {
     const ack = deps.read();
     if (ack?.turnId === turnId) {
+      if (process.env.OPTIMUS_TURN_IDENTITY_FILE && ack.continuationVersion !== 2)
+        throw Error('Incompatible host continuation barrier');
       activeBinding = { turnId, deps, barrier: ack.protectDispatch === true };
       return async (disposition) => {
         if (activeBinding?.turnId === turnId) activeBinding = null;

@@ -589,7 +589,8 @@ describe('deliverSessionMessages — host-synthesized reply references (2026-10-
       },
     });
     const attempts: unknown[] = [];
-    setDeliveryJournal((e) => {
+    setDeliveryJournal(async (e) => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
       attempts.push(e);
       if (e.phase === 'ack') throw Error('fixture lost ack');
     });
