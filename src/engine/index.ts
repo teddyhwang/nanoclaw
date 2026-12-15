@@ -325,6 +325,8 @@ export { routeInbound } from '../router.js';
 export {
   decideSensitiveGate,
   checkSensitiveGateWithoutPrompt,
+  // Strict host-only read brokers must not consult or touch live grants.
+  evaluatePolicy,
   // The single source of actor-id namespacing — a host plugin that mints
   // its own self-confirm card MUST namespace the raw platform sender id
   // with this before passing it to requestConfirmation, or clicker-auth
