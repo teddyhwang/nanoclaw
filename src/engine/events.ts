@@ -203,6 +203,7 @@ export interface EngineEventMap {
     deliveryId: string;
     phase: 'submit' | 'ack' | 'uncertain';
     receipt?: string;
+    textHash?: string;
   };
   'outbound.delivered': { sessionId: string; agentGroupId: string; channelType: string; platformId: string };
   /**

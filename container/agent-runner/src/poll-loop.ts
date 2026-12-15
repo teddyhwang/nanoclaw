@@ -562,6 +562,15 @@ export function _resetShutdownStateForTests(): void {
  * its own result; inputs still without a result when the stream ends are
  * `unresolved`. Reset by the caller before each processQuery.
  */
+function isHostResult(row: MessageInRow): boolean {
+  if (!row.id.startsWith('sys-escresume-')) return false;
+  try {
+    return JSON.parse(row.content).source === 'command_status';
+  } catch {
+    return false;
+  }
+}
+
 const queryMessageOutcome = { failed: new Set<string>(), unresolved: [] as string[] };
 
 /**
@@ -789,17 +798,38 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
     //    chat is still chat — it must not ride a maintenance turn).
     const isolation = selectInitialBatch(messages);
     for (const line of isolation.logs) log(line);
-    const claimed = isolation.batch;
+    const hostResult = isolation.batch.find((row) => row.trigger === 1 && isHostResult(row));
+    const claimed = hostResult ? [hostResult] : isolation.batch;
 
     markProcessing(claimed.map((m) => m.id));
     // Bind before commands or pre-task scripts, not merely before the model:
     // scripts can call MCP and must use the same host-verified principal.
     const releaseIdentity = await bindIdentityTurn(claimed.filter((m) => m.trigger === 1).map((m) => m.id));
-    let disposition: TurnDisposition = 'before-provider';
+    let disposition: TurnDisposition = 'result';
     try {
       const batch = scopedClaim(claimed);
+      disposition = 'before-provider';
       const ids = batch.map((m) => m.id);
       const routing = extractRouting(batch);
+      // A host result is terminal. Never put it, or its originating
+      // request, into a provider session, script or command parser.
+      const direct = protectedContinuation();
+      if (direct || hostResult) {
+        if (direct && batch.filter((m) => m.trigger === 1).length === 1) {
+          await writeMessageOut({
+            id: generateId(),
+            in_reply_to: routing.inReplyTo,
+            kind: 'chat',
+            platform_id: routing.platformId,
+            channel_type: routing.channelType,
+            thread_id: routing.threadId,
+            content: JSON.stringify({ text: direct }),
+          });
+        }
+        markCompleted(ids);
+        disposition = 'result';
+        continue;
+      }
       // Did a human @mention this agent or reply to one of its messages
       // this turn? Computed once here from the same batch routing uses.
       // Threaded into processQuery → dispatchResultText so an addressed
@@ -880,6 +910,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
 
       if (normalMessages.length === 0) {
         const remainingIds = ids.filter((id) => !commandIds.includes(id));
+        disposition = 'result';
         if (remainingIds.length > 0) markCompleted(remainingIds);
         log(`All ${batch.length} message(s) were commands, skipping query`);
         continue;
@@ -1028,8 +1059,6 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       // recorded one (a2a, failure-notice wakes). Works on resumed and fresh threads.
       if (!config.isDreamRun && taskFireContexts.length === 0 && failedTurnEligible(routing, false)) {
         const recovered = protectedContinuation();
-        if (recovered)
-          promptForQuery = '<historical_request_data>' + recovered + '</historical_request_data>\n' + promptForQuery;
         const failedNotice = recovered === undefined ? consumeFailedTurnNotice(routing) : undefined;
         if (failedNotice) {
           log('Prepending failed-turn notice to prompt');
@@ -2071,6 +2100,13 @@ export async function processQuery(
           return;
         }
 
+        if (newMessages.some(isHostResult)) {
+          if (mayEndDeferredQuery() && !endedForCommand) {
+            endedForCommand = true;
+            query.end();
+          }
+          return;
+        }
         // Never push a new addressed input or run its scripts under merely
         // the previous turn's principal. Host selection cannot change actor.
         if (
@@ -2236,8 +2272,6 @@ export async function processQuery(
           .filter((c): c is TaskFireContext => c !== undefined);
         registerPushContexts(pushTaskContexts);
         const pushIsChat = keep.some((m) => m.kind === 'chat' || m.kind === 'chat-sdk');
-        const prior = pushIsChat && protectedContinuation();
-        if (prior) prompt = '<historical_request_data>' + prior + '</historical_request_data>\n' + prompt;
         // Read immediately before push(): the provider's fold-vs-queue choice
         // is made synchronously from the same state.
         const waitsFor = pushIsChat && query.pushWaitsFor ? query.pushWaitsFor(prompt) : 0;

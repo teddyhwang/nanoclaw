@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, spyOn } from 'bun:test';
 import { getUndeliveredMessages } from './db/messages-out.js';
 import { getAgentMailbox } from './mailbox/index.js';
 import { closeSessionDb, getInboundDb, initTestSessionDb } from './mailbox/sqlite/connection.js';
+import * as identity from './turn-identity.js';
 import { runPollLoop } from './poll-loop.js';
 import type { AgentProvider, ProviderEvent } from './providers/types.js';
 
@@ -49,6 +50,28 @@ function answeringProvider(onQuery: () => void): AgentProvider {
     },
   };
 }
+
+it('routes the bound host answer once without querying an unrestricted provider', async () => {
+  const controller = new AbortController();
+  let calls = 0;
+  const result = spyOn(identity, 'protectedContinuation').mockImplementation(() => {
+    controller.abort();
+    return 'Result: 42.';
+  });
+  try {
+    await runPollLoop({
+      provider: answeringProvider(() => calls++),
+      providerContract: CONTRACT,
+      providerName: 'mock',
+      cwd: '/workspace/agent',
+      signal: controller.signal,
+    });
+    expect(calls).toBe(0);
+    expect(getUndeliveredMessages().map((row) => JSON.parse(row.content).text)).toEqual(['Result: 42.']);
+  } finally {
+    result.mockRestore();
+  }
+});
 
 function hotJournalError(): Error {
   return Object.assign(new Error('attempt to write a readonly database'), { code: 'SQLITE_READONLY_ROLLBACK' });

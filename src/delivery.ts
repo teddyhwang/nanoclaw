@@ -10,6 +10,7 @@
  * slow tick (remote mailbox, many sessions) neither serializes every
  * session's latency nor adds a full interval of dead time after it.
  */
+import { createHash } from 'node:crypto';
 import {
   getRunningSessions,
   getActiveSessions,
@@ -1217,6 +1218,10 @@ async function deliverMessage(
     deliveryId,
     replyTo: originalReply,
     failureNotice: content.failureNotice === true,
+    textHash:
+      !files?.length && typeof content.text === 'string' && content.text
+        ? createHash('sha256').update(content.text).digest('hex')
+        : undefined,
   };
   recordAttempt({ ...attempt, phase: 'submit' });
   let platformMsgId: string | undefined;
