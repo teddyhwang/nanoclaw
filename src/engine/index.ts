@@ -145,7 +145,7 @@ export {
 // messages (pause notices, system warnings, etc.) via the same adapter
 // the engine uses for normal outbound. Read-only — plugins can't replace
 // the adapter, only call deliver/setTyping on it.
-export { getDeliveryAdapter, type ChannelDeliveryAdapter } from '../delivery.js';
+export { getDeliveryAdapter, setDeliveryJournal, type ChannelDeliveryAdapter } from '../delivery.js';
 
 // Mid-turn stop for host plugins: drop a session's queued outbound
 // (suppressor), wait out an in-flight send and drain once (settle), and end
@@ -325,6 +325,8 @@ export { routeInbound } from '../router.js';
 export {
   decideSensitiveGate,
   checkSensitiveGateWithoutPrompt,
+  // Strict host-only read brokers must not consult or touch live grants.
+  evaluatePolicy,
   // The single source of actor-id namespacing — a host plugin that mints
   // its own self-confirm card MUST namespace the raw platform sender id
   // with this before passing it to requestConfirmation, or clicker-auth

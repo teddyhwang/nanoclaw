@@ -39,7 +39,8 @@ it('binds before a pre-task script and releases even when the script skips the m
       if (row.kind !== 'system' || seen.has(row.id)) continue;
       seen.add(row.id);
       const message = JSON.parse(row.content);
-      if (message.action === 'identity_turn_begin') fs.writeFileSync(file, JSON.stringify({ turnId: message.turnId }));
+      if (message.action === 'identity_turn_begin')
+        fs.writeFileSync(file, JSON.stringify({ turnId: message.turnId, continuationVersion: 2 }));
       if (message.action === 'identity_turn_end') {
         fs.writeFileSync(file, JSON.stringify({ turnId: null }));
         controller.abort();

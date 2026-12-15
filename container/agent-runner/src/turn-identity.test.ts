@@ -4,12 +4,44 @@ import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 
-import { bindIdentityTurn, extendIdentityTurn, hasCommandReceipt } from './turn-identity.js';
+import {
+  beforeProvider,
+  bindIdentityTurn,
+  extendIdentityTurn,
+  hasCommandReceipt,
+  protectedContinuation,
+} from './turn-identity.js';
 import { runPollLoop } from './poll-loop.js';
 import { initTestSessionDb, closeSessionDb, getInboundDb } from './mailbox/sqlite/connection.js';
 import { getUndeliveredMessages } from './db/messages-out.js';
 import type { AgentProvider } from './providers/types.js';
 
+it('requires current dispatch correlation and reports disposition separately', async () => {
+  let turnId: string | null = null,
+    dispatched = 'stale',
+    pending = '',
+    outcome = '';
+  const release = await bindIdentityTurn(['fixture'], {
+    file: 'fixture',
+    read: () => ({ turnId, protectDispatch: true, dispatched }),
+    send: async (action, id, _ids, request, disposition) => {
+      if (action === 'identity_turn_begin') turnId = id;
+      if (action === 'identity_provider_start') pending = request!;
+      if (action === 'identity_turn_end') {
+        outcome = disposition!;
+        turnId = null;
+      }
+    },
+    wait: async () => {
+      dispatched = pending;
+    },
+  });
+  await beforeProvider();
+  expect(dispatched).not.toBe('stale');
+  expect(dispatched).toBeTruthy();
+  await release('provider-error');
+  expect(outcome).toBe('provider-error');
+});
 let root: string;
 beforeEach(() => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'runner-turn-'));
@@ -47,7 +79,7 @@ it('requires a receipt for the exact current human row, actor, group and route',
   expect(run()).toBe(false);
   const end = await bindIdentityTurn(['m1'], {
     file: 'fixture',
-    read: () => ({ turnId, admissionId: 'receipt', commandReceipts }),
+    read: () => ({ turnId, admissionId: 'receipt', commandReceipts, continuationVersion: 2 }),
     send: async (action, id) => {
       turnId = action === 'identity_turn_begin' ? id : null;
     },
@@ -113,6 +145,99 @@ it('waits for its own generation rather than accepting the previous turn', async
   expect(requested).not.toBe('old-turn');
   await release();
 });
+it('exposes protected recovery context only inside the matching binding', async () => {
+  let ack: { turnId: string | null; protectedContinuations: boolean; continuation: string } = {
+    turnId: null,
+    protectedContinuations: true,
+    continuation: 'fixture',
+  };
+  const release = await bindIdentityTurn(['row'], {
+    file: 'synthetic',
+    read: () => ack,
+    send: async (action, turnId) => {
+      ack.turnId = action === 'identity_turn_begin' ? turnId : null;
+    },
+    wait: async () => {},
+  });
+  expect(protectedContinuation()).toBe('fixture');
+  ack = { ...ack, turnId: 'other' };
+  expect(protectedContinuation()).toBeUndefined();
+  await release();
+  expect(protectedContinuation()).toBeUndefined();
+});
+it('refuses incompatible host acknowledgement before query', async () => {
+  process.env.OPTIMUS_TURN_IDENTITY_FILE = 'synthetic';
+  let turnId = '';
+  try {
+    await expect(
+      bindIdentityTurn(['retry'], {
+        file: 'synthetic',
+        read: () => ({ turnId }),
+        send: async (_, id) => {
+          turnId = id;
+        },
+        wait: async () => {},
+      }),
+    ).rejects.toThrow('Incompatible host');
+  } finally {
+    delete process.env.OPTIMUS_TURN_IDENTITY_FILE;
+  }
+});
+it('isolates a retry from simultaneous inputs and emits only an original-bound terminal answer', async () => {
+  const file = path.join(root, 'retry.json');
+  process.env.OPTIMUS_TURN_IDENTITY_FILE = file;
+  const inbox = getInboundDb();
+  for (const id of ['other', 'retry'])
+    inbox
+      .prepare("INSERT INTO messages_in(id,kind,timestamp,status,trigger,content) VALUES(?,'chat',?,'pending',1,?)")
+      .run(id, new Date().toISOString(), JSON.stringify({ senderId: 'actor', text: id }));
+  const controller = new AbortController();
+  let queries = 0;
+  const seen = new Set<string>();
+  const host = setInterval(() => {
+    for (const message of getUndeliveredMessages()) {
+      if (message.kind !== 'system' || seen.has(message.id)) continue;
+      seen.add(message.id);
+      const r = JSON.parse(message.content);
+      if (r.action === 'identity_turn_begin') {
+        expect(r.triggerIds).toEqual(['retry']);
+        expect(r.continuationVersion).toBe(2);
+        fs.writeFileSync(
+          file,
+          JSON.stringify({
+            turnId: r.turnId,
+            continuationVersion: 2,
+            protectedContinuations: true,
+            protectedResult: true,
+            continuation: 'answer',
+          }),
+        );
+      }
+      if (r.action === 'identity_turn_end') {
+        controller.abort();
+        fs.writeFileSync(file, JSON.stringify({ turnId: null }));
+      }
+    }
+  }, 5);
+  const provider: AgentProvider = {
+    registerMemorySessionHook() {},
+    isSessionInvalid: () => false,
+    query: () => {
+      queries++;
+      controller.abort();
+      throw Error('unexpected query');
+    },
+  };
+  try {
+    await runPollLoop({ provider, providerName: 'mock', cwd: root, signal: controller.signal });
+    expect(queries).toBe(0);
+    const row = getUndeliveredMessages().find((m) => m.id.startsWith('continuation-'));
+    expect(row?.in_reply_to).toBe('retry');
+    expect(JSON.parse(row!.content).text).toBe('answer');
+  } finally {
+    clearInterval(host);
+  }
+});
 it('the real poll loop binds its selected batch before provider.query and releases it afterward', async () => {
   const file = path.join(root, 'sender-identity.json');
   fs.writeFileSync(file, JSON.stringify({ turnId: null }));
@@ -137,7 +262,7 @@ it('the real poll loop binds its selected batch before provider.query and releas
         expect(queries).toBe(0);
         expect(request.triggerIds).toEqual(['trigger-one']);
         began = true;
-        fs.writeFileSync(file, JSON.stringify({ turnId: request.turnId }));
+        fs.writeFileSync(file, JSON.stringify({ turnId: request.turnId, continuationVersion: 2 }));
       }
       if (request.action === 'identity_turn_end') {
         ended = true;
@@ -192,7 +317,8 @@ for (const permit of [true, false])
       if (!row) return;
       framesSeen.add(row.id);
       const req = JSON.parse(row.content);
-      if (req.action === 'identity_turn_begin') fs.writeFileSync(file, JSON.stringify({ turnId: req.turnId }));
+      if (req.action === 'identity_turn_begin')
+        fs.writeFileSync(file, JSON.stringify({ turnId: req.turnId, continuationVersion: 2 }));
       if (req.action === 'identity_turn_followup' && !seen) {
         seen = true;
         expect(req.triggerIds).toEqual(['warm-second']);

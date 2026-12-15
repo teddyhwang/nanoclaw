@@ -1,4 +1,12 @@
-import { bindIdentityTurn, extendIdentityTurn, hasCommandReceipt } from './turn-identity.js';
+import {
+  beforeProvider,
+  type TurnDisposition,
+  bindIdentityTurn,
+  extendIdentityTurn,
+  hasCommandReceipt,
+  protectedContinuation,
+  protectedResult,
+} from './turn-identity.js';
 import {
   confirmationGatePaused,
   isAwaitingSensitiveConfirmation,
@@ -555,6 +563,24 @@ export function _resetShutdownStateForTests(): void {
  * its own result; inputs still without a result when the stream ends are
  * `unresolved`. Reset by the caller before each processQuery.
  */
+function isProtectedRetry(row: MessageInRow): boolean {
+  if (!process.env.OPTIMUS_TURN_IDENTITY_FILE || row.trigger !== 1 || !['chat', 'chat-sdk'].includes(row.kind))
+    return false;
+  try {
+    return /^(?:please\s+)?(?:retry\b|try\b.*\bagain\b)/i.test(String(JSON.parse(row.content).text).trim());
+  } catch {
+    return false;
+  }
+}
+function isHostResult(row: MessageInRow): boolean {
+  if (!row.id.startsWith('sys-escresume-')) return false;
+  try {
+    return JSON.parse(row.content).source === 'command_status';
+  } catch {
+    return false;
+  }
+}
+
 const queryMessageOutcome = { failed: new Set<string>(), unresolved: [] as string[] };
 
 /**
@@ -782,16 +808,40 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
     //    chat is still chat — it must not ride a maintenance turn).
     const isolation = selectInitialBatch(messages);
     for (const line of isolation.logs) log(line);
-    const claimed = isolation.batch;
+    const hostResult = isolation.batch.find((row) => row.trigger === 1 && isHostResult(row));
+    const retry = isolation.batch.find(isProtectedRetry);
+    const isolated = hostResult ?? retry;
+    const claimed = isolated ? [isolated] : isolation.batch;
 
     markProcessing(claimed.map((m) => m.id));
     // Bind before commands or pre-task scripts, not merely before the model:
     // scripts can call MCP and must use the same host-verified principal.
     const releaseIdentity = await bindIdentityTurn(claimed.filter((m) => m.trigger === 1).map((m) => m.id));
+    let disposition: TurnDisposition = 'result';
     try {
       const batch = scopedClaim(claimed);
+      disposition = 'before-provider';
       const ids = batch.map((m) => m.id);
       const routing = extractRouting(batch);
+      // A host result is terminal. Never put it, or its originating
+      // request, into a provider session, script or command parser.
+      const direct = protectedContinuation();
+      if (direct || hostResult || (retry && process.env.OPTIMUS_TURN_IDENTITY_FILE)) {
+        if (direct && batch.filter((m) => m.trigger === 1).length === 1) {
+          await writeMessageOut({
+            id: (protectedResult() ? 'continuation-' : '') + generateId(),
+            in_reply_to: batch.find((m) => m.trigger === 1)!.id,
+            kind: 'chat',
+            platform_id: routing.platformId,
+            channel_type: routing.channelType,
+            thread_id: routing.threadId,
+            content: JSON.stringify({ text: direct }),
+          });
+        }
+        markCompleted(ids);
+        disposition = 'result';
+        continue;
+      }
       // Did a human @mention this agent or reply to one of its messages
       // this turn? Computed once here from the same batch routing uses.
       // Threaded into processQuery → dispatchResultText so an addressed
@@ -872,6 +922,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
 
       if (normalMessages.length === 0) {
         const remainingIds = ids.filter((id) => !commandIds.includes(id));
+        disposition = 'result';
         if (remainingIds.length > 0) markCompleted(remainingIds);
         log(`All ${batch.length} message(s) were commands, skipping query`);
         continue;
@@ -1026,6 +1077,8 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         }
       }
 
+      await beforeProvider();
+      disposition = 'provider-error';
       const query = config.provider.query({
         prompt: promptForQuery,
         continuation,
@@ -1099,6 +1152,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
           config.isDreamRun ? undefined : keep,
         );
         sawResult = Boolean(result.sawResult);
+        disposition = queryMessageOutcome.failed.size ? 'provider-error' : sawResult ? 'result' : 'no-result';
         if (result.pressureRotated) {
           // processQuery already cleared the persisted continuation rows and
           // wrote the rotation notice; drop the in-memory id too, or the next
@@ -1246,7 +1300,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         }
       }
     } finally {
-      await releaseIdentity();
+      await releaseIdentity(interruptRequested || shuttingDown ? 'interrupted' : disposition);
     }
   }
 }
@@ -2057,6 +2111,13 @@ export async function processQuery(
           return;
         }
 
+        if (newMessages.some((row) => isHostResult(row) || isProtectedRetry(row))) {
+          if (mayEndDeferredQuery() && !endedForCommand) {
+            endedForCommand = true;
+            query.end();
+          }
+          return;
+        }
         // Never push a new addressed input or run its scripts under merely
         // the previous turn's principal. Host selection cannot change actor.
         if (

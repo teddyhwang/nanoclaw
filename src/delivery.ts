@@ -10,6 +10,7 @@
  * slow tick (remote mailbox, many sessions) neither serializes every
  * session's latency nor adds a full interval of dead time after it.
  */
+import { createHash } from 'node:crypto';
 import {
   getRunningSessions,
   getActiveSessions,
@@ -43,7 +44,7 @@ import {
   type DeliveryGuardSpec,
   type GuardedDeliveryHandler,
 } from './delivery-guard.js';
-import { emitEngineEvent } from './engine/events.js';
+import { emitEngineEvent, type EngineEventMap } from './engine/events.js';
 import { isUnguarded, type Unguarded } from './guard/index.js';
 import { mapConcurrent } from './concurrency.js';
 import { fanOutboundMessage } from './modules/cross-session-context/index.js';
@@ -386,6 +387,24 @@ export function onDeliveryAdapterReady(cb: AdapterReadyCallback): void {
   }
 }
 
+type Attempt = EngineEventMap['outbound.attempt'];
+let deliveryJournal: ((attempt: Attempt) => void) | undefined;
+/** Await host authorization and persistence before adapter dispatch. Once the
+ * adapter may have acted, journal errors must never cause a second send. */
+export function setDeliveryJournal(journal?: (attempt: Attempt) => void): void {
+  deliveryJournal = journal;
+}
+async function recordAttempt(event: Attempt): Promise<void> {
+  try {
+    if (event.phase === 'submit' && event.messageId.startsWith('continuation-') && !deliveryJournal)
+      throw Error('No protected result verifier');
+    await deliveryJournal?.(event);
+  } catch (err) {
+    if (event.phase === 'submit') throw err;
+    log.error('Delivery journal outcome unavailable', { phase: event.phase });
+  }
+  emitEngineEvent('outbound.attempt', event);
+}
 export function setDeliveryAdapter(adapter: ChannelDeliveryAdapter): void {
   deliveryAdapter = adapter;
   // Forward to the typing module so it can fire setTyping on its own
@@ -602,7 +621,7 @@ async function sendMessage(
   session: Session,
   msg: OutboundMessage,
 ): Promise<string | undefined> {
-  return deliverMessage(await withPlatformReplyTarget(agentGroup.id, session, msg), session);
+  return deliverMessage(await withPlatformReplyTarget(agentGroup.id, session, msg), session, msg.inReplyTo);
 }
 
 /** True when `promise` settles, either way, within `ms`. Never rejects. */
@@ -1001,6 +1020,7 @@ async function deliverMessage(
     inReplyTo: string | null;
   },
   session: Session,
+  originalReply: string | null,
 ): Promise<string | undefined> {
   if (!deliveryAdapter) {
     log.warn('No delivery adapter configured, dropping message', { id: msg.id });
@@ -1190,20 +1210,43 @@ async function deliverMessage(
       : withPlatformMessageId(content, msg.content, session.agent_group_id);
   // A row id is unique only within its session's mailbox; the session id makes it unique host-wide.
   const deliveryId = `${session.id}:${msg.id}`;
-  const platformMsgId = await deliveryAdapter.deliver(
-    msg.channelType,
-    msg.platformId,
-    msg.threadId,
-    msg.kind,
-    deliveredContent,
-    files,
-    msg.inReplyTo,
-    assistantName,
-    assistantPrefixSeparator,
-    suppressEmbeds,
-    deliverInstance,
+  const attempt = {
+    sessionId: session.id,
+    agentGroupId: session.agent_group_id,
+    messageId: msg.id,
+    channelType: msg.channelType,
+    platformId: msg.platformId,
+    threadId: msg.threadId,
     deliveryId,
-  );
+    replyTo: originalReply,
+    failureNotice: content.failureNotice === true,
+    textHash:
+      !files?.length && typeof content.text === 'string' && content.text
+        ? createHash('sha256').update(content.text).digest('hex')
+        : undefined,
+  };
+  await recordAttempt({ ...attempt, phase: 'submit' });
+  let platformMsgId: string | undefined;
+  try {
+    platformMsgId = await deliveryAdapter.deliver(
+      msg.channelType,
+      msg.platformId,
+      msg.threadId,
+      msg.kind,
+      deliveredContent,
+      files,
+      msg.inReplyTo,
+      assistantName,
+      assistantPrefixSeparator,
+      suppressEmbeds,
+      deliverInstance,
+      deliveryId,
+    );
+  } catch (err) {
+    await recordAttempt({ ...attempt, phase: 'uncertain' });
+    throw err;
+  }
+  await recordAttempt({ ...attempt, phase: 'ack', receipt: platformMsgId });
   log.info('Message delivered', {
     id: msg.id,
     channelType: msg.channelType,

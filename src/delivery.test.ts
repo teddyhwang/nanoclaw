@@ -49,6 +49,7 @@ import {
   registerDeliveryBatchPreview,
   registerPostDeliveryHook,
   setDeliveryAdapter,
+  setDeliveryJournal,
 } from './delivery.js';
 import {
   createChannelDeliveryAdapter,
@@ -583,13 +584,27 @@ describe('deliverSessionMessages — host-synthesized reply references (2026-10-
     setDeliveryAdapter({
       async deliver(_ct, _pid, _tid, _kind, _content, _files, inReplyTo) {
         replyTargets.push(inReplyTo);
+        expect(attempts).toHaveLength(1);
         return 'plat-1';
       },
     });
-
-    await deliverSessionMessages(session);
-    await deliverSessionMessages(session);
-    unsubscribe();
+    const attempts: unknown[] = [];
+    setDeliveryJournal(async (e) => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      attempts.push(e);
+      if (e.phase === 'ack') throw Error('fixture lost ack');
+    });
+    try {
+      await deliverSessionMessages(session);
+      await deliverSessionMessages(session);
+    } finally {
+      setDeliveryJournal();
+      unsubscribe();
+    }
+    expect(attempts).toMatchObject([
+      { phase: 'submit', replyTo: id, deliveryId: session.id + ':out-nudge-reply' },
+      { phase: 'ack', replyTo: id, receipt: 'plat-1' },
+    ]);
 
     expect(replyTargets).toEqual([null]);
     expect(failed).toEqual([]);
@@ -613,8 +628,19 @@ describe('deliverSessionMessages — host-synthesized reply references (2026-10-
       },
     });
 
-    await deliverSessionMessages(session);
-
+    const stages: unknown[] = [];
+    const off = engineEvents.on('outbound.attempt', (e) => {
+      stages.push(e);
+    });
+    try {
+      await deliverSessionMessages(session);
+    } finally {
+      off();
+    }
+    expect(stages).toMatchObject([
+      { phase: 'submit', messageId: 'out-real-reply', replyTo: id, sessionId: session.id },
+      { phase: 'ack', receipt: 'plat-2', messageId: 'out-real-reply', replyTo: id },
+    ]);
     expect(replyTargets).toEqual([id]);
   });
 });
