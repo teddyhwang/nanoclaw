@@ -1166,8 +1166,10 @@ describe('poll loop integration', () => {
     const provider = new MockProvider({}, undefined, { blockUntilEndNoResult: true });
     const calls: string[] = [];
     const query = provider.query.bind(provider);
+    let started = false;
     provider.query = (input) => {
       const q = query(input);
+      started = true;
       return {
         ...q,
         end: () => {
@@ -1185,7 +1187,9 @@ describe('poll loop integration', () => {
       const ack = getOutboundDb().prepare("SELECT status FROM processing_ack WHERE message_id = 'm-stop'").get() as
         | { status: string }
         | undefined;
-      return ack?.status === 'processing';
+      // The processing claim precedes the provider barrier. Interrupting
+      // before query creation now correctly avoids dispatch altogether.
+      return started && ack?.status === 'processing';
     }, 2000);
 
     requestInterruptShutdown();

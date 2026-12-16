@@ -1,11 +1,12 @@
 import {
   beforeProvider,
+  interruptedInputs,
   type TurnDisposition,
   bindIdentityTurn,
   extendIdentityTurn,
+  followupStillBound,
   hasCommandReceipt,
-  protectedContinuation,
-  protectedResult,
+  currentContinuation,
 } from './turn-identity.js';
 import {
   confirmationGatePaused,
@@ -819,17 +820,35 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
     const releaseIdentity = await bindIdentityTurn(claimed.filter((m) => m.trigger === 1).map((m) => m.id));
     let disposition: TurnDisposition = 'result';
     try {
+      const interrupted = interruptedInputs();
+      if (interrupted.size) {
+        // A completed row or protected host result has its own positive
+        // evidence. Neither reservation nor dispatch is a result. Preserve
+        // the host recovery journal and surface these as failures, never
+        // successful completions or fresh anonymous provider requests.
+        disposition = 'interrupted';
+        for (const m of claimed) {
+          const phase = interrupted.get(m.id);
+          if (!phase) continue;
+          log('Interrupted input: ' + phase + '; not replayed; host reconciliation required');
+          markFailed(m.id);
+        }
+        const pending = claimed.filter((m) => !interrupted.has(m.id)).map((m) => m.id);
+        if (pending.length) releaseProcessing(pending);
+        continue;
+      }
       const batch = scopedClaim(claimed);
       disposition = 'before-provider';
       const ids = batch.map((m) => m.id);
       const routing = extractRouting(batch);
       // A host result is terminal. Never put it, or its originating
       // request, into a provider session, script or command parser.
-      const direct = protectedContinuation();
+      const receipt = currentContinuation();
+      const direct = receipt?.text;
       if (direct || hostResult || (retry && process.env.OPTIMUS_TURN_IDENTITY_FILE)) {
         if (direct && batch.filter((m) => m.trigger === 1).length === 1) {
           await writeMessageOut({
-            id: (protectedResult() ? 'continuation-' : '') + generateId(),
+            id: (receipt?.protectedResult ? 'continuation-' : '') + generateId(),
             in_reply_to: batch.find((m) => m.trigger === 1)!.id,
             kind: 'chat',
             platform_id: routing.platformId,
@@ -837,6 +856,11 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
             thread_id: routing.threadId,
             content: JSON.stringify({ text: direct }),
           });
+        } else {
+          disposition = 'interrupted';
+          log('Protected result unavailable; refusing to acknowledge completion');
+          for (const id of ids) markFailed(id);
+          continue;
         }
         markCompleted(ids);
         disposition = 'result';
@@ -1077,7 +1101,9 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         }
       }
 
+      if (interruptRequested || shuttingDown || config.signal?.aborted) return;
       await beforeProvider();
+      if (interruptRequested || shuttingDown || config.signal?.aborted) return;
       disposition = 'provider-error';
       const query = config.provider.query({
         prompt: promptForQuery,
@@ -1300,7 +1326,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         }
       }
     } finally {
-      await releaseIdentity(interruptRequested || shuttingDown ? 'interrupted' : disposition);
+      await releaseIdentity(interruptRequested || shuttingDown || config.signal?.aborted ? 'interrupted' : disposition);
     }
   }
 }
@@ -2120,9 +2146,14 @@ export async function processQuery(
         }
         // Never push a new addressed input or run its scripts under merely
         // the previous turn's principal. Host selection cannot change actor.
+        const stopped = () => done || interruptRequested || shuttingDown || !!signal?.aborted;
+        if (stopped()) return;
         if (
           process.env.OPTIMUS_TURN_IDENTITY_FILE &&
-          !(await extendIdentityTurn(newMessages.filter((m) => m.trigger === 1).map((m) => m.id)))
+          !(await extendIdentityTurn(
+            newMessages.filter((m) => m.trigger === 1).map((m) => m.id),
+            stopped,
+          ))
         ) {
           if (mayEndDeferredQuery() && !endedForCommand) {
             endedForCommand = true;
@@ -2130,7 +2161,7 @@ export async function processQuery(
           }
           return;
         }
-        if (done) return;
+        if (stopped()) return;
         const newIds = newMessages.map((m) => m.id);
         markProcessing(newIds);
         newMessages = scopedClaim(newMessages, personalStream);
@@ -2166,7 +2197,15 @@ export async function processQuery(
         let skipped: Array<{ id: string; reason: string }> = [];
         // MODULE-HOOK:scheduling-pre-task-followup:start
         const { applyPreTaskScripts } = await import('./scheduling/task-script.js');
+        if (stopped()) {
+          dropUnrunTaskContexts(taskFireContexts, newMessages);
+          return;
+        }
         const preTask = await applyPreTaskScripts(newMessages);
+        if (stopped()) {
+          dropUnrunTaskContexts(taskFireContexts, newMessages);
+          return;
+        }
         keep = preTask.keep;
         skipped = preTask.skipped;
         if (skipped.length > 0) {
@@ -2226,7 +2265,7 @@ export async function processQuery(
         // was awaited. Pushing into a closed stream is wasted work; the
         // claimed messages get released by the host's processing-claim
         // sweep and re-triggered, where they record their fire properly.
-        if (done) {
+        if (stopped()) {
           dropUnrunTaskContexts(taskFireContexts, newMessages);
           return;
         }
@@ -2277,6 +2316,14 @@ export async function processQuery(
         // contexts) — that's fine; it just means no task-attribution
         // change for this push, and earlier pushes' contexts remain
         // eligible for results.
+        if (stopped() || !followupStillBound()) {
+          dropUnrunTaskContexts(taskFireContexts, newMessages);
+          if (!stopped() && !endedForCommand) {
+            endedForCommand = true;
+            query.end();
+          }
+          return;
+        }
         const pushTaskContexts = keep
           .filter((m) => m.kind === 'task' && m.trigger === 1)
           .map((m) => taskFireContexts.find((c) => c.taskId === m.id))
@@ -2299,6 +2346,7 @@ export async function processQuery(
         pushChat.push(pushIsChat);
         pushSuperseded.push(false);
         noteInput();
+        if (stopped()) return;
         query.push(prompt, followupImageBlocks.length > 0 ? followupImageBlocks : undefined);
         archivePrompts.push(prompt);
         const nextRouting = extractRouting(keep);
