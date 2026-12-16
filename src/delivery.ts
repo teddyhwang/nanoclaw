@@ -388,10 +388,19 @@ export function onDeliveryAdapterReady(cb: AdapterReadyCallback): void {
 }
 
 type Attempt = EngineEventMap['outbound.attempt'];
-let deliveryJournal: ((attempt: Attempt) => void) | undefined;
+/** Only the host journal at the pre-submit boundary may retire a row.
+ * Never classify an adapter exception by name, text or retry disposition. */
+export class RetireOutbound extends Error {
+  constructor(readonly reason: 'duplicate' | 'withdrawn' | 'unattributed') {
+    super(reason);
+  }
+}
+class JournalRetired extends Error {}
+type DeliveryJournal = (attempt: Attempt) => void | Promise<void>;
+let deliveryJournal: DeliveryJournal | undefined;
 /** Await host authorization and persistence before adapter dispatch. Once the
  * adapter may have acted, journal errors must never cause a second send. */
-export function setDeliveryJournal(journal?: (attempt: Attempt) => void): void {
+export function setDeliveryJournal(journal?: DeliveryJournal): void {
   deliveryJournal = journal;
 }
 async function recordAttempt(event: Attempt): Promise<void> {
@@ -400,7 +409,10 @@ async function recordAttempt(event: Attempt): Promise<void> {
       throw Error('No protected result verifier');
     await deliveryJournal?.(event);
   } catch (err) {
-    if (event.phase === 'submit') throw err;
+    if (event.phase === 'submit') {
+      if (err instanceof RetireOutbound) throw new JournalRetired(err.reason);
+      throw err;
+    }
     log.error('Delivery journal outcome unavailable', { phase: event.phase });
   }
   emitEngineEvent('outbound.attempt', event);
@@ -609,6 +621,10 @@ async function drainSession(session: Session): Promise<void> {
       await completeDelivery(msg, session, agentGroup, await send, firstDelivery);
       delivered.add(msg.id);
     } catch (err) {
+      if (err instanceof JournalRetired) {
+        await dropSuppressed(agentGroup.id, session, msg, err.message);
+        continue;
+      }
       if (destination !== null) blockedDestinations.add(destination);
       await failDelivery(msg, session, agentGroup, err, attemptRow);
     }
@@ -795,7 +811,9 @@ function parkOverdueDelivery(
       log.info('Overdue message delivery landed', { messageId: msg.id, sessionId: session.id });
     })
     .catch(async (err) => {
-      if (!gaveUp) await failDelivery(msg, session, agentGroup, err, attemptRow);
+      if (gaveUp) return;
+      if (err instanceof JournalRetired) await dropSuppressed(agentGroup.id, session, msg, err.message);
+      else await failDelivery(msg, session, agentGroup, err, attemptRow);
     })
     .finally(() => {
       if (!gaveUp) unparkDelivery(session.id, msg.id);

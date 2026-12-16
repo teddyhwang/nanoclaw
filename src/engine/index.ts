@@ -145,7 +145,7 @@ export {
 // messages (pause notices, system warnings, etc.) via the same adapter
 // the engine uses for normal outbound. Read-only — plugins can't replace
 // the adapter, only call deliver/setTyping on it.
-export { getDeliveryAdapter, setDeliveryJournal, type ChannelDeliveryAdapter } from '../delivery.js';
+export { getDeliveryAdapter, RetireOutbound, setDeliveryJournal, type ChannelDeliveryAdapter } from '../delivery.js';
 
 // Mid-turn stop for host plugins: drop a session's queued outbound
 // (suppressor), wait out an in-flight send and drain once (settle), and end
