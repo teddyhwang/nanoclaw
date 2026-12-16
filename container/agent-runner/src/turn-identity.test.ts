@@ -8,14 +8,52 @@ import {
   beforeProvider,
   bindIdentityTurn,
   extendIdentityTurn,
+  followupStillBound,
   hasCommandReceipt,
   protectedContinuation,
 } from './turn-identity.js';
-import { runPollLoop } from './poll-loop.js';
-import { initTestSessionDb, closeSessionDb, getInboundDb } from './mailbox/sqlite/connection.js';
+import { runPollLoop, requestInterruptShutdown, _resetShutdownStateForTests } from './poll-loop.js';
+import { initTestSessionDb, closeSessionDb, getInboundDb, getOutboundDb } from './mailbox/sqlite/connection.js';
 import { getUndeliveredMessages } from './db/messages-out.js';
 import type { AgentProvider } from './providers/types.js';
 
+it('waits through a missing file but never retries or crosses a replaced dispatch', async () => {
+  for (const mode of ['rename', 'lost', 'released', 'changed', 'other']) {
+    let turnId: string | null = null;
+    let request = '',
+      sends = 0,
+      waits = 0;
+    const release = await bindIdentityTurn(['fixture'], {
+      file: 'fixture',
+      read: () => {
+        if (!turnId || !request) return { turnId, protectDispatch: true, admissionId: 'initial' };
+        if (mode === 'lost' || waits < 2) return null;
+        return {
+          turnId: mode === 'released' ? null : mode === 'other' ? 'other' : turnId,
+          admissionId: mode === 'changed' ? 'replacement' : 'initial',
+          dispatched: request,
+          protectDispatch: true,
+        };
+      },
+      send: async (action, id, _ids, ref) => {
+        if (action === 'identity_turn_begin') turnId = id;
+        if (action === 'identity_provider_start') {
+          request = ref!;
+          sends++;
+        }
+        if (action === 'identity_turn_end') turnId = null;
+      },
+      wait: async () => {
+        waits++;
+      },
+    });
+    const results = await Promise.allSettled([beforeProvider(), beforeProvider()]);
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(mode === 'rename' ? 1 : 0);
+    expect(sends).toBe(1);
+    expect(waits).toBe(mode === 'lost' ? 600 : 2);
+    await release();
+  }
+});
 it('requires current dispatch correlation and reports disposition separately', async () => {
   let turnId: string | null = null,
     dispatched = 'stale',
@@ -183,116 +221,159 @@ it('refuses incompatible host acknowledgement before query', async () => {
     delete process.env.OPTIMUS_TURN_IDENTITY_FILE;
   }
 });
-it('isolates a retry from simultaneous inputs and emits only an original-bound terminal answer', async () => {
-  const file = path.join(root, 'retry.json');
-  process.env.OPTIMUS_TURN_IDENTITY_FILE = file;
-  const inbox = getInboundDb();
-  for (const id of ['other', 'retry'])
-    inbox
-      .prepare("INSERT INTO messages_in(id,kind,timestamp,status,trigger,content) VALUES(?,'chat',?,'pending',1,?)")
-      .run(id, new Date().toISOString(), JSON.stringify({ senderId: 'actor', text: id }));
-  const controller = new AbortController();
-  let queries = 0;
-  const seen = new Set<string>();
-  const host = setInterval(() => {
-    for (const message of getUndeliveredMessages()) {
-      if (message.kind !== 'system' || seen.has(message.id)) continue;
-      seen.add(message.id);
-      const r = JSON.parse(message.content);
-      if (r.action === 'identity_turn_begin') {
-        expect(r.triggerIds).toEqual(['retry']);
-        expect(r.continuationVersion).toBe(2);
-        fs.writeFileSync(
-          file,
-          JSON.stringify({
-            turnId: r.turnId,
-            continuationVersion: 2,
-            protectedContinuations: true,
-            protectedResult: true,
-            continuation: 'answer',
-          }),
-        );
+for (const confirmed of [true, false])
+  it('isolated retry requires an original-bound terminal answer: ' + confirmed, async () => {
+    const file = path.join(root, 'retry.json');
+    process.env.OPTIMUS_TURN_IDENTITY_FILE = file;
+    const inbox = getInboundDb();
+    for (const id of ['other', 'retry'])
+      inbox
+        .prepare("INSERT INTO messages_in(id,kind,timestamp,status,trigger,content) VALUES(?,'chat',?,'pending',1,?)")
+        .run(id, new Date().toISOString(), JSON.stringify({ senderId: 'actor', text: id }));
+    const controller = new AbortController();
+    let queries = 0;
+    const seen = new Set<string>();
+    const host = setInterval(() => {
+      for (const message of getUndeliveredMessages()) {
+        if (message.kind !== 'system' || seen.has(message.id)) continue;
+        seen.add(message.id);
+        const r = JSON.parse(message.content);
+        if (r.action === 'identity_turn_begin') {
+          expect(r.triggerIds).toEqual(['retry']);
+          expect(r.continuationVersion).toBe(2);
+          fs.writeFileSync(
+            file,
+            JSON.stringify({
+              turnId: r.turnId,
+              continuationVersion: 2,
+              protectedContinuations: true,
+              protectedResult: confirmed,
+              continuation: confirmed ? 'answer' : undefined,
+            }),
+          );
+        }
+        if (r.action === 'identity_turn_end') {
+          controller.abort();
+          fs.writeFileSync(file, JSON.stringify({ turnId: null }));
+        }
       }
-      if (r.action === 'identity_turn_end') {
+    }, 5);
+    const provider: AgentProvider = {
+      registerMemorySessionHook() {},
+      isSessionInvalid: () => false,
+      query: () => {
+        queries++;
         controller.abort();
-        fs.writeFileSync(file, JSON.stringify({ turnId: null }));
+        throw Error('unexpected query');
+      },
+    };
+    try {
+      await runPollLoop({ provider, providerName: 'mock', cwd: root, signal: controller.signal });
+      expect(queries).toBe(0);
+      const row = getUndeliveredMessages().find((m) => m.id.startsWith('continuation-'));
+      expect(getOutboundDb().prepare("SELECT status FROM processing_ack WHERE message_id='retry'").get()).toEqual({
+        status: confirmed ? 'completed' : 'failed',
+      });
+      if (!confirmed) {
+        expect(row).toBeUndefined();
+        return;
       }
+      expect(row?.in_reply_to).toBe('retry');
+      expect(JSON.parse(row!.content).text).toBe('answer');
+    } finally {
+      clearInterval(host);
     }
-  }, 5);
-  const provider: AgentProvider = {
-    registerMemorySessionHook() {},
-    isSessionInvalid: () => false,
-    query: () => {
-      queries++;
-      controller.abort();
-      throw Error('unexpected query');
-    },
-  };
-  try {
-    await runPollLoop({ provider, providerName: 'mock', cwd: root, signal: controller.signal });
-    expect(queries).toBe(0);
-    const row = getUndeliveredMessages().find((m) => m.id.startsWith('continuation-'));
-    expect(row?.in_reply_to).toBe('retry');
-    expect(JSON.parse(row!.content).text).toBe('answer');
-  } finally {
-    clearInterval(host);
-  }
-});
-it('the real poll loop binds its selected batch before provider.query and releases it afterward', async () => {
-  const file = path.join(root, 'sender-identity.json');
-  fs.writeFileSync(file, JSON.stringify({ turnId: null }));
-  process.env.OPTIMUS_TURN_IDENTITY_FILE = file;
-  getInboundDb()
-    .prepare(
-      `INSERT INTO messages_in (id, kind, timestamp, status, trigger, content)
+  });
+for (const mode of ['rename', 'cancel', 'uncertain', 'before-dispatch'])
+  it('real cold poll loop: ' + mode, async () => {
+    const file = path.join(root, 'sender-identity.json');
+    fs.writeFileSync(file, JSON.stringify({ turnId: null }));
+    process.env.OPTIMUS_TURN_IDENTITY_FILE = file;
+    getInboundDb()
+      .prepare(
+        `INSERT INTO messages_in (id, kind, timestamp, status, trigger, content)
     VALUES ('trigger-one', 'chat', ?, 'pending', 1, ?)`,
-    )
-    .run(new Date().toISOString(), JSON.stringify({ senderId: 'alice', text: 'hello' }));
-  const controller = new AbortController();
-  let queries = 0;
-  let began = false;
-  let ended = false;
-  const seen = new Set<string>();
-  const host = setInterval(() => {
-    for (const message of getUndeliveredMessages()) {
-      if (message.kind !== 'system' || seen.has(message.id)) continue;
-      seen.add(message.id);
-      const request = JSON.parse(message.content);
-      if (request.action === 'identity_turn_begin') {
-        expect(queries).toBe(0);
-        expect(request.triggerIds).toEqual(['trigger-one']);
-        began = true;
-        fs.writeFileSync(file, JSON.stringify({ turnId: request.turnId, continuationVersion: 2 }));
+      )
+      .run(new Date().toISOString(), JSON.stringify({ senderId: 'alice', text: 'hello' }));
+    const controller = new AbortController();
+    let queries = 0;
+    let began = false;
+    let ended = false;
+    const seen = new Set<string>();
+    const host = setInterval(() => {
+      for (const message of getUndeliveredMessages()) {
+        if (message.kind !== 'system' || seen.has(message.id)) continue;
+        seen.add(message.id);
+        const request = JSON.parse(message.content);
+        if (request.action === 'identity_turn_begin') {
+          expect(queries).toBe(0);
+          expect(request.triggerIds).toEqual(['trigger-one']);
+          began = true;
+          fs.writeFileSync(
+            file,
+            JSON.stringify({
+              turnId: request.turnId,
+              continuationVersion: 2,
+              protectDispatch: true,
+              admissionId: 'principal',
+              interrupted:
+                mode === 'before-dispatch' || mode === 'uncertain' ? [{ id: 'trigger-one', phase: mode }] : undefined,
+            }),
+          );
+        }
+        if (request.action === 'identity_provider_start') {
+          expect(['rename', 'cancel']).toContain(mode);
+          fs.unlinkSync(file);
+          if (mode === 'cancel') controller.abort();
+          setTimeout(
+            () =>
+              fs.writeFileSync(
+                file,
+                JSON.stringify({
+                  turnId: request.turnId,
+                  protectDispatch: true,
+                  admissionId: 'principal',
+                  dispatched: request.requestId,
+                }),
+              ),
+            100,
+          );
+        }
+        if (request.action === 'identity_turn_end') {
+          ended = true;
+          controller.abort();
+          fs.writeFileSync(file, JSON.stringify({ turnId: null }));
+        }
       }
-      if (request.action === 'identity_turn_end') {
-        ended = true;
-        fs.writeFileSync(file, JSON.stringify({ turnId: null }));
-      }
+    }, 5);
+    const provider: AgentProvider = {
+      registerMemorySessionHook() {},
+      isSessionInvalid: () => false,
+      query: () => {
+        expect(began).toBe(true);
+        expect(JSON.parse(fs.readFileSync(file, 'utf8')).turnId).toMatch(/^turn-/);
+        queries++;
+        controller.abort();
+        return { events: (async function* () {})(), push() {}, end() {}, abort() {} };
+      },
+    };
+    try {
+      await runPollLoop({ provider, providerName: 'mock', cwd: root, signal: controller.signal });
+      expect(queries).toBe(mode === 'rename' ? 1 : 0);
+      if (mode === 'uncertain' || mode === 'before-dispatch')
+        expect(
+          getOutboundDb().prepare("SELECT status FROM processing_ack WHERE message_id='trigger-one'").get(),
+        ).toEqual({ status: 'failed' });
+      expect(ended).toBe(true);
+      expect(JSON.parse(fs.readFileSync(file, 'utf8')).turnId).toBeNull();
+    } finally {
+      clearInterval(host);
     }
-  }, 5);
-  const provider: AgentProvider = {
-    registerMemorySessionHook() {},
-    isSessionInvalid: () => false,
-    query: () => {
-      expect(began).toBe(true);
-      expect(JSON.parse(fs.readFileSync(file, 'utf8')).turnId).toMatch(/^turn-/);
-      queries++;
-      controller.abort();
-      return { events: (async function* () {})(), push() {}, end() {}, abort() {} };
-    },
-  };
-  try {
-    await runPollLoop({ provider, providerName: 'mock', cwd: root, signal: controller.signal });
-    expect(queries).toBe(1);
-    expect(ended).toBe(true);
-    expect(JSON.parse(fs.readFileSync(file, 'utf8')).turnId).toBeNull();
-  } finally {
-    clearInterval(host);
-  }
-});
+  });
 
-for (const permit of [true, false])
-  it(`real warm poll loop ${permit ? 'pushes only after acceptance' : 'never pushes refused input'}`, async () => {
+for (const mode of ['accepted', 'refused', 'stop', 'cancel'])
+  it('real warm poll loop ' + mode, async () => {
+    const permit = mode !== 'refused';
     const inbox = getInboundDb();
     inbox.exec(
       "INSERT INTO destinations(name,display_name,type,channel_type,platform_id,agent_group_id) VALUES('channel','Fixture','channel','discord','channel',NULL)",
@@ -325,6 +406,8 @@ for (const permit of [true, false])
         expect(pushes).toBe(0);
         setTimeout(() => {
           accepted = permit;
+          if (mode === 'stop') requestInterruptShutdown();
+          if (mode === 'cancel') controller.abort();
           fs.writeFileSync(
             file,
             JSON.stringify({ turnId: req.turnId, followupRequestId: req.requestId, followupAccepted: permit }),
@@ -368,8 +451,9 @@ for (const permit of [true, false])
     try {
       await runPollLoop({ provider, providerName: 'mock', cwd: root, signal: controller.signal });
       expect(seen).toBe(true);
-      expect(pushes).toBe(permit ? 1 : 0);
+      expect(pushes).toBe(mode === 'accepted' ? 1 : 0);
     } finally {
+      _resetShutdownStateForTests();
       controller.abort();
       clearInterval(host);
     }
@@ -395,6 +479,9 @@ it('warm inputs wait for their own host ACK and cannot use a previous opaque ref
     },
   });
   expect(await extendIdentityTurn(['followup'])).toBe(true);
+  expect(followupStillBound()).toBe(true);
+  snapshot = { turnId: null };
+  expect(followupStillBound()).toBe(false);
   expect(waits).toBe(1);
   await release();
 });
