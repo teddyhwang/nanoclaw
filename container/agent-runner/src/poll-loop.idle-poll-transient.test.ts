@@ -54,9 +54,9 @@ function answeringProvider(onQuery: () => void): AgentProvider {
 it('routes the bound host answer once without querying an unrestricted provider', async () => {
   const controller = new AbortController();
   let calls = 0;
-  const result = spyOn(identity, 'protectedContinuation').mockImplementation(() => {
+  const result = spyOn(identity, 'currentContinuation').mockImplementation(() => {
     controller.abort();
-    return 'Result: 42.';
+    return { text: 'Result: 42.', protectedResult: false };
   });
   try {
     await runPollLoop({
