@@ -97,6 +97,7 @@ import {
   writeSessionContext,
   settlePendingCompletions,
   writeSessionRouting,
+  withExistingMailboxSession,
 } from './session-manager.js';
 import type { AgentGroup, Session } from './types.js';
 
@@ -145,6 +146,7 @@ interface ActiveSessionRuntime {
   deferredFinishScheduled?: boolean;
 }
 
+import { openWriter, stoppedWriter } from './writer-epoch.js';
 const activeContainers = new Map<string, ActiveSessionRuntime>();
 let gatewayUnavailableReason: string | undefined;
 let gatewayAdmissionGeneration = 0;
@@ -734,6 +736,7 @@ function registerRuntime(
     finishedPromise,
     resolveFinished,
   };
+  openWriter(sessionId, runtime, adopted);
   activeContainers.set(sessionId, runtime);
   return runtime;
 }
@@ -906,6 +909,7 @@ async function finish(sessionId: string, runtime: ActiveSessionRuntime, failure?
         staleIncarnation: runtime.claimIncarnation,
       });
       if (activeContainers.get(sessionId) === runtime) {
+        await stoppedWriter(sessionId, runtime, async () => false);
         activeContainers.delete(sessionId);
       }
       return;
@@ -914,6 +918,13 @@ async function finish(sessionId: string, runtime: ActiveSessionRuntime, failure?
 
   try {
     await runtime.handle.stop(runtime.stopReason ?? 'runtime-ended');
+    await stoppedWriter(sessionId, runtime, () =>
+      withExistingMailboxSession(
+        runtime.handle.key.agentGroupId,
+        sessionId,
+        (box) => box.hasOrdinaryRows?.() === false,
+      ),
+    );
     runtime.teardownIncomplete = false;
   } catch (err) {
     runtime.teardownIncomplete = true;

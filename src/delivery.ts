@@ -236,6 +236,11 @@ export function registerOutboundSuppressor(fn: OutboundSuppressor): () => void {
   };
 }
 
+/** Same Stop veto for a host-owned direct post. Unlike normal delivery,
+ * any error here must withhold this optional recovery. No transport access. */
+export function hostPostAllowed(session: Session, row: OutboundMessage) {
+  return outboundSuppressors.every((suppress) => suppress(row, session) === null);
+}
 function suppressionReason(msg: OutboundMessage, session: Session): string | null {
   for (const suppress of outboundSuppressors) {
     try {
@@ -387,6 +392,7 @@ export function onDeliveryAdapterReady(cb: AdapterReadyCallback): void {
   }
 }
 
+import { inWriter, revokeWriter } from './writer-epoch.js';
 type Attempt = EngineEventMap['outbound.attempt'];
 /** Only the host journal at the pre-submit boundary may retire a row.
  * Never classify an adapter exception by name, text or retry disposition. */
@@ -407,6 +413,7 @@ async function recordAttempt(event: Attempt): Promise<void> {
   try {
     if (event.phase === 'submit' && event.messageId.startsWith('continuation-') && !deliveryJournal)
       throw Error('No protected result verifier');
+    if (event.phase === 'submit') revokeWriter(event.sessionId);
     await deliveryJournal?.(event);
   } catch (err) {
     if (event.phase === 'submit') {
@@ -538,7 +545,9 @@ async function drainSession(session: Session): Promise<void> {
   try {
     const existing = await withExistingMailboxSession(agentGroup.id, session.id, (mailbox) => {
       const delivered = mailbox.getDeliveredIds();
-      return {
+      // Invalidate before the first await, including rows held in a drain
+      // after a supervised runner has gone away.
+      const captured = {
         delivered,
         // Paged, so held rows at the head never hide later ones (system
         // rows such as identity_turn_begin above all): readUndelivered. A
@@ -547,6 +556,8 @@ async function drainSession(session: Session): Promise<void> {
           (candidate) => !parked.has(candidate.id),
         ),
       };
+      if (captured.pending.some((row) => row.kind !== 'system')) revokeWriter(session.id);
+      return captured;
     });
     if (!existing) return;
     ({ delivered, pending } = existing);
@@ -1049,7 +1060,7 @@ async function deliverMessage(
 
   // System actions — handle internally (cli_request, etc.)
   if (msg.kind === 'system') {
-    await handleSystemAction(content, session, { messageId: msg.id });
+    await inWriter(session.id, () => handleSystemAction(content, session, { messageId: msg.id }));
     return;
   }
 

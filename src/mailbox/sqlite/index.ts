@@ -203,6 +203,7 @@ function getTaskStats(db: Database.Database, seriesId: string): TaskStats {
   };
 }
 
+import { directWrite } from '../../writer-epoch.js';
 export function wrapSqliteInbound(db: Database.Database, nextSequence = () => nextEvenAcross(db)): InboundMailbox {
   return {
     setRouting: (routing) => {
@@ -649,9 +650,35 @@ export class SqliteAgentMailbox implements AgentMailbox {
       // direct outbound writes scan messages_out) — the host must never read
       // the container-owned outbound.db just to insert an inbound row; the
       // two-DB split exists to avoid exactly that cross-mount coupling.
+      const out = wrapSqliteOutbound(readableOutbound, writableOutbound, undefined, inbound);
       return await action({
         ...wrapSqliteInbound(inbound),
-        ...wrapSqliteOutbound(readableOutbound, writableOutbound, undefined, inbound),
+        ...out,
+        // A veto only. Never authorize from content, reply ids or a runner claim.
+        hasOrdinaryRows: () => {
+          // Match the actual JSON decoder used by delivery. Never page past
+          // unbounded history; ambiguity or oversize means not exclusive.
+          const rows = readableOutbound()
+            .prepare(
+              "SELECT CASE WHEN kind='system' AND typeof(content)='text' AND octet_length(content)<=4096 THEN content END FROM messages_out LIMIT 65",
+            )
+            .pluck()
+            .all();
+          return (
+            rows.length > 64 ||
+            rows.some(
+              (value) =>
+                typeof value !== 'string' ||
+                ![
+                  'identity_turn_begin',
+                  'identity_turn_end',
+                  'identity_provider_start',
+                  'identity_turn_followup',
+                ].includes(JSON.parse(value)?.action),
+            )
+          );
+        },
+        writeDirect: (message) => directWrite(key.sessionId, () => out.writeDirect(message)),
       });
     } finally {
       inbound.close();

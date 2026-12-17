@@ -921,6 +921,7 @@ async function runMailboxSession<T>(
  * because across a VM file share (Docker Desktop) the two writers can't see each
  * other's locks and writes get lost.
  */
+import { directWrite } from './writer-epoch.js';
 export function writeOutboundDirect(
   agentGroupId: string,
   sessionId: string,
@@ -933,7 +934,9 @@ export function writeOutboundDirect(
     content: string;
   },
 ): Promise<void> {
-  return withMailboxSession(agentGroupId, sessionId, (mailbox) => mailbox.writeDirect(message));
+  return directWrite(sessionId, () =>
+    withMailboxSession(agentGroupId, sessionId, (mailbox) => mailbox.writeDirect(message)),
+  );
 }
 
 /**

@@ -145,7 +145,13 @@ export {
 // messages (pause notices, system warnings, etc.) via the same adapter
 // the engine uses for normal outbound. Read-only — plugins can't replace
 // the adapter, only call deliver/setTyping on it.
-export { getDeliveryAdapter, RetireOutbound, setDeliveryJournal, type ChannelDeliveryAdapter } from '../delivery.js';
+export {
+  getDeliveryAdapter,
+  hostPostAllowed,
+  RetireOutbound,
+  setDeliveryJournal,
+  type ChannelDeliveryAdapter,
+} from '../delivery.js';
 
 // Mid-turn stop for host plugins: drop a session's queued outbound
 // (suppressor), wait out an in-flight send and drain once (settle), and end
@@ -367,6 +373,7 @@ export {
 } from '../modules/permissions/channel-approval.js';
 export type { UserRole } from '../types.js';
 
+export { reserveWriter, revokeWriter } from '../writer-epoch.js';
 export { addSpawnAdmissionGuard, type SpawnAdmissionGuard } from './spawn-admission.js';
 
 export { addTaskMaterializationGuard, type TaskMaterializationGuard } from './task-materialization.js';

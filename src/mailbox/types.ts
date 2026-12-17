@@ -254,6 +254,7 @@ export interface OutboundMailbox {
       after?: string;
     },
   ): OutboundMessage[];
+  hasOrdinaryRows?(): boolean;
   writeDirect(message: DirectOutboundMessage): Promise<void>;
   getOutboundHistory(limit: number): MailboxHistoryMessage[];
   getTopLevelOutbound(limit: number): MailboxTimelineMessage[];
