@@ -23,6 +23,8 @@ vi.mock('./drivers/index.js', () => ({
 import {
   abortGatewaySessionObservers,
   adoptRunningSessions,
+  startClaimedRuntime,
+  claimSessionRun,
   getContainerActivityFloorMs,
   getContainerStartedAtMs,
   _setFinishFenceScheduleForTesting,
@@ -38,6 +40,7 @@ const ensure = vi.fn(async (_input: GatewaySessionInput) => ({
   release,
 }));
 const reapOrphans = vi.fn(async () => {});
+import { reserveWriter } from './writer-epoch.js';
 import { getSessionClaim } from './db/coordination.js';
 import { initTestDb, closeDb, runMigrations, createAgentGroup, createSession } from './db/index.js';
 
@@ -148,6 +151,35 @@ afterEach(async () => {
 });
 
 describe('session claim lifecycle', () => {
+  it('immediately fences deferred teardown', async () => {
+    const id = 'sess-1',
+      handle = fakeHandle(id, 'owned', { stopFiresTerminal: false });
+    const inc = await claimSessionRun(id, handle.name);
+    const start = vi.spyOn(handle, 'start');
+    const stop = vi.spyOn(handle, 'stop').mockResolvedValueOnce(undefined).mockRejectedValueOnce(Error('busy'));
+    _setFinishFenceScheduleForTesting([], 25);
+    try {
+      const runtime = await startClaimedRuntime(
+        handle,
+        { controller: new AbortController(), lease: await ensure({} as GatewaySessionInput) },
+        inc!,
+        () => {},
+        () => {},
+      );
+      expect(start).toHaveBeenCalled();
+      const run = reserveWriter(id)!;
+      expect(await run.verified()).toBe(true);
+      killContainer(id, 'idle-timeout');
+      expect(run.current()).toBe(false);
+      await runtime.finished;
+      expect(stop).toHaveBeenCalledTimes(2);
+      expect(release).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(release).toHaveBeenCalledTimes(1));
+      expect(reserveWriter(id)).toBeUndefined();
+    } finally {
+      _setFinishFenceScheduleForTesting();
+    }
+  });
   it('an adopted runtime keeps the container start as its activity clock, not the adoption', async () => {
     const createdAt = Date.now() - 60 * 60 * 1000;
     snapshots.push({
@@ -156,6 +188,7 @@ describe('session claim lifecycle', () => {
       startedAtMs: createdAt,
     } as SupervisedSnapshot);
     await adoptRunningSessions();
+    expect(reserveWriter('sess-1')).toBeUndefined();
     expect(getContainerStartedAtMs('sess-1')).toBe(createdAt);
     expect(getContainerActivityFloorMs('sess-1')).toBe(createdAt);
   });

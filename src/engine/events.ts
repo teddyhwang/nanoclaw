@@ -10,6 +10,7 @@
  * registered (zero overhead for the standalone v2 case).
  */
 import { log } from '../log.js';
+import { inWriter } from '../writer-epoch.js';
 import type { InboundEvent } from '../channels/adapter.js';
 import type { Session } from '../types.js';
 
@@ -286,7 +287,14 @@ export const engineEvents: EngineEventBus = {
     if (!set || set.size === 0) return;
     for (const handler of set) {
       try {
-        const r = handler(payload);
+        // Runtime-originated callbacks can outlive the supervised process.
+        // A fresh inbound event, by contrast, is never attributed to an old turn.
+        const r =
+          (event.startsWith('container.') || event.startsWith('tool.')) &&
+          'sessionId' in payload &&
+          typeof payload.sessionId === 'string'
+            ? inWriter(payload.sessionId, () => handler(payload))
+            : handler(payload);
         if (r && typeof (r as Promise<void>).then === 'function') {
           (r as Promise<void>).catch((err) => {
             log.error('engine event handler threw', { event, err });

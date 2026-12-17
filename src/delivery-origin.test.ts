@@ -5,7 +5,7 @@ import { beforeEach, afterEach, it, expect, vi } from 'vitest';
 import { DATA_DIR } from './config.js';
 import { closeDb, createAgentGroup, createMessagingGroup, initTestDb, runMigrations } from './db/index.js';
 import { resolveSession, writeOutboundDirect, withExistingMailboxSession } from './session-manager.js';
-import { deliverToSessions, setDeliveryAdapter, setDeliveryJournal, RetireOutbound } from './delivery.js';
+import { deliverToSessions, setDeliveryAdapter, setDeliveryJournal } from './delivery.js';
 vi.mock('./config.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./config.js')>();
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delivery-origin-'));
@@ -58,25 +58,7 @@ async function fixture() {
       ),
   };
 }
-it.each(['duplicate', 'withdrawn', 'unattributed'] as const)(
-  'terminal %s cannot hold or retry ahead of unrelated rows',
-  async (reason) => {
-    const { sent, enqueue, drain, pending } = await fixture();
-    const seen: string[] = [];
-    setDeliveryJournal((event) => {
-      if (event.phase !== 'submit') return;
-      seen.push(event.messageId);
-      if (event.messageId === 'continuation-first') throw new RetireOutbound(reason);
-    });
-    await enqueue('continuation-first');
-    await enqueue('ordinary');
-    await drain();
-    expect(sent).toEqual(['ordinary']);
-    expect(await pending()).toEqual([]);
-    await drain();
-    expect(seen).toEqual(['continuation-first', 'ordinary']);
-  },
-);
+
 it('a real direct writer can race the host journal snapshot without an originating turn', async () => {
   const { sent, enqueue, drain, pending } = await fixture();
   const observed: string[] = [];

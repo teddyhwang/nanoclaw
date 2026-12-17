@@ -146,7 +146,7 @@ interface ActiveSessionRuntime {
   deferredFinishScheduled?: boolean;
 }
 
-import { openWriter, stoppedWriter } from './writer-epoch.js';
+import { startingWriter, openWriter, stoppedWriter, closingWriter, revokeWriter, inWriter } from './writer-epoch.js';
 const activeContainers = new Map<string, ActiveSessionRuntime>();
 let gatewayUnavailableReason: string | undefined;
 let gatewayAdmissionGeneration = 0;
@@ -173,7 +173,7 @@ function claimantId(): string {
  * lease-expired, or unknown (older claimant-id schemes) stays takeover-able:
  * a crashed claimant must never wedge a session.
  */
-async function claimSessionRun(sessionId: string, containerRef: string): Promise<number | null> {
+export async function claimSessionRun(sessionId: string, containerRef: string): Promise<number | null> {
   const current = await getSessionClaim(sessionId);
   const self = claimantId();
   if (current?.claimed_by && current.claimed_by !== self) {
@@ -646,20 +646,11 @@ async function spawnContainer(session: Session): Promise<void> {
     await releaseGatewaySession(gatewaySession, { kind: 'session-ended', reason: 'driver-prepare-failed' });
     throw err;
   }
-  const runtime = registerRuntime(session.id, handle, gatewaySession, containerName, false);
-  runtime.claimIncarnation = claimIncarnation;
-
-  await armSessionLifecycle({
+  await startClaimedRuntime(
     handle,
-    onTerminal: (failure) => {
-      void finishAndResolve(session.id, runtime, failure);
-    },
-    afterStart: async () => {
-      verifySharedStateSources(mounts);
-      await markContainerRunning(session.id);
-      emitEngineEvent('container.spawn', { sessionId: session.id, agentGroupId: agentGroup.id });
-    },
-    beforeStart: () => {
+    gatewaySession,
+    claimIncarnation,
+    () => {
       if (
         gatewayUnavailableReason ||
         admissionGeneration !== gatewayAdmissionGeneration ||
@@ -671,20 +662,68 @@ async function spawnContainer(session: Session): Promise<void> {
         throw new Error('Gateway session became unavailable before agent start');
       }
     },
-    onFailure: async () => {
-      if (!runtime.stopReason) {
-        runtime.stopReason = 'start-failed';
-        try {
-          await handle.stop('start-failed');
-        } catch (err) {
-          runtime.teardownIncomplete = true;
-          log.error('Failed to clean up session after start failure', { sessionId: session.id, err });
+    () => verifySharedStateSources(mounts),
+  );
+}
+// Internal driver boundary. Test doubles replace only the supervised handle and gateway.
+export async function startClaimedRuntime(
+  handle: SupervisedHandle,
+  gatewaySession: GatewaySessionControl,
+  claimIncarnation: number,
+  beforeStart: () => void,
+  verify: () => void,
+) {
+  const session = { id: handle.key.sessionId },
+    containerName = handle.name;
+  const held = async () => {
+    const claim = await getSessionClaim(session.id);
+    return (
+      claim?.incarnation === claimIncarnation &&
+      claim.claimed_by === claimantId() &&
+      claim.container_ref === containerName &&
+      !claim.stop_intent
+    );
+  };
+  const runtime = registerRuntime(session.id, handle, gatewaySession, containerName, false);
+  runtime.claimIncarnation = claimIncarnation;
+
+  await startingWriter(session.id, claimIncarnation, () =>
+    armSessionLifecycle({
+      handle,
+      onTerminal: (failure) => {
+        void finishAndResolve(session.id, runtime, failure);
+      },
+      afterStart: async () => {
+        verify();
+        await markContainerRunning(session.id);
+        if (
+          (await held().catch(() => false)) &&
+          !runtime.finished &&
+          !runtime.stopReason &&
+          activeContainers.get(session.id) === runtime
+        )
+          openWriter(session.id, runtime, claimIncarnation, held);
+        else revokeWriter(session.id);
+        emitEngineEvent('container.spawn', { sessionId: session.id, agentGroupId: handle.key.agentGroupId });
+      },
+      beforeStart,
+      onFailure: async () => {
+        revokeWriter(session.id);
+        if (!runtime.stopReason) {
+          runtime.stopReason = 'start-failed';
+          try {
+            await handle.stop('start-failed');
+          } catch (err) {
+            runtime.teardownIncomplete = true;
+            log.error('Failed to clean up session after start failure', { sessionId: session.id, err });
+          }
         }
-      }
-      if (!runtime.finished) await finishAndResolve(session.id, runtime);
-      await runtime.finishedPromise;
-    },
-  });
+        if (!runtime.finished) await finishAndResolve(session.id, runtime);
+        await runtime.finishedPromise;
+      },
+    }),
+  );
+  return { finished: runtime.finishedPromise };
 }
 
 /**
@@ -736,7 +775,7 @@ function registerRuntime(
     finishedPromise,
     resolveFinished,
   };
-  openWriter(sessionId, runtime, adopted);
+  if (adopted) revokeWriter(sessionId);
   activeContainers.set(sessionId, runtime);
   return runtime;
 }
@@ -824,6 +863,7 @@ async function finishAndResolve(
 ): Promise<void> {
   if (runtime.finished) return;
   runtime.finished = true;
+  closingWriter(sessionId, runtime);
   if (activeContainers.get(sessionId) !== runtime) {
     log.warn('Ignoring stale session finish — a newer runtime is registered', {
       sessionId,
@@ -855,6 +895,7 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 function scheduleDeferredFinish(sessionId: string, runtime: ActiveSessionRuntime, failure?: SessionFailure): void {
   if (runtime.deferredFinishScheduled) return;
   runtime.deferredFinishScheduled = true;
+  revokeWriter(sessionId);
   const timer = setTimeout(() => {
     runtime.deferredFinishScheduled = false;
     finish(sessionId, runtime, failure).catch((err: unknown) => {
@@ -879,6 +920,13 @@ async function finish(sessionId: string, runtime: ActiveSessionRuntime, failure?
       if (attempt > 0) await sleep(fenceRetryDelaysMs[attempt - 1]);
       try {
         const claim = await getSessionClaim(sessionId);
+        if (
+          !claim ||
+          claim.claimed_by !== claimantId() ||
+          claim.stop_intent ||
+          claim.container_ref !== runtime.containerName
+        )
+          revokeWriter(sessionId);
         fenced = claim !== undefined && claim.incarnation !== runtime.claimIncarnation;
         break;
       } catch (err) {
@@ -918,13 +966,7 @@ async function finish(sessionId: string, runtime: ActiveSessionRuntime, failure?
 
   try {
     await runtime.handle.stop(runtime.stopReason ?? 'runtime-ended');
-    await stoppedWriter(sessionId, runtime, () =>
-      withExistingMailboxSession(
-        runtime.handle.key.agentGroupId,
-        sessionId,
-        (box) => box.hasOrdinaryRows?.() === false,
-      ),
-    );
+
     runtime.teardownIncomplete = false;
   } catch (err) {
     runtime.teardownIncomplete = true;
@@ -936,6 +978,7 @@ async function finish(sessionId: string, runtime: ActiveSessionRuntime, failure?
   try {
     await markContainerStopped(sessionId);
   } catch (err) {
+    revokeWriter(sessionId);
     log.error('Failed to record stopped container', { sessionId, containerName, err });
   }
   try {
@@ -976,15 +1019,40 @@ async function finish(sessionId: string, runtime: ActiveSessionRuntime, failure?
       reason: runtime.stopReason ?? (failure ? `runtime-${failure.kind}` : 'runtime-ended'),
     });
   } catch (err) {
+    revokeWriter(sessionId);
     log.error('Gateway session release failed', { sessionId, containerName, err });
   }
   for (const callback of runtime.exitCallbacks) {
     try {
-      callback();
+      inWriter(sessionId, callback);
     } catch (err) {
+      revokeWriter(sessionId);
       log.error('Container exit callback failed', { sessionId, containerName, err });
     }
   }
+  await stoppedWriter(sessionId, runtime, async (trigger) => {
+    if (
+      !trigger ||
+      (runtime.stopReason !== undefined && !['idle-timeout', 'idle'].includes(runtime.stopReason)) ||
+      failure ||
+      runtime.teardownIncomplete ||
+      runtime.adopted ||
+      activeContainers.has(sessionId)
+    )
+      return false;
+    const claim = await getSessionClaim(sessionId);
+    if (!claim || claim.incarnation !== runtime.claimIncarnation || claim.claimed_by !== null || claim.stop_intent)
+      return false;
+    return withExistingMailboxSession(runtime.handle.key.agentGroupId, sessionId, (box) => {
+      const acks = box.getTerminalProcessingAcks();
+      box.applyProcessingAcks(acks);
+      return (
+        box.hasOrdinaryRows?.() === false &&
+        acks.some((a) => a.messageId === trigger && (a.status === 'completed' || a.status === 'failed')) &&
+        !box.getProcessingClaims().length
+      );
+    });
+  });
 }
 
 function containerStopEventReason(
@@ -1023,6 +1091,8 @@ export function killContainer(
     entry.exitCallbacks.push(onExit);
   }
 
+  closingWriter(sessionId, entry);
+  if (options?.interrupt) revokeWriter(sessionId);
   entry.stopReason = reason;
   log.info('Killing container', {
     sessionId,
@@ -1050,6 +1120,7 @@ export function killContainer(
       if (!entry.finished) void finishAndResolve(sessionId, entry, undefined);
     },
     (err: unknown) => {
+      revokeWriter(sessionId);
       entry.teardownIncomplete = true;
       log.error('Failed to stop session', { sessionId, reason, err });
       if (!entry.finished) void finishAndResolve(sessionId, entry, undefined);
