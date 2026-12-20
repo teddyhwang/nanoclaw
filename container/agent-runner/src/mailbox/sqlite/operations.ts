@@ -1,3 +1,4 @@
+import { evidence } from '../../execution-evidence.js';
 import type { Database } from 'bun:sqlite';
 
 import { getOutboundDb, withInboundDb } from './connection.js';
@@ -76,7 +77,7 @@ export function sqliteGetPendingMessages(isFirstPoll: boolean, requestedLimit: n
     const staleAccumulateCutoff = new Date(Date.now() - STALE_ACCUMULATE_AGE_MS).toISOString();
     const parameters = includeOnWake ? [isFirstPoll ? 1 : 0, staleAccumulateCutoff] : [staleAccumulateCutoff];
 
-    return inbound
+    const rows = inbound
       .prepare(
         `SELECT rowid AS _rowid, * FROM messages_in
          WHERE status = 'pending'
@@ -86,8 +87,11 @@ export function sqliteGetPendingMessages(isFirstPoll: boolean, requestedLimit: n
            AND (trigger = 1 OR datetime(timestamp) >= datetime(${cutoffParameter}))`,
       )
       .all(...parameters) as PendingMessageRow[];
+    if (rows.length) evidence.observe(inbound, rows);
+    return rows;
   });
   if (pending.length === 0) return [];
+  evidence.bind(getOutboundDb());
 
   // Claim filtering is deliberately before both cap phases. Acknowledged rows
   // can remain pending in inbound.db until the next host sweep.
@@ -336,15 +340,13 @@ export function sqliteGetMessageIdBySeq(sequence: number): string | null {
   if (inboundRow) return inboundRow.id;
 
   const outboundRow = getOutboundDb().prepare('SELECT id FROM messages_out WHERE seq = ?').get(sequence) as
-    | { id: string }
-    | undefined;
+    { id: string } | undefined;
   if (!outboundRow) return null;
 
   const delivered = withInboundDb(
     (inbound) =>
       inbound.prepare('SELECT platform_message_id FROM delivered WHERE message_out_id = ?').get(outboundRow.id) as
-        | { platform_message_id: string | null }
-        | undefined,
+        { platform_message_id: string | null } | undefined,
   );
   return delivered?.platform_message_id || outboundRow.id;
 }
@@ -353,8 +355,7 @@ export function sqliteGetReplyTargetMessageIdBySeq(sequence: number): string | n
   const inboundRow = withInboundDb(
     (inbound) =>
       inbound.prepare('SELECT id, kind, content FROM messages_in WHERE seq = ?').get(sequence) as
-        | { id: string; kind: string; content: string | null }
-        | undefined,
+        { id: string; kind: string; content: string | null } | undefined,
   );
   if (inboundRow) return isPlatformReplyTarget(inboundRow) ? inboundRow.id : null;
 
@@ -376,8 +377,7 @@ export function sqliteGetDeliveryStatus(messageOutId: string): 'delivered' | 'fa
   const row = withInboundDb(
     (inbound) =>
       inbound.prepare('SELECT status FROM delivered WHERE message_out_id = ?').get(messageOutId) as
-        | { status: string }
-        | undefined,
+        { status: string } | undefined,
   );
   if (!row) return null;
   return row.status === 'failed' ? 'failed' : 'delivered';
@@ -389,16 +389,14 @@ export function sqliteGetRoutingBySeq(
   const inbound = withInboundDb(
     (db) =>
       db.prepare('SELECT channel_type, platform_id, thread_id FROM messages_in WHERE seq = ?').get(sequence) as
-        | { channel_type: string | null; platform_id: string | null; thread_id: string | null }
-        | undefined,
+        { channel_type: string | null; platform_id: string | null; thread_id: string | null } | undefined,
   );
   if (inbound) return inbound;
   return (
     (getOutboundDb()
       .prepare('SELECT channel_type, platform_id, thread_id FROM messages_out WHERE seq = ?')
       .get(sequence) as
-      | { channel_type: string | null; platform_id: string | null; thread_id: string | null }
-      | undefined) ?? null
+      { channel_type: string | null; platform_id: string | null; thread_id: string | null } | undefined) ?? null
   );
 }
 
@@ -417,8 +415,7 @@ export function sqliteGetLatestInboundRoute(
            LIMIT 1`,
         )
         .get(channelType, platformId) as
-        | { id: string; kind: string; thread_id: string | null; content: string | null }
-        | undefined,
+        { id: string; kind: string; thread_id: string | null; content: string | null } | undefined,
   );
   // The newest waking row keeps its thread; a host-synthesized one is not a
   // platform message, so it yields no reply target (never an older one).
@@ -543,8 +540,7 @@ export function sqliteGetSessionRouting(): SessionRouting {
     const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'session_routing'").get();
     if (!exists) return null;
     return db.prepare('SELECT channel_type, platform_id, thread_id FROM session_routing WHERE id = 1').get() as
-      | { channel_type: string | null; platform_id: string | null; thread_id: string | null }
-      | undefined;
+      { channel_type: string | null; platform_id: string | null; thread_id: string | null } | undefined;
   });
   if (row === null) return { channelType: null, platformId: null, threadId: null };
   return parseSessionRoutingRecord({
@@ -556,8 +552,7 @@ export function sqliteGetSessionRouting(): SessionRouting {
 
 export function sqliteGetState(key: string): StateValue | undefined {
   const row = getOutboundDb().prepare('SELECT value, updated_at FROM session_state WHERE key = ?').get(key) as
-    | { value: string; updated_at: string }
-    | undefined;
+    { value: string; updated_at: string } | undefined;
   if (!row) return undefined;
   const record = parseStateRecord({ key, value: row.value, updatedAt: sqliteTimestamp(row.updated_at) });
   return { value: record.value, updatedAt: record.updatedAt };
@@ -629,8 +624,7 @@ export function sqliteFindByRouting(channelType: string, platformId: string): De
   const row = withInboundDb((db) =>
     channelType === 'agent'
       ? (db.prepare("SELECT * FROM destinations WHERE type = 'agent' AND agent_group_id = ?").get(platformId) as
-          | DestinationRow
-          | undefined)
+          DestinationRow | undefined)
       : (db
           .prepare("SELECT * FROM destinations WHERE type = 'channel' AND channel_type = ? AND platform_id = ?")
           .get(channelType, platformId) as DestinationRow | undefined),

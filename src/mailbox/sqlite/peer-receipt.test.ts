@@ -6,7 +6,8 @@ import { afterEach, beforeEach, expect, it } from 'vitest';
 
 import type { InboundMessage } from '../types.js';
 import { wrapSqliteInbound } from './index.js';
-import { ensureSchema, openInboundDb } from './session-db.js';
+import { ensureSchema, insertMessage, openInboundDb } from './session-db.js';
+import { materializeTaskOccurrence } from './tasks.js';
 
 const message: InboundMessage = {
   id: 'first',
@@ -46,6 +47,92 @@ function rows() {
 function hasTable() {
   return !!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'peer_delivery_receipts'").get();
 }
+
+const EVIDENCE =
+  'CREATE TABLE evidence_admission_v1 (seq INTEGER PRIMARY KEY, binding TEXT UNIQUE NOT NULL, occurrence TEXT NOT NULL, revision TEXT, due_ms INTEGER, admitted_ms INTEGER NOT NULL)';
+function failEvidence(mode: 'ROLLBACK' | 'ABORT') {
+  db.exec(`CREATE TABLE IF NOT EXISTS ${EVIDENCE.slice('CREATE TABLE '.length)}`);
+  db.exec('DROP TRIGGER IF EXISTS fail_evidence');
+  db.exec(
+    `CREATE TRIGGER fail_evidence BEFORE INSERT ON evidence_admission_v1 BEGIN SELECT RAISE(${mode}, 'forced'); END`,
+  );
+}
+const admissions = () => db.prepare('SELECT COUNT(*) FROM evidence_admission_v1').pluck().get() as number;
+
+it('an evidence error that rolls back a whole transaction never orphans a peer receipt', async () => {
+  failEvidence('ROLLBACK');
+  const inbound = wrapSqliteInbound(db);
+  expect(await inbound.insertMessage(message, receipt)).toBe(true);
+  expect(db.inTransaction).toBe(false);
+  expect(rows()).toEqual([{ id: 'first', seq: 2 }]);
+  expect(inbound.getPeerReceipt(receipt.key)).toMatchObject({ messageId: 'first' });
+  expect(admissions()).toBe(0);
+  expect(await inbound.insertMessage(retry, receipt)).toBe(false);
+});
+
+const occurrence = (id: string) => ({
+  id,
+  seriesId: 'series',
+  kind: 'task' as const,
+  content: '{}',
+  platformId: null,
+  channelType: null,
+  threadId: null,
+  scheduledFor: '2026-01-01T00:00:00.000Z',
+});
+const tasks = () => db.prepare("SELECT id FROM messages_in WHERE kind = 'task' ORDER BY seq").pluck().all();
+
+it('materializeTaskOccurrence: evidence error keeps the task; whole-transaction rollback is surfaced, never hidden', () => {
+  failEvidence('ABORT');
+  materializeTaskOccurrence(db, occurrence('t1'));
+  expect(tasks()).toEqual(['t1']);
+  failEvidence('ROLLBACK');
+  expect(() => materializeTaskOccurrence(db, occurrence('t2'))).toThrow(/forced/);
+  expect(db.inTransaction).toBe(false);
+  expect(tasks()).toEqual(['t1']);
+  expect(admissions()).toBe(0);
+});
+
+it("inside a caller's transaction no evidence is written and the caller's rollback stays authoritative", () => {
+  failEvidence('ROLLBACK');
+  db.transaction(() => {
+    expect(insertMessage(db, message)).toBe(true);
+    materializeTaskOccurrence(db, occurrence('t1'));
+  })();
+  expect(rows()).toHaveLength(2);
+  expect(admissions()).toBe(0);
+  db.exec('DROP TRIGGER fail_evidence');
+  expect(() =>
+    db.transaction(() => {
+      insertMessage(db, retry);
+      throw new Error('caller abort');
+    })(),
+  ).toThrow(/caller abort/);
+  expect(rows()).toHaveLength(2);
+  expect(admissions()).toBe(0);
+});
+
+it('peer admission is recorded only after message and receipt commit', async () => {
+  const inbound = wrapSqliteInbound(db);
+  expect(await inbound.insertMessage(message, receipt)).toBe(true);
+  expect(admissions()).toBe(1);
+  expect(inbound.getPeerReceipt(receipt.key)).toMatchObject({ messageId: 'first' });
+});
+
+it('normal path: statement-level evidence error keeps the message; a whole-transaction rollback is surfaced', async () => {
+  const inbound = wrapSqliteInbound(db);
+  failEvidence('ABORT');
+  expect(await inbound.insertMessage(message)).toBe(true);
+  expect(rows()).toEqual([{ id: 'first', seq: 2 }]);
+  failEvidence('ROLLBACK');
+  await expect(Promise.resolve().then(() => inbound.insertMessage(retry))).rejects.toThrow(/forced/);
+  expect(db.inTransaction).toBe(false);
+  expect(rows()).toEqual([{ id: 'first', seq: 2 }]);
+  expect(admissions()).toBe(0);
+  db.exec('DROP TRIGGER fail_evidence');
+  expect(await inbound.insertMessage(retry)).toBe(true);
+  expect(admissions()).toBe(1);
+});
 
 it('persists only emission metadata across reopen and deduplicates independently of retry ids and status', async () => {
   const inbound = wrapSqliteInbound(db);

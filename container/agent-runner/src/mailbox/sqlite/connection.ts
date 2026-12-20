@@ -457,7 +457,9 @@ export function initTestSessionDb(): { inbound: Database; outbound: Database } {
   return { inbound: _inbound, outbound: _outbound };
 }
 
+import { evidence } from '../../execution-evidence.js';
 export function closeSessionDb(): void {
+  evidence.reset();
   _inbound?.close();
   _inbound = null;
   _testMode = false;

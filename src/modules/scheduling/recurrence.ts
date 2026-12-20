@@ -109,6 +109,8 @@ export async function handleRecurrence(
           if (series.kind !== 'task') throw new Error(`unsupported scheduled series kind: ${series.kind}`);
           const occurrenceId = `task-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
           await mailbox.materializeTaskOccurrence({
+            scheduledFor: observed,
+            ...(series.scheduleRevision ? { scheduleRevision: series.scheduleRevision } : {}),
             id: occurrenceId,
             seriesId: series.series_id,
             kind: 'task',

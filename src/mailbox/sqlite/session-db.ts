@@ -7,7 +7,8 @@
  */
 import Database from 'better-sqlite3';
 
-import { createInboundRecord } from '../model.js';
+import { admission, insertAdmitted } from './admission.js';
+import { createInboundRecord, type InboundRecord } from '../model.js';
 import { OUTBOUND_PAGE_ROWS, OUTBOUND_ROW_BYTES, OutboundReadBudget } from '../undelivered.js';
 import type { InboundWrite } from '../model.js';
 import { SESSION_DB_BUSY_TIMEOUT_MS } from './busy.js';
@@ -96,7 +97,20 @@ export function nextEvenSeq(db: Database.Database): number {
 }
 
 /** True when the row was inserted; false when a row with that id already existed. */
-export function insertMessage(db: Database.Database, message: InboundWrite, sequence = nextEvenSeq(db)): boolean {
+export function insertMessage(db: Database.Database, message: InboundWrite, sequence?: number): boolean {
+  return insertAdmitted(
+    db,
+    () => insertInboundRecord(db, message, sequence ?? nextEvenSeq(db)),
+    (row) => admission(row),
+  );
+}
+
+/** Insert without evidence. Returns the stored record, or null on duplicate id. */
+export function insertInboundRecord(
+  db: Database.Database,
+  message: InboundWrite,
+  sequence = nextEvenSeq(db),
+): InboundRecord | null {
   const record = createInboundRecord(message, sequence);
   // Duplicate channel delivery and startup replay are idempotent by message id.
   const { changes } = db
@@ -110,7 +124,7 @@ export function insertMessage(db: Database.Database, message: InboundWrite, sequ
       trigger: record.trigger ? 1 : 0,
       onWake: record.onWake ? 1 : 0,
     });
-  return changes > 0;
+  return changes > 0 ? record : null;
 }
 
 export function countDueMessages(db: Database.Database): number {

@@ -23,6 +23,7 @@ function log(msg: string): void {
   console.error(`[task-script] ${msg}`);
 }
 
+import { evidence } from '../execution-evidence.js';
 export async function runScript(
   script: string,
   taskId: string,
@@ -160,10 +161,12 @@ export async function runScript(
       }
     };
 
+    child.once('spawn', () => evidence.enter(child, [taskId], 'script'));
     child.on('error', finish);
     // 'close' waits for every holder of the stdio pipes, including background
     // children of the script, so the timeout still covers them.
     child.on('close', (code, signal) => {
+      evidence.finish(child, [taskId], code !== 0 || killed || overflow !== null);
       exitCode = code;
       exitSignal = signal;
       closed = true;
