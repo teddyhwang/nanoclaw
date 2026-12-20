@@ -115,6 +115,7 @@ import type {
   ProviderEvent,
   ProviderExchange,
 } from './providers/types.js';
+import { evidence } from './execution-evidence.js';
 import type { ProviderRuntimeContract } from './provider-contracts/registry.js';
 
 /**
@@ -1112,6 +1113,11 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         systemContext: config.systemContext,
         imageBlocks: imageBlocks.length > 0 ? imageBlocks : undefined,
       });
+      evidence.enter(
+        query,
+        keep.map((m) => m.id),
+        'provider',
+      );
       // Expose the active query to the SIGTERM handler so a host reap can end
       // it cleanly mid-turn (drain to completion) instead of the process being
       // SIGKILLed with the turn still open. If shutdown was requested in the
@@ -2348,6 +2354,7 @@ export async function processQuery(
         noteInput();
         if (stopped()) return;
         query.push(prompt, followupImageBlocks.length > 0 ? followupImageBlocks : undefined);
+        evidence.enter(query, keptIds, 'provider');
         archivePrompts.push(prompt);
         const nextRouting = extractRouting(keep);
         personalStream ||= Boolean(nextRouting.senderId);
@@ -2491,6 +2498,9 @@ export async function processQuery(
             (deliveryProviderName === 'codex' || (typeof query.pushWaitsFor === 'function' && !mergesPushes)) &&
             (pushSuperseded[resultIndex] ?? false);
           const resultIds = takePushIds(resultIndex, resultPushEnd);
+          // "returned" only means the provider produced a result boundary for
+          // these ids (including superseded pushes); it is not turn success.
+          evidence.finish(query, resultIds, Boolean(event.isError));
           resultIndex = resultPushEnd;
           if (event.isError) {
             for (const id of resultIds) {

@@ -2,7 +2,9 @@ import type Database from 'better-sqlite3';
 
 import { parseInboundWrite } from '../model.js';
 import type { InboundMessage, PeerReceipt, PeerReceiptInput } from '../types.js';
-import { insertMessage } from './session-db.js';
+import type { InboundRecord } from '../model.js';
+import { admission, admitCommitted } from './admission.js';
+import { insertInboundRecord } from './session-db.js';
 
 function validHash(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
@@ -69,7 +71,8 @@ export function insertPeerMessage(
   }
 
   // Serialize competing writers before checking the key or allocating a sequence.
-  return db
+  let stored = null as InboundRecord | null;
+  const inserted = db
     .transaction(() => {
       db.exec(`CREATE TABLE IF NOT EXISTS peer_delivery_receipts (
         receipt_key TEXT PRIMARY KEY NOT NULL,
@@ -91,7 +94,10 @@ export function insertPeerMessage(
           throw new Error('Peer message id collision');
         return false;
       }
-      if (!insertMessage(db, input, nextSequence())) throw new Error('Peer message id collision');
+      // No evidence inside this transaction: a swallowed evidence error could
+      // hide a rollback of the message and leave the receipt orphaned.
+      stored = insertInboundRecord(db, input, nextSequence());
+      if (!stored) throw new Error('Peer message id collision');
       const result = db
         .prepare(
           `INSERT INTO peer_delivery_receipts (receipt_key, digest, message_id, source_session_id, source_group_id)
@@ -102,4 +108,7 @@ export function insertPeerMessage(
       return true;
     })
     .immediate();
+  // Message and receipt are committed together; evidence follows, fail-open.
+  if (inserted && stored) admitCommitted(db, admission(stored));
+  return inserted;
 }

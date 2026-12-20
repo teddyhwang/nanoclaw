@@ -168,6 +168,8 @@ export interface TaskWrite {
 
 /** One routed occurrence copied from the host-only schedule into a mailbox. */
 export interface TaskOccurrenceWrite {
+  scheduleRevision?: string;
+  scheduledFor?: string;
   id: string;
   seriesId: string;
   kind: InboundKind;
@@ -593,6 +595,8 @@ export function parseTaskWrite(value: unknown): TaskWrite {
 
 export function parseTaskOccurrenceWrite(value: unknown): TaskOccurrenceWrite {
   const record = strictRecord(value, 'TaskOccurrenceWrite', [
+    'scheduleRevision',
+    'scheduledFor',
     'id',
     'seriesId',
     'kind',
@@ -604,6 +608,8 @@ export function parseTaskOccurrenceWrite(value: unknown): TaskOccurrenceWrite {
   return {
     id: text(record, 'id'),
     seriesId: text(record, 'seriesId'),
+    ...(record.scheduledFor === undefined ? {} : { scheduledFor: text(record, 'scheduledFor') }),
+    ...(record.scheduleRevision === undefined ? {} : { scheduleRevision: text(record, 'scheduleRevision') }),
     kind: oneOf(record, 'kind', INBOUND_KINDS),
     content: text(record, 'content'),
     platformId: nullableText(record, 'platformId'),

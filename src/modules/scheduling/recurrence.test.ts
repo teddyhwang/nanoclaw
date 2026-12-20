@@ -165,6 +165,14 @@ it('carries the exact authorized revision even after a subsequent edit', async (
     expect(events).toHaveLength(1);
     const event = events[0];
     expect(event.scheduleRevision).toBe(revision);
+    const audit = openInboundDb(IN_DB);
+    try {
+      expect(audit.prepare('SELECT revision,due_ms FROM evidence_admission_v1').all()).toEqual([
+        { revision, due_ms: Date.parse(due) },
+      ]);
+    } finally {
+      audit.close();
+    }
     expect(event.scheduleDefinitionHash).toBe(
       createHash('sha256')
         .update(

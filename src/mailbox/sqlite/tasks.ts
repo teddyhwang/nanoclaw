@@ -13,7 +13,8 @@
 import type Database from 'better-sqlite3';
 
 import { createTaskInboundRecord, createTaskOccurrenceInboundRecord, parseTaskSeriesSnapshotRecord } from '../model.js';
-import type { TaskOccurrenceWrite, TaskSeriesSnapshotRecord, TaskWrite } from '../model.js';
+import type { InboundRecord, TaskOccurrenceWrite, TaskSeriesSnapshotRecord, TaskWrite } from '../model.js';
+import { admission, insertAdmitted } from './admission.js';
 import { nextEvenSeq } from './session-db.js';
 
 /**
@@ -195,9 +196,20 @@ export type { TaskOccurrenceWrite, TaskSeriesSnapshotRecord } from '../model.js'
  * and process_after stay null because schedule.db owns both fields.
  */
 export function materializeTaskOccurrence(db: Database.Database, occurrence: TaskOccurrenceWrite): void {
-  const record = createTaskOccurrenceInboundRecord(occurrence, nextEvenSeq(db), new Date().toISOString());
-  db.prepare(
-    `INSERT INTO messages_in
+  insertAdmitted(
+    db,
+    () => {
+      const record = createTaskOccurrenceInboundRecord(occurrence, nextEvenSeq(db), new Date().toISOString());
+      return insertTaskRecord(db, record) ? record : null;
+    },
+    (row) => admission(row, occurrence.scheduleRevision, occurrence.scheduledFor),
+  );
+}
+
+function insertTaskRecord(db: Database.Database, record: InboundRecord): boolean {
+  const inserted = db
+    .prepare(
+      `INSERT INTO messages_in
        (id, seq, timestamp, status, tries, process_after, recurrence, kind,
         platform_id, channel_type, thread_id, content, series_id, trigger,
         source_session_id, on_wake)
@@ -205,11 +217,13 @@ export function materializeTaskOccurrence(db: Database.Database, occurrence: Tas
        (@id, @sequence, @timestamp, @status, @tries, @processAfter, @recurrence, @kind,
         @platformId, @channelType, @threadId, @content, @seriesId, @trigger, @sourceSessionId, @onWake)
      ON CONFLICT(id) DO NOTHING`,
-  ).run({
-    ...record,
-    trigger: record.trigger ? 1 : 0,
-    onWake: record.onWake ? 1 : 0,
-  });
+    )
+    .run({
+      ...record,
+      trigger: record.trigger ? 1 : 0,
+      onWake: record.onWake ? 1 : 0,
+    });
+  return inserted.changes > 0;
 }
 
 /** True when an earlier fire of this series is still pending or processing. */
