@@ -22,6 +22,7 @@ interface BindingDeps {
     continuation?: string;
     continuationVersion?: number;
     protectedResult?: boolean;
+    plainRetry?: boolean;
     protectedContinuations?: boolean;
     protectDispatch?: boolean;
     interrupted?: Array<{ id: string; phase: 'before-dispatch' | 'uncertain' }>;
@@ -138,7 +139,7 @@ export function currentContinuation() {
   if (!ack?.protectedContinuations || ack.turnId !== binding.turnId) return;
   // Only the active host acknowledgement supplies context. It is never parsed as a slash command.
   const text = typeof ack.continuation === 'string' && ack.continuation.length <= 65536 ? ack.continuation : '';
-  return { text, protectedResult: ack.protectedResult === true };
+  return { text, protectedResult: ack.protectedResult === true, plainRetry: ack.plainRetry === true };
 }
 export async function extendIdentityTurn(triggerIds: string[], cancelled = () => false): Promise<boolean> {
   if (!process.env.OPTIMUS_TURN_IDENTITY_FILE && !activeBinding) return true;

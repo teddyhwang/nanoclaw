@@ -813,7 +813,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
     const hostResult = isolation.batch.find((row) => row.trigger === 1 && isHostResult(row));
     const retry = isolation.batch.find(isProtectedRetry);
     const isolated = hostResult ?? retry;
-    const claimed = isolated ? [isolated] : isolation.batch;
+    let claimed = isolated ? [isolated] : isolation.batch;
 
     markProcessing(claimed.map((m) => m.id));
     // Bind before commands or pre-task scripts, not merely before the model:
@@ -838,6 +838,13 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         if (pending.length) releaseProcessing(pending);
         continue;
       }
+      // The host has nothing to resume: this retry is a normal message, so its
+      // quiet context comes with it. Other wake rows still take their own turn.
+      const plainRetry = !hostResult && !!retry && !!currentContinuation()?.plainRetry;
+      if (plainRetry) {
+        claimed = isolation.batch.filter((m) => m === retry || m.trigger !== 1);
+        markProcessing(claimed.filter((m) => m !== retry).map((m) => m.id));
+      }
       const batch = scopedClaim(claimed);
       disposition = 'before-provider';
       const ids = batch.map((m) => m.id);
@@ -846,7 +853,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       // request, into a provider session, script or command parser.
       const receipt = currentContinuation();
       const direct = receipt?.text;
-      if (direct || hostResult || (retry && process.env.OPTIMUS_TURN_IDENTITY_FILE)) {
+      if (direct || hostResult || (retry && !plainRetry && process.env.OPTIMUS_TURN_IDENTITY_FILE)) {
         if (direct && batch.filter((m) => m.trigger === 1).length === 1) {
           await writeMessageOut({
             id: (receipt?.protectedResult ? 'continuation-' : '') + generateId(),
