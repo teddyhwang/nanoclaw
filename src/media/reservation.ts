@@ -14,7 +14,11 @@ interface MediaWork {
   channelType: string;
   senderId: string;
   units: number;
+  /** Replay barrier identity; default is this session's copy of the message. */
+  replayKey?: string[];
 }
+
+export type MediaClaim = 'reserved' | 'duplicate' | 'refused';
 
 function digest(...parts: string[]): string {
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
@@ -26,18 +30,23 @@ function digest(...parts: string[]): string {
  * the opaque replay key remains for the lifetime of the installation.
  */
 export function reserveMedia(dataDir: string, work: MediaWork): boolean {
+  return claimMedia(dataDir, work) === 'reserved';
+}
+
+/** reserveMedia, telling a replay apart from a limit or unavailable ledger. */
+export function claimMedia(dataDir: string, work: MediaWork): MediaClaim {
   const { agentGroupId, sessionId, messageId, channelType, senderId, units } = work;
-  if (!Number.isSafeInteger(units) || units < 1 || units > MEDIA_LIMITS.sender) return false;
+  if (!Number.isSafeInteger(units) || units < 1 || units > MEDIA_LIMITS.sender) return 'refused';
   if (![agentGroupId, sessionId, messageId, channelType, senderId].every((s) => typeof s === 'string' && s.trim()))
-    return false;
-  const key = digest(agentGroupId, sessionId, messageId);
+    return 'refused';
+  const key = digest(...(work.replayKey ?? [agentGroupId, sessionId, messageId]));
   const sender = digest(channelType, senderId);
   const session = digest(agentGroupId, sessionId);
   const root = path.join(dataDir, 'media-reservations');
   try {
     fs.mkdirSync(root, { recursive: true, mode: 0o700 });
     const parent = fs.lstatSync(root);
-    if (!parent.isDirectory() || parent.uid !== process.geteuid?.() || parent.mode & 0o077) return false;
+    if (!parent.isDirectory() || parent.uid !== process.geteuid?.() || parent.mode & 0o077) return 'refused';
     const db = new Database(path.join(root, 'claims.sqlite'), { timeout: 50 });
     try {
       // Keep replay barriers instead of evicting them. At capacity new
@@ -50,8 +59,8 @@ export function reserveMedia(dataDir: string, work: MediaWork): boolean {
         CREATE INDEX IF NOT EXISTS usage_sender ON usage(sender);
         CREATE INDEX IF NOT EXISTS usage_session ON usage(session)`);
       return db
-        .transaction(() => {
-          if (db.prepare('SELECT 1 FROM claims WHERE id = ?').get(key)) return false;
+        .transaction((): MediaClaim => {
+          if (db.prepare('SELECT 1 FROM claims WHERE id = ?').get(key)) return 'duplicate';
           const now = Date.now();
           db.prepare('DELETE FROM usage WHERE expires <= ?').run(new Date(now).toISOString());
           const used = db
@@ -61,7 +70,8 @@ export function reserveMedia(dataDir: string, work: MediaWork): boolean {
           (SELECT coalesce(sum(units),0) FROM usage WHERE session = ?) AS session`,
             )
             .get(sender, session) as { sender: number; session: number };
-          if (used.sender + units > MEDIA_LIMITS.sender || used.session + units > MEDIA_LIMITS.session) return false;
+          if (used.sender + units > MEDIA_LIMITS.sender || used.session + units > MEDIA_LIMITS.session)
+            return 'refused';
           db.prepare('INSERT INTO claims VALUES (?)').run(key);
           db.prepare('INSERT INTO usage VALUES (?, ?, ?, ?)').run(
             sender,
@@ -69,7 +79,7 @@ export function reserveMedia(dataDir: string, work: MediaWork): boolean {
             units,
             new Date(now + MEDIA_LIMITS.windowMs).toISOString(),
           );
-          return true;
+          return 'reserved';
         })
         .immediate();
     } finally {
@@ -77,6 +87,6 @@ export function reserveMedia(dataDir: string, work: MediaWork): boolean {
     }
     // eslint-disable-next-line no-catch-all/no-catch-all -- unavailable or contended ledger means file-only delivery
   } catch {
-    return false;
+    return 'refused';
   }
 }

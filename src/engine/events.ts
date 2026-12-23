@@ -41,6 +41,14 @@ export interface EngineEventMap {
     isBotMessage?: boolean;
     sourceUserId?: string | null;
   };
+  /** Words (or a not-transcribed note) of a routed voice message, for history. */
+  'inbound.transcribed': {
+    channelType: string;
+    platformId: string;
+    instance: string;
+    messageId: string;
+    text: string;
+  };
   'inbound.written': { sessionId: string; agentGroupId: string; messageId: string; trigger: boolean };
   /**
    * Fires when the host applies a `schedule_task` delivery action, after

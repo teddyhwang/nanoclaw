@@ -18,6 +18,7 @@
  * for policy refusals.
  */
 import { emitEngineEvent } from './engine/events.js';
+import { recordVoiceHistory } from './media/voice-history.js';
 import { getChannelAdapter, getChannelDefaults } from './channels/channel-registry.js';
 import { resolveThreadPolicy, resolveUnknownSenderPolicy } from './channels/channel-defaults.js';
 import { gateCommand } from './command-gate.js';
@@ -566,137 +567,151 @@ export async function routeAdapterInbound(event: InboundEvent, receivingBotUserI
   let accumulatedCount = 0;
   let subscribed = false;
 
-  for (const agent of agents) {
-    const agentGroup = await getAgentGroup(agent.agent_group_id);
-    if (!agentGroup) continue;
+  try {
+    for (const agent of agents) {
+      const agentGroup = await getAgentGroup(agent.agent_group_id);
+      if (!agentGroup) continue;
 
-    // Effective thread id for THIS wiring: the event-derived address is
-    // policy-stripped when the wiring (or its channel declaration) opts out
-    // of threads. event.replyTo is operator intent from the CLI admin
-    // transport and is never nulled. Guard: platform thread ids must never
-    // collide with the reserved 'system:%' session namespace
-    // (src/db/sessions.ts) — they are platform-native identifiers, and this
-    // is the only place an inbound thread id enters session resolution.
-    const threadsEnabled = resolveThreadPolicy(
-      agent.threads ?? null,
-      channelDefaults,
-      mg.is_group === 1,
-      supportsThreads,
-    );
-    const effectiveThreadId = threadsEnabled ? event.threadId : null;
-    const effectiveSessionMode =
-      threadsEnabled && agent.session_mode !== 'agent-shared' && mg.is_group !== 0 ? 'per-thread' : agent.session_mode;
-
-    const isReplyToBotOutbound =
-      !isBotLoopback && replyToMessageId
-        ? await isReplyToOurBot(agent.agent_group_id, mg.id, effectiveThreadId, effectiveSessionMode, replyToMessageId)
-        : false;
-    const isReplyToBot = !isBotLoopback && (isReplyToBotOutbound || replyBotInChain);
-    const isReaction = event.message.kind === 'reaction';
-    const engages =
-      isBotLoopback || isBackfill
-        ? false
-        : isReaction
-          ? evaluateReactionEngage(isReplyToBotOutbound)
-          : evaluateEngage(agent, messageText, isMention, isReplyToBot);
-
-    // Report the decision to observers (non-vetoing, fire-and-forget). Skips
-    // loopback/backfill: those are forced non-engage for mechanical reasons
-    // and carry no signal about whether a real message deserved a reply.
-    if (!isBotLoopback && !isBackfill) {
-      notifyEngageObservers({
-        event,
-        agent,
-        messagingGroup: mg,
-        text: messageText,
-        isMention,
-        isReplyToBot,
-        isReaction,
-        engaged: engages,
-      });
-    }
-
-    // Silent context also enters the session and can stage attachments.
-    // Apply both policies before resolving a session, without prompting
-    // anyone to approve a message that did not address this agent.
-    const accumulate = !engages && !isSelfEcho && agent.ignored_message_policy === 'accumulate';
-    const accessOk =
-      (engages || accumulate) &&
-      (!accessGate ||
-        (await accessGate(event, userId, mg, agent.agent_group_id, engages ? 'engage' : 'context')).allowed);
-    const scopeOk = accessOk && (!senderScopeGate || (await senderScopeGate(event, userId, mg, agent)).allowed);
-
-    const outcome = await applyEngagementGates({
-      event,
-      userId,
-      mg,
-      wiring: agent,
-      threadId: effectiveThreadId,
-      outcome: !scopeOk ? 'drop' : engages ? 'wake' : 'accumulate',
-    });
-
-    if (outcome === 'wake') {
-      await deliverToAgent(
-        agent,
-        agentGroup,
-        mg,
-        event,
-        userId,
-        effectiveSessionMode,
-        effectiveThreadId,
-        true,
-        isReplyToBotOutbound,
+      // Effective thread id for THIS wiring: the event-derived address is
+      // policy-stripped when the wiring (or its channel declaration) opts out
+      // of threads. event.replyTo is operator intent from the CLI admin
+      // transport and is never nulled. Guard: platform thread ids must never
+      // collide with the reserved 'system:%' session namespace
+      // (src/db/sessions.ts) — they are platform-native identifiers, and this
+      // is the only place an inbound thread id enters session resolution.
+      const threadsEnabled = resolveThreadPolicy(
+        agent.threads ?? null,
+        channelDefaults,
+        mg.is_group === 1,
+        supportsThreads,
       );
-      engagedCount++;
+      const effectiveThreadId = threadsEnabled ? event.threadId : null;
+      const effectiveSessionMode =
+        threadsEnabled && agent.session_mode !== 'agent-shared' && mg.is_group !== 0
+          ? 'per-thread'
+          : agent.session_mode;
 
-      // Mention-sticky: ask the adapter to subscribe the thread so the
-      // platform's subscribed-message path carries follow-ups without
-      // requiring another @mention. Uses this wiring's OWN effective thread
-      // id — a non-null value already implies the adapter supports threads
-      // (resolveThreadPolicy hard-ANDs the capability). DMs, non-threaded
-      // platforms, and thread-opted-out wirings skip.
-      if (
-        !subscribed &&
-        agent.engage_mode === 'mention-sticky' &&
-        adapter?.subscribe &&
-        effectiveThreadId !== null &&
-        mg.is_group !== 0
-      ) {
-        subscribed = true;
-        // Fire-and-forget — subscribe is platform-side bookkeeping and
-        // shouldn't block message routing. Errors are logged inside the
-        // adapter (or by the promise rejection handler below).
-        void adapter.subscribe(event.platformId, effectiveThreadId).catch((err) => {
-          log.warn('adapter.subscribe failed', { channelType: event.channelType, threadId: effectiveThreadId, err });
+      const isReplyToBotOutbound =
+        !isBotLoopback && replyToMessageId
+          ? await isReplyToOurBot(
+              agent.agent_group_id,
+              mg.id,
+              effectiveThreadId,
+              effectiveSessionMode,
+              replyToMessageId,
+            )
+          : false;
+      const isReplyToBot = !isBotLoopback && (isReplyToBotOutbound || replyBotInChain);
+      const isReaction = event.message.kind === 'reaction';
+      const engages =
+        isBotLoopback || isBackfill
+          ? false
+          : isReaction
+            ? evaluateReactionEngage(isReplyToBotOutbound)
+            : evaluateEngage(agent, messageText, isMention, isReplyToBot);
+
+      // Report the decision to observers (non-vetoing, fire-and-forget). Skips
+      // loopback/backfill: those are forced non-engage for mechanical reasons
+      // and carry no signal about whether a real message deserved a reply.
+      if (!isBotLoopback && !isBackfill) {
+        notifyEngageObservers({
+          event,
+          agent,
+          messagingGroup: mg,
+          text: messageText,
+          isMention,
+          isReplyToBot,
+          isReaction,
+          engaged: engages,
         });
       }
-    } else if (isSelfEcho) {
-      log.debug('Self-echo dropped (not stored as accumulate context)', {
-        agentGroupId: agent.agent_group_id,
-        messageId: event.message.id,
-      });
-    } else if (outcome === 'accumulate') {
-      await deliverToAgent(
-        agent,
-        agentGroup,
-        mg,
+
+      // Silent context also enters the session and can stage attachments.
+      // Apply both policies before resolving a session, without prompting
+      // anyone to approve a message that did not address this agent.
+      const accumulate = !engages && !isSelfEcho && agent.ignored_message_policy === 'accumulate';
+      const accessOk =
+        (engages || accumulate) &&
+        (!accessGate ||
+          (await accessGate(event, userId, mg, agent.agent_group_id, engages ? 'engage' : 'context')).allowed);
+      const scopeOk = accessOk && (!senderScopeGate || (await senderScopeGate(event, userId, mg, agent)).allowed);
+
+      const outcome = await applyEngagementGates({
         event,
         userId,
-        effectiveSessionMode,
-        effectiveThreadId,
-        false,
-        isReplyToBotOutbound,
-      );
-      accumulatedCount++;
-    } else {
-      log.debug('Message not engaged for agent (drop policy)', {
-        agentGroupId: agent.agent_group_id,
-        engage_mode: agent.engage_mode,
-        engages,
-        accessOk,
-        scopeOk,
+        mg,
+        wiring: agent,
+        threadId: effectiveThreadId,
+        outcome: !scopeOk ? 'drop' : engages ? 'wake' : 'accumulate',
       });
+
+      if (outcome === 'wake') {
+        await deliverToAgent(
+          agent,
+          agentGroup,
+          mg,
+          event,
+          userId,
+          effectiveSessionMode,
+          effectiveThreadId,
+          true,
+          isReplyToBotOutbound,
+        );
+        engagedCount++;
+
+        // Mention-sticky: ask the adapter to subscribe the thread so the
+        // platform's subscribed-message path carries follow-ups without
+        // requiring another @mention. Uses this wiring's OWN effective thread
+        // id — a non-null value already implies the adapter supports threads
+        // (resolveThreadPolicy hard-ANDs the capability). DMs, non-threaded
+        // platforms, and thread-opted-out wirings skip.
+        if (
+          !subscribed &&
+          agent.engage_mode === 'mention-sticky' &&
+          adapter?.subscribe &&
+          effectiveThreadId !== null &&
+          mg.is_group !== 0
+        ) {
+          subscribed = true;
+          // Fire-and-forget — subscribe is platform-side bookkeeping and
+          // shouldn't block message routing. Errors are logged inside the
+          // adapter (or by the promise rejection handler below).
+          void adapter.subscribe(event.platformId, effectiveThreadId).catch((err) => {
+            log.warn('adapter.subscribe failed', { channelType: event.channelType, threadId: effectiveThreadId, err });
+          });
+        }
+      } else if (isSelfEcho) {
+        log.debug('Self-echo dropped (not stored as accumulate context)', {
+          agentGroupId: agent.agent_group_id,
+          messageId: event.message.id,
+        });
+      } else if (outcome === 'accumulate') {
+        await deliverToAgent(
+          agent,
+          agentGroup,
+          mg,
+          event,
+          userId,
+          effectiveSessionMode,
+          effectiveThreadId,
+          false,
+          isReplyToBotOutbound,
+        );
+        accumulatedCount++;
+      } else {
+        log.debug('Message not engaged for agent (drop policy)', {
+          agentGroupId: agent.agent_group_id,
+          engage_mode: agent.engage_mode,
+          engages,
+          accessOk,
+          scopeOk,
+        });
+      }
     }
+  } finally {
+    // After the fan-out, so an addressed session claims its own budget first.
+    // Not awaited: history never delays the next message or a reply.
+    void recordVoiceHistory(event, userId, mg);
   }
 
   if (engagedCount + accumulatedCount === 0) {

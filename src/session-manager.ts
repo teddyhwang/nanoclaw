@@ -14,7 +14,8 @@ import type { OutboundFile } from './channels/adapter.js';
 import { DATA_DIR } from './config.js';
 import { getPlatformCredentialReader } from './engine/platform-credentials.js';
 import { reserveMedia } from './media/reservation.js';
-import { transcribeAudio } from './media/transcription.js';
+import { mediaKind } from './media/kind.js';
+import { transcribeVoiceMessage, type VoiceResult } from './media/voice.js';
 import { formatVideoMarker, processVideo } from './media/video.js';
 import { getMessagingGroup } from './db/messaging-groups.js';
 import { isUniqueViolation } from './db/errors.js';
@@ -639,7 +640,9 @@ async function extractAttachmentFiles(
   // decisions remain upstream in the router.
   const kinds = attachments.map(mediaKind);
   const units = kinds.filter(Boolean).length;
+  const videos = kinds.filter((kind) => kind === 'video').length;
   let reserved = false;
+  let voice: Promise<VoiceResult> | undefined;
   if (units && (message.kind === 'chat' || message.kind === 'chat-sdk')) {
     // Covers retained rows from before the ledger existed, including silent
     // or completed chats. Never hold this mailbox session over provider I/O.
@@ -658,14 +661,30 @@ async function extractAttachmentFiles(
       mediaPrincipal?.startsWith(message.channelType + ':') &&
       mediaPrincipal.length > message.channelType.length + 1
     ) {
-      reserved = reserveMedia(DATA_DIR, {
+      const work = {
         agentGroupId,
         sessionId,
         messageId,
         channelType: message.channelType,
         senderId: mediaPrincipal,
-        units,
-      });
+      };
+      if (videos) reserved = reserveMedia(DATA_DIR, { ...work, units: videos });
+      // Voice is claimed per platform message, so agents sharing a chat (and
+      // searchable history) share one transcription.
+      const clips = attachments.filter((_, index) => kinds[index] === 'audio');
+      if (clips.length) {
+        const suffix = `:${agentGroupId}`;
+        voice = transcribeVoiceMessage({
+          ...work,
+          platformId: message.platformId,
+          messageId: messageId.endsWith(suffix) ? messageId.slice(0, -suffix.length) : messageId,
+          clips: clips.map((att) => ({
+            buffer: Buffer.from(att.data as string, 'base64'),
+            filename: deriveAttachmentName(att),
+            mimeType: att.mimeType as string,
+          })),
+        });
+      }
     }
   }
 
@@ -680,6 +699,7 @@ async function extractAttachmentFiles(
   // Without this the second write hits EEXIST and its bytes stay inline,
   // so the agent sees an attachment stub with no file.
   const usedNames = new Set<string>();
+  let clipIndex = 0;
   try {
     for (const att of attachments) {
       if (typeof att.name === 'string' && typeof att.localPath === 'string') usedNames.add(att.name);
@@ -718,19 +738,12 @@ async function extractAttachmentFiles(
 
       // Only the claim owner invokes providers. Failures still deliver the
       // original file; never log provider messages (may contain user data).
-      if (reserved && kinds[index] === 'audio' && buffer.length) {
-        const reader = getPlatformCredentialReader();
-        try {
-          const transcript = await transcribeAudio(buffer, {
-            filename,
-            mimeType: typeof att.mimeType === 'string' ? att.mimeType : undefined,
-            getCredential: reader ?? undefined,
-          });
+      if (voice && kinds[index] === 'audio') {
+        const result = await voice;
+        const transcript = result.status === 'done' ? result.transcripts[clipIndex++] : undefined;
+        if (transcript !== undefined) {
           att.transcript = transcript;
           changed = true;
-          // eslint-disable-next-line no-catch-all/no-catch-all -- optional enrichment, retain the file
-        } catch {
-          log.warn('Voice transcription failed — continuing without transcript');
         }
       }
 
@@ -847,23 +860,6 @@ export function uniqueAttachmentName(name: string, used: ReadonlySet<string>): s
 }
 
 /** Ambiguous declarations remain ordinary files; never dispatch both passes. */
-function mediaKind(att: Record<string, unknown>): 'audio' | 'video' | undefined {
-  if (typeof att.data !== 'string' || !att.data || typeof att.mimeType !== 'string') return;
-  // Buffer.from tolerates junk and partial encodings. Require standard,
-  // padded base64 for paid work without allocating another decoded copy.
-  const data = att.data;
-  if (data.length % 4 !== 0 || /[^a-zA-Z0-9+/=]/.test(data)) return;
-  const padding = data.indexOf('=');
-  if (padding !== -1 && padding !== data.length - (data.endsWith('==') ? 2 : 1)) return;
-  const mime = att.mimeType.split(';', 1)[0].trim().toLowerCase();
-  const generic = att.type === undefined || att.type === 'file' || att.type === 'document';
-  if (
-    (generic || att.type === 'audio' || att.type === 'voice') &&
-    /^audio\/(ogg|mpeg|mp4|wav|webm|aac|flac|x-m4a)$/.test(mime)
-  )
-    return 'audio';
-  if ((generic || att.type === 'video') && /^video\/(mp4|webm|quicktime)$/.test(mime)) return 'video';
-}
 /**
  * Detects same-key session() nesting, which is forbidden: implementations may
  * serialize session() per key, so a nested call may deadlock. Tracked per async context so

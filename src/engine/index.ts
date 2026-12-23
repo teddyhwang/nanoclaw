@@ -221,6 +221,7 @@ export {
 // (the Optimus watch-video plugin: yt-dlp → processVideo) and reuse the
 // single ffmpeg-frames + Gemini transcript/summary implementation rather
 // than forking a second copy host-side.
+export { setVoiceHistoryPolicy } from '../media/voice-history.js';
 export {
   processVideo,
   formatVideoMarker,
