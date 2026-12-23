@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3';
+import { createHash } from 'crypto';
 import fs from 'fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -176,6 +177,19 @@ describe('voice history', () => {
     expect(transcribeAudio).toHaveBeenCalledTimes(4);
   });
 
+  it('keeps different audio under the same id apart', async () => {
+    await wire('ag-a', 'hey bot', 'drop');
+    vi.mocked(transcribeAudio).mockImplementation(async (buffer) => buffer.toString());
+    const other = voice('m1');
+    other.message.content = (other.message.content as string).replace(
+      Buffer.from('made up').toString('base64'),
+      Buffer.from('other').toString('base64'),
+    );
+    await routeInbound(voice('m1'));
+    await routeInbound(other);
+    await vi.waitFor(() => expect(heard).toEqual(['[Voice: made up]', '[Voice: other]']));
+  });
+
   it('does not hold up routing on a slow provider', async () => {
     await wire('ag-a', 'hey bot', 'accumulate');
     let finish!: (text: string) => void;
@@ -195,7 +209,13 @@ describe('voice history', () => {
       channelType: 'discord',
       senderId: 'discord:u1',
       units: 1,
-      replayKey: ['voice', 'discord', room, 'm1'],
+      replayKey: [
+        'voice',
+        'discord',
+        room,
+        'm1',
+        createHash('sha256').update(createHash('sha256').update('made up').digest()).digest('hex'),
+      ],
     };
     expect(claimMedia(TEST_DIR, work)).toBe('reserved');
     await routeInbound(voice('m1'));

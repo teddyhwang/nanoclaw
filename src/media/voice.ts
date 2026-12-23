@@ -2,6 +2,8 @@
  * One transcription per voice message, shared by every session that receives
  * it and by the host's searchable history.
  */
+import { createHash } from 'crypto';
+
 import { DATA_DIR } from '../config.js';
 import { getPlatformCredentialReader } from '../engine/platform-credentials.js';
 import { log } from '../log.js';
@@ -40,17 +42,22 @@ export type VoiceResult =
 const shared = new Map<string, Promise<VoiceResult>>();
 
 export function transcribeVoiceMessage(work: VoiceWork): Promise<VoiceResult> {
-  const key = JSON.stringify([work.channelType, work.platformId, work.messageId]);
+  // Ids can collide (two Telegram bots' DMs with one user), so the audio is
+  // part of the identity.
+  const audio = createHash('sha256');
+  for (const clip of work.clips) audio.update(createHash('sha256').update(clip.buffer).digest());
+  const id = [work.channelType, work.platformId, work.messageId, audio.digest('hex')];
+  const key = JSON.stringify(id);
   let result = shared.get(key);
   if (!result) {
-    result = run(work);
+    result = run(work, id);
     shared.set(key, result);
     void result.finally(() => setTimeout(() => shared.delete(key), SHARE_MS).unref());
   }
   return result;
 }
 
-async function run(work: VoiceWork): Promise<VoiceResult> {
+async function run(work: VoiceWork, id: string[]): Promise<VoiceResult> {
   const claim = claimMedia(DATA_DIR, {
     agentGroupId: work.agentGroupId,
     sessionId: work.sessionId,
@@ -58,7 +65,7 @@ async function run(work: VoiceWork): Promise<VoiceResult> {
     channelType: work.channelType,
     senderId: work.senderId,
     units: work.clips.length,
-    replayKey: ['voice', work.channelType, work.platformId, work.messageId],
+    replayKey: ['voice', ...id],
   });
   if (claim !== 'reserved') return { status: claim === 'duplicate' ? 'duplicate' : 'limited' };
   const transcripts: Array<string | undefined> = [];
