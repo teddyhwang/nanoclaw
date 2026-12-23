@@ -131,6 +131,37 @@ describe('cli channel: socket setup', () => {
     expect(fs.readFileSync(sock, 'utf8')).toBe('existing');
   });
 
+  async function otherListener(name: string): Promise<net.Server> {
+    fs.mkdirSync(path.join(TEST_DIR, name), { mode: 0o700 });
+    const server = net.createServer((socket) => socket.end());
+    await new Promise<void>((resolve) => server.listen(path.join(TEST_DIR, name, 'b'), resolve));
+    fs.renameSync(path.join(TEST_DIR, name, 'b'), path.join(TEST_DIR, name, 's'));
+    fs.symlinkSync(`${name}/s`, path.join(TEST_DIR, 'cli.sock'));
+    return server;
+  }
+
+  it('replaces the link and socket left by an unclean stop', async () => {
+    // Closed without teardown: the renamed socket file and the link remain.
+    const server = await otherListener('old123');
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await start();
+    expect(adapter.isConnected()).toBe(true);
+    expect(fs.readlinkSync(path.join(TEST_DIR, 'cli.sock'))).not.toBe('old123/s');
+    expect(fs.existsSync(path.join(TEST_DIR, 'old123'))).toBe(false);
+  });
+
+  it('leaves a socket another listener is using', async () => {
+    const server = await otherListener('live123');
+    try {
+      await start();
+      expect(adapter.isConnected()).toBe(false);
+      expect(fs.readlinkSync(path.join(TEST_DIR, 'cli.sock'))).toBe('live123/s');
+      expect(fs.readdirSync(TEST_DIR).sort()).toEqual(['cli.sock', 'live123']);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it('does not clean up a replacement at the verified socket path', async () => {
     let replacement = '';
     vi.spyOn(fs, 'chmodSync').mockImplementation((file) => {

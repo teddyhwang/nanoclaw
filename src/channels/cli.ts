@@ -85,6 +85,37 @@ function removeOwned(file: string, created: fs.Stats): void {
   }
 }
 
+/**
+ * Remove a socket (or link to one) left behind by an unclean stop. Only our own
+ * entry that refuses a connection goes: a listening socket and any other kind
+ * of file stay, so publishing over them still fails.
+ */
+async function removeStaleEndpoint(dataDir: string, sock: string, uid: number): Promise<void> {
+  const entry = fs.lstatSync(sock, { throwIfNoEntry: false });
+  if (!entry || entry.uid !== uid || !(entry.isSymbolicLink() || entry.isSocket())) return;
+  const dead = await new Promise<boolean>((resolve) => {
+    // Sends nothing, so a live listener keeps its current chat client.
+    const probe = net.connect(sock);
+    probe.once('connect', () => {
+      probe.destroy();
+      resolve(false);
+    });
+    probe.once('error', (err: NodeJS.ErrnoException) => resolve(err.code === 'ECONNREFUSED' || err.code === 'ENOENT'));
+  });
+  if (!dead) return;
+  const target = entry.isSymbolicLink() ? fs.readlinkSync(sock) : '';
+  removeOwned(sock, entry);
+  log.info('Removed stale CLI socket', { sock });
+  // Our own publication shape is <private dir>/s: drop that leftover too.
+  if (!/^[A-Za-z0-9]+\/s$/.test(target)) return;
+  const endpoint = path.join(dataDir, target);
+  const directory = fs.lstatSync(path.dirname(endpoint), { throwIfNoEntry: false });
+  if (!directory?.isDirectory() || directory.uid !== uid) return;
+  const socket = fs.lstatSync(endpoint, { throwIfNoEntry: false });
+  if (socket?.isSocket()) removeOwned(endpoint, socket);
+  removeOwned(path.dirname(endpoint), directory);
+}
+
 async function closeServer(server: net.Server): Promise<void> {
   await new Promise<void>((resolve) => server.close(() => resolve()));
 }
@@ -150,8 +181,9 @@ function createAdapter(): ChannelAdapter {
         if (!verified.isSocket() || !sameFile(initial, verified) || (verified.mode & 0o7777) !== 0o600) {
           throw new Error('Could not verify owner-only CLI socket mode 0600');
         }
-        // Publish only after verification. Never unlink an existing entry:
-        // even an owner-matching socket could belong to another listener.
+        // Publish only after verification. Only a dead leftover is removed:
+        // a socket another process is listening on is left alone.
+        await removeStaleEndpoint(dataDir, sock, uid);
         const target = path.relative(dataDir, endpoint);
         fs.symlinkSync(target, sock);
         const published = fs.lstatSync(sock);
