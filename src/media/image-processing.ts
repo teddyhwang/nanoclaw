@@ -65,6 +65,8 @@ export async function maybeResizeImage(buffer: Buffer, mimeType: string | undefi
   try {
     const resized = await sharp(buffer, { limitInputPixels: MAX_IMAGE_PIXELS, pages: 1 })
       .timeout({ seconds: 10 })
+      // Apply EXIF orientation to the pixels: the re-encode drops metadata.
+      .rotate()
       .resize(MAX_IMAGE_DIMENSION, MAX_IMAGE_DIMENSION, {
         fit: 'inside',
         withoutEnlargement: true,
