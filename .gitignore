@@ -1,5 +1,6 @@
 # Dependencies
-node_modules/
+# No trailing slash: linked worktrees have node_modules symlinks.
+node_modules
 .npm-cache/
 # pnpm content-addressable store (created when running in sandbox mode)
 .pnpm-store/
