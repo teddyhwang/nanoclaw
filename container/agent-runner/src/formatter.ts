@@ -387,7 +387,22 @@ export function scopePromptRows(rows: MessageInRow[], personalStream = false): M
   return rows.filter(
     (m) =>
       (m.trigger === 1 && !isSessionEcho(m)) ||
+      isOwnPostIn(m, waking) ||
       (m.trigger === 0 && sender !== null && commonChatSender([waking[0], m]) === sender),
+  );
+}
+
+/**
+ * The agent's own message, already posted in a waking chat: a report, reminder,
+ * alert or operator post the host recorded for it. Everyone there has seen it,
+ * so it carries no other sender's context into the turn.
+ */
+function isOwnPostIn(m: MessageInRow, waking: MessageInRow[]): boolean {
+  return (
+    m.trigger === 0 &&
+    isSessionEcho(m) &&
+    parseContent(m.content)?.self === true &&
+    waking.some((w) => w.platform_id === m.platform_id)
   );
 }
 
