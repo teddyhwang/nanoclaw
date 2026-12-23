@@ -827,6 +827,30 @@ describe('pickInReplyToMessage', () => {
     expect(scopePromptRows([own, { ...wake, content: '{}' }])).toHaveLength(1);
   });
 
+  it("keeps the agent's own posts in this chat on a person's turn", () => {
+    const post = (id: string, change: object = {}) => ({
+      ...row(id, 0, 2),
+      channel_type: 'session-echo',
+      thread_id: null,
+      content: JSON.stringify({
+        text: id,
+        sender: 'Agent',
+        self: true,
+        echo: { surface: 'channel-timeline', label: 'Chat (posted automatically)' },
+      }),
+      ...change,
+    });
+    const wake = { ...row('wake', 1, 4), content: JSON.stringify({ senderId: 'one', text: 'question' }) };
+    const report = post('report');
+    const elsewhere = post('elsewhere', { platform_id: 'another' });
+    const someoneElse = post('someone-else', { content: JSON.stringify({ text: 'hi', senderId: 'two' }) });
+    const visible = scopePromptRows([report, elsewhere, someoneElse, wake]);
+    expect(visible).toEqual([report, wake]);
+    expect(extractRouting(visible).senderId).toBe(extractRouting([wake]).senderId);
+    expect(formatMessages(visible)).toContain('<channel-history sender="you"');
+    expect(scopePromptRows([report, { ...wake, content: '{}' }])).toHaveLength(2);
+  });
+
   it('keeps non-personal context without adopting its sender', () => {
     const ambient = { ...row('context', 0, 2), content: JSON.stringify({ senderId: 'one' }) };
     const echo = { ...ambient, channel_type: 'session-echo' };
