@@ -88,7 +88,7 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         if: matrix.bun
         with:
-          bun-version: 1.4.4
+          bun-version: 1.4.5
       - run: pnpm install --frozen-lockfile
       - name: Image layer cache
         id: image-cache
@@ -124,7 +124,7 @@ jobs:
           cache: pnpm
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: 1.4.4
+          bun-version: 1.4.5
       - run: pnpm install --frozen-lockfile
       - name: Install, refresh, and verify all providers
         env:
@@ -147,7 +147,7 @@ jobs:
           cache: pnpm
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: 1.4.4
+          bun-version: 1.4.5
       - run: pnpm install --frozen-lockfile
       - name: Apply pre-contract Codex and OpenCode payloads to current core
         run: pnpm exec tsx scripts/test-registry-skills.ts --pre-contract-providers
@@ -178,7 +178,7 @@ jobs:
           cache: pnpm
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: 1.4.4
+          bun-version: 1.4.5
       - run: pnpm install --frozen-lockfile
       - name: Image layer cache
         id: image-cache
@@ -215,7 +215,7 @@ jobs:
           cache: pnpm
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: 1.4.4
+          bun-version: 1.4.5
       - run: pnpm install --frozen-lockfile
       # d61af17b is the last trunk whose provider skills copied from the providers branch.
       - name: Refresh branch-installed providers to their skill payloads
@@ -241,7 +241,7 @@ jobs:
           cache: pnpm
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: 1.4.4
+          bun-version: 1.4.5
       - run: pnpm install --frozen-lockfile
       - name: Install every channel into one tree, then type-check, test, and refresh it
         env:
@@ -266,7 +266,7 @@ jobs:
           cache: pnpm
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: 1.4.4
+          bun-version: 1.4.5
       - run: pnpm install --frozen-lockfile
       # 7203e00d is v2026.10.0, whose channel skills all copy from the channels branch.
       - name: Update a v2026.10.0 host with four channels to this core
