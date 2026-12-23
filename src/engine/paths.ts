@@ -83,8 +83,42 @@ function defaultPaths(): EnginePaths {
 let _paths: EnginePaths | null = null;
 
 export function getEnginePaths(): EnginePaths {
-  if (!_paths) _paths = defaultPaths();
+  if (!_paths) _paths = refuseLiveDataInTests(defaultPaths());
   return _paths;
+}
+
+/**
+ * A test run must never use the data of an install that is in use: a checkout
+ * whose `data/` holds the central database. This does not depend on a test
+ * config or setup file, and does nothing outside a test run (vitest,
+ * `node --test`, `bun test`). Temporary directories and worktrees pass.
+ */
+function refuseLiveDataInTests(paths: EnginePaths): EnginePaths {
+  const testRun =
+    process.env.VITEST || process.env.NODE_TEST_CONTEXT || (process.versions.bun && process.env.NODE_ENV === 'test');
+  if (!testRun) return paths;
+  // From the real module, so a test that mocks `fs` cannot change the answer.
+  const { existsSync, realpathSync } = process.getBuiltinModule('node:fs');
+  for (const dir of [paths.dataDir, paths.groupsDir]) {
+    let existing = path.resolve(dir);
+    const rest: string[] = [];
+    while (!existsSync(existing) && existing !== path.dirname(existing)) {
+      rest.unshift(path.basename(existing));
+      existing = path.dirname(existing);
+    }
+    const resolved = path.join(realpathSync(existing), ...rest);
+    for (let root = resolved; root !== path.dirname(root);) {
+      root = path.dirname(root);
+      const [top, next] = path.relative(root, resolved).split(path.sep);
+      if (top !== 'groups' && (top !== 'data' || next === 'sandbox')) continue;
+      if (existsSync(path.join(root, '.git')) && existsSync(path.join(root, 'data', 'v2.db'))) {
+        throw new Error(
+          `Tests cannot use live data: ${resolved} belongs to the live checkout ${root}. Run tests from a worktree.`,
+        );
+      }
+    }
+  }
+  return paths;
 }
 
 export interface EnginePathOverrides {
@@ -146,7 +180,7 @@ export function setEnginePaths(overrides: EnginePathOverrides): EnginePaths {
   } else {
     base = current;
   }
-  _paths = { ...base, ...stripUndefined(overrides) };
+  _paths = refuseLiveDataInTests({ ...base, ...stripUndefined(overrides) });
   return _paths;
 }
 
