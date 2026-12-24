@@ -37,6 +37,46 @@ const TEST_DIR = '/tmp/nanoclaw-test-write-outbound';
 const AG = 'ag-test';
 const SESS = 'sess-test';
 
+describe('open folder handles', () => {
+  // Regression: every message left the session and mailbox folders open, and a
+  // long history import ran the host out of descriptors.
+  it('stay flat across thousands of written messages', async () => {
+    await runMigrations(await initTestDb());
+    await createAgentGroup({
+      id: AG,
+      name: 'A',
+      folder: 'a',
+      agent_provider: null,
+      created_at: new Date().toISOString(),
+    });
+    await createSession({
+      id: SESS,
+      agent_group_id: AG,
+      messaging_group_id: null,
+      session_mode: 'agent-shared',
+      thread_id: null,
+      agent_provider: null,
+      status: 'active',
+      container_status: 'stopped',
+      last_active: null,
+      created_at: new Date().toISOString(),
+    } as Session);
+    initSessionFolder(AG, SESS);
+    const write = (i: number) =>
+      writeSessionMessage(AG, SESS, {
+        id: `m-${i}`,
+        kind: 'chat',
+        timestamp: new Date().toISOString(),
+        content: '{}',
+        trigger: false,
+      });
+    await write(0);
+    const before = fs.readdirSync('/dev/fd').length;
+    for (let i = 1; i <= 3000; i++) await write(i);
+    expect(fs.readdirSync('/dev/fd').length - before).toBeLessThan(10);
+  }, 120_000);
+});
+
 function readMessagesOut(): Array<{ id: string; seq: number; kind: string; content: string }> {
   const db = new Database(outboundDbPath(AG, SESS), { readonly: true });
   try {

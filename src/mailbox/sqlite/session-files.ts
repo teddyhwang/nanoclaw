@@ -244,7 +244,10 @@ function ensureDb(dir: AnchoredDir, name: string, schema: 'inbound' | 'outbound'
   try {
     const created = createEmptyDbFile(dir, name);
     const st = dir.lstatExact(name);
-    if (!created && st && st.isFile() && st.size > 0n) return;
+    if (!created && st && st.isFile() && st.size > 0n) {
+      dir.close();
+      return;
+    }
   } catch (err) {
     dir.close();
     throw err;
