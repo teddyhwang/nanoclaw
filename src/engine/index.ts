@@ -336,6 +336,7 @@ export {
 // route approval to the owner rather than the standard pickApprover
 // precedence that also includes group admins).
 export { getOwners, getGlobalAdmins } from '../modules/permissions/db/user-roles.js';
+export { setTurnRequesterResolver } from '../modules/permissions/turn-requester.js';
 // Read-only caller-to-DM evidence; unlike ensureUserDm, never opens a DM.
 export { getUserDm } from '../modules/permissions/db/user-dms.js';
 // Host fallback for a channel-registration card no approver could receive.

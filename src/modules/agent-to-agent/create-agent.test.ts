@@ -125,6 +125,7 @@ vi.mock('../../db/sessions.js', () => ({
 // The a2a module barrel registers ./guard.js (catalog entries) and the
 // guard-wrapped create_agent delivery action — the path under test.
 import './index.js';
+import { setTurnRequesterResolver } from '../permissions/turn-requester.js';
 import { getDeliveryAction } from '../../delivery.js';
 
 const SESSION = { id: 'sess-1', agent_group_id: 'ag-1' } as Session;
@@ -156,6 +157,8 @@ afterEach(() => {
 describe('create_agent runs when asked', () => {
   it.each(['global', 'group', undefined])('creates once with no approval (scope %s)', async (scope) => {
     mockGetContainerConfig.mockReturnValue(scope ? { cli_scope: scope } : undefined);
+    setTurnRequesterResolver(() => ['owner']);
+    pendingRows.mockResolvedValue([{ user_id: 'telegram:owner' }]);
     existingDestinations.clear();
     mockCreateAgentGroup.mockClear();
     await runCreateAgent({ name: 'Scout', instructions: 'Look' });

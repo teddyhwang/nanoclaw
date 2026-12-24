@@ -15,6 +15,9 @@ import type { SessionDriver } from '../../drivers/types.js';
 import { guard } from '../../guard/index.js';
 import { selfModAddMcpServer, selfModInstallPackages } from './guard.js';
 
+// Who may ask is covered in turn-requester.test.ts.
+vi.mock('../permissions/turn-requester.js', () => ({ requesterHasAdminPrivilege: async () => true }));
+
 vi.mock('./mcp-review.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./mcp-review.js')>();
   return {

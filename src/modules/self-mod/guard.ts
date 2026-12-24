@@ -1,22 +1,26 @@
 /**
- * Self-mod guard adapter: container self-modification runs when asked. What
- * stays is about whether it can run at all: install_packages needs a runtime
- * that can rebuild the image, add_mcp_server needs a public profile.
+ * Self-mod guard adapter: container self-modification runs, with no approval
+ * card, when a verified owner or admin of the agent is behind the turn.
+ * install_packages also needs a runtime that can rebuild the image, and
+ * add_mcp_server a public profile.
  */
 import { getSessionDriver } from '../../drivers/index.js';
 import { ALLOW, DENY, defineGuardedAction, type GuardInput } from '../../guard/index.js';
+import { OWNER_ONLY, requesterHasAdminPrivilege } from '../permissions/turn-requester.js';
 import { MCP_REFUSAL, reviewMcpServer } from './mcp-review.js';
 
 function selfModDecide(label: string) {
-  return (input: GuardInput) => {
+  return async (input: GuardInput) => {
     if (input.actor.kind !== 'agent') {
       return DENY(`${label} is a container-originated action.`);
     }
-    return ALLOW('requested by the agent');
+    if (!(await requesterHasAdminPrivilege(input.actor.agentGroupId, input.actor.sessionId))) return DENY(OWNER_ONLY);
+    return ALLOW('requested by an owner or admin');
   };
 }
 
 const allowInstallPackages = selfModDecide('install_packages');
+const allowAddMcpServer = selfModDecide('add_mcp_server');
 export const selfModInstallPackages = defineGuardedAction({
   action: 'self_mod.install_packages',
   decide: (input) => {
@@ -34,9 +38,8 @@ export const selfModInstallPackages = defineGuardedAction({
 
 export const selfModAddMcpServer = defineGuardedAction({
   action: 'self_mod.add_mcp_server',
-  decide({ actor, payload }) {
-    if (actor.kind !== 'agent') return DENY('add_mcp_server is a container-originated action.');
-    if (!reviewMcpServer(payload).payload) return DENY(MCP_REFUSAL);
-    return ALLOW('requested by the agent');
+  decide(input) {
+    if (input.actor.kind === 'agent' && !reviewMcpServer(input.payload).payload) return DENY(MCP_REFUSAL);
+    return allowAddMcpServer(input);
   },
 });
