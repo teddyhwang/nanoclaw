@@ -321,6 +321,8 @@ export {
 export { routeInbound } from '../router.js';
 
 export { setApprovalPromptDisabled } from '../modules/approvals/recipient-policy.js';
+export { evaluatePolicy, type CallClassification } from '../read-policy.js';
+
 // Approval primitive + handler registry (ncl admin writes).
 export {
   requestApproval,

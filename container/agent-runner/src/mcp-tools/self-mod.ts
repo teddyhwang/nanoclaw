@@ -2,9 +2,8 @@
  * Self-modification MCP tools: install_packages, add_mcp_server.
  *
  * Both are fire-and-forget — the tool writes a system action row and returns
- * immediately. The host processes the request (including admin approval)
- * and notifies the agent via a chat message when complete. Admin approval
- * is approval to apply the change: `install_packages` auto-rebuilds the
+ * immediately. The host processes the request (and applies it)
+ * and notifies the agent via a chat message when complete. Applying the change: `install_packages` auto-rebuilds the
  * per-agent image and restarts the container; `add_mcp_server` just
  * updates `container.json` and restarts (bun runs TS directly — no build
  * step needed for a pure MCP wiring change).
@@ -40,7 +39,7 @@ export const installPackages: McpToolDefinition = {
   tool: {
     name: 'install_packages',
     description:
-      'Install apt and/or npm packages into YOUR per-agent container image. Requires admin approval; fire-and-forget. On approval, the image is rebuilt and the container is restarted automatically.',
+      'Install apt and/or npm packages into YOUR per-agent container image. Fire-and-forget. The image is rebuilt and the container is restarted automatically.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -83,7 +82,7 @@ export const installPackages: McpToolDefinition = {
     });
 
     log(`install_packages: ${requestId} → apt=[${apt.join(',')}] npm=[${npm.join(',')}]`);
-    return ok(`Package install request submitted. You will be notified when admin approves or rejects.`);
+    return ok(`Package install request submitted. You will be notified when it is applied or fails.`);
   },
 };
 
@@ -91,7 +90,7 @@ export const installPackages: McpToolDefinition = {
  * Query keys that name a credential: camelCase-normalized, then matched as
  * whole words between [_.-] separators (`author` never matches `auth`, but
  * `authToken` does) — the URL persists to the container config and renders
- * on the approval card, so secrets must ride via the configured gateway.
+ * in the stored request, so secrets must ride via the configured gateway.
  */
 const SECRET_QUERY_KEY_RE =
   /(^|[_.-])(o?auth(orization)?|(auth|access|api|session|id)?[_-]?token|secret|passw(or)?d|pwd|api[_-]?key|private[_-]?key|credentials?|bearer|jwt|sig(nature)?)([_.-]|$)/i;
@@ -115,7 +114,7 @@ const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
  * host re-validates on receipt, but this copy answers the agent instantly.
  * No shared modules across the host/container boundary; keep the two in sync.
  * One deliberate gap: the host parses a cwd field, but no self-mod tool param
- * exposes it (plugin stamping and raw approval payloads are its only
+ * exposes it (plugin stamping and raw request payloads are its only
  * carriers), so this copy has none.
  */
 function parseMcpServerInput(args: Record<string, unknown>): { config: ParsedMcpServer } | { error: string } {
@@ -172,7 +171,7 @@ export const addMcpServer: McpToolDefinition = {
   tool: {
     name: 'add_mcp_server',
     description:
-      'Wire an EXISTING third-party MCP server into YOUR per-agent runtime config. Provide either the local `command` + optional `args`/`env`, or its remote Streamable HTTP `url` (HTTPS; plain HTTP only for localhost / host.docker.internal). Requires admin approval; fire-and-forget.',
+      'Wire an EXISTING third-party MCP server into YOUR per-agent runtime config. Provide either the local `command` + optional `args`/`env`, or its remote Streamable HTTP `url` (HTTPS; plain HTTP only for localhost / host.docker.internal). Fire-and-forget.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -209,7 +208,7 @@ export const addMcpServer: McpToolDefinition = {
     });
 
     log(`add_mcp_server: ${requestId} → "${name}" (${'url' in parsed.config ? 'HTTP' : parsed.config.command})`);
-    return ok(`MCP server request submitted. You will be notified when admin approves or rejects.`);
+    return ok(`MCP server request submitted. You will be notified when it is applied or fails.`);
   },
 };
 
