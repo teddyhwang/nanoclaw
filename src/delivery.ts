@@ -38,12 +38,7 @@ import {
   type DeliveryAttemptRow,
 } from './db/coordination.js';
 import { isChannelUnavailableError } from './channels/channel-unavailable.js';
-import {
-  runGuarded,
-  splitReplayPayload,
-  type DeliveryGuardSpec,
-  type GuardedDeliveryHandler,
-} from './delivery-guard.js';
+import { runGuarded, type DeliveryGuardSpec, type GuardedDeliveryHandler } from './delivery-guard.js';
 import { emitEngineEvent, type EngineEventMap } from './engine/events.js';
 import { isUnguarded, type Unguarded } from './guard/index.js';
 import { mapConcurrent } from './concurrency.js';
@@ -54,7 +49,7 @@ import { normalizeOptions } from './channels/ask-question.js';
 import { clearOutbox, readOutboxFiles, withExistingMailboxSession } from './session-manager.js';
 import { pauseTypingRefreshAfterDelivery, setTypingAdapter } from './modules/typing/index.js';
 import type { OutboundFile } from './channels/adapter.js';
-import type { AgentGroup, PendingApproval, Session } from './types.js';
+import type { AgentGroup, Session } from './types.js';
 import type { OutboundMessage } from './mailbox/index.js';
 import { retryWhileBusy } from './mailbox/sqlite/busy.js';
 import { readUndelivered } from './mailbox/undelivered.js';
@@ -1381,25 +1376,6 @@ export function registerDeliveryAction(
   // The overloads pair each handler shape with its declaration; the merged
   // implementation signature erases that pairing, hence the one cast.
   getDeliveryActions().set(action, { guard: guardDecl, handler } as DeliveryEntry);
-}
-
-/**
- * Approve continuation for a guard-wrapped delivery action: re-enter the
- * entry with the approval row as the grant. The guard treats the grant as
- * hold-satisfied but re-runs the structural checks, so approve-then-revoke
- * does not execute. Domains register this as their approval handler in the
- * same line that registers the action.
- */
-export function reenterGuardedDeliveryAction(action: string) {
-  return async (ctx: { session: Session; payload: Record<string, unknown>; approval: PendingApproval }) => {
-    const entry = getDeliveryActions().get(action);
-    if (!entry || isUnguardedEntry(entry)) {
-      log.warn('Approved replay for an action that is not guard-wrapped — dropping', { action });
-      return;
-    }
-    const { content, context } = splitReplayPayload(ctx.payload);
-    await runGuarded(action, entry.guard, entry.handler, content, ctx.session, ctx.approval, context);
-  };
 }
 
 /**

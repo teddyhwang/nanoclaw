@@ -58,7 +58,7 @@ export interface DeliveryGuardSpec {
    */
   precheck?: (content: Record<string, unknown>, session: Session) => boolean | Promise<boolean>;
   /** Create the hold (the domain's requestApproval call — card text lives with the domain). */
-  requestHold: (content: Record<string, unknown>, session: Session) => Promise<void>;
+  requestHold?: (content: Record<string, unknown>, session: Session) => Promise<void>;
   /** Tell the requester about a deny. */
   onDeny?: (content: Record<string, unknown>, session: Session, reason: string) => void | Promise<void>;
 }
@@ -94,8 +94,8 @@ export async function runGuarded(
   }
   if (decision.effect === 'hold') {
     await (context
-      ? holdStorage.run(context, () => spec.requestHold(content, session))
-      : spec.requestHold(content, session));
+      ? holdStorage.run(context, () => spec.requestHold?.(content, session))
+      : spec.requestHold?.(content, session));
     return;
   }
   await handler(content, session, context);

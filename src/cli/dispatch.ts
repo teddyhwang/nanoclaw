@@ -140,16 +140,6 @@ async function dispatchResolved(
   const agentCliScope =
     ctx.caller === 'agent' ? ((await getContainerConfig(ctx.agentGroupId))?.cli_scope ?? 'group') : undefined;
   if (ctx.caller === 'agent') {
-    // Optimus fork: the sensitive-action kill switch is owner/admin-controlled.
-    // No container caller may disable its own gate, even with global CLI scope.
-    if (req.args.sensitive_gate_mode !== undefined || req.args.sensitive_gate !== undefined) {
-      return err(
-        req.id,
-        'forbidden',
-        'The sensitive-action gate is owner/admin-controlled and cannot be changed from inside an agent.',
-      );
-    }
-
     if (agentCliScope === 'group') {
       // Auto-fill agent-group-related args so the agent doesn't need
       // to pass its own group ID explicitly.

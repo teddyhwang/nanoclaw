@@ -173,7 +173,7 @@ async function main(): Promise<void> {
 
   // 4. Core starts the selected gateway's normalized approval subscription
   // only after persistence and delivery are ready.
-  await startGatewayApprovalCoordinator(gatewayProvider, deliveryAdapter, stopGatewaySessionsForUnavailability, {
+  await startGatewayApprovalCoordinator(gatewayProvider, stopGatewaySessionsForUnavailability, {
     onAvailable: resumeGatewaySessionAdmission,
     waitUntilReady: true,
   });

@@ -320,44 +320,13 @@ export {
 // run identically to a real chat message.
 export { routeInbound } from '../router.js';
 
-// Sensitive-action gate (Phase 1, v6/v7). The dashboard-server MCP
-// preHandler can't call requestConfirmation directly (separate process,
-// no engine link, adapter+registry engine-only — spike-verified). It
-// forwards every tools/call to the optimus dashboard-bridge, which calls
-// decideSensitiveGate() here, in-process with the engine, so the actor-id
-// namespacing, the (session,actor) grant check, and the policy all have
-// one source of truth (zero drift vs clicker-auth — the reason for the
-// bridge-decides seam). See modules/approvals/sensitive-gate.ts and
-// knowledge/projects/sensitive-action-approvals.md.
-export {
-  decideSensitiveGate,
-  checkSensitiveGateWithoutPrompt,
-  // Strict host-only read brokers must not consult or touch live grants.
-  evaluatePolicy,
-  // The single source of actor-id namespacing — a host plugin that mints
-  // its own self-confirm card MUST namespace the raw platform sender id
-  // with this before passing it to requestConfirmation, or clicker-auth
-  // (which compares the namespaced clicker id) rejects the actor's own
-  // Confirm.
-  namespaceActorId,
-  parseCallClassification,
-  type CallClassification,
-  type SensitiveGateInput,
-  type SensitiveGateDecision,
-} from '../modules/approvals/sensitive-gate.js';
-
 export { setApprovalPromptDisabled } from '../modules/approvals/recipient-policy.js';
-// Self-confirmation primitive + approval-handler registry, for host plugins
-// that drive their own in-channel approval flows (e.g. auto-escalation's
-// owner approval). Engine-side because the delivery adapter + response
-// registry live here. See knowledge/projects/sensitive-action-approvals.md.
+// Approval primitive + handler registry (ncl admin writes).
 export {
   requestApproval,
-  requestConfirmation,
   registerApprovalHandler,
   notifyAgent,
   type RequestApprovalOptions,
-  type RequestConfirmationOptions,
   type ApprovalHandlerContext,
 } from '../modules/approvals/primitive.js';
 // Owner/admin role reads. Re-exported so a host plugin can target the

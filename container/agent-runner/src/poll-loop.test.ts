@@ -7,19 +7,23 @@ import { initTestSessionDb, closeSessionDb, getInboundDb, getOutboundDb } from '
 import { getPendingMessages, markCompleted, type MessageInRow } from './db/messages-in.js';
 import { getUndeliveredMessages } from './db/messages-out.js';
 import { getAgentMailbox } from './mailbox/index.js';
-import { formatMessages, extractRouting, GENERIC_FAILURE_NOTICE, isClearCommand, isRunnerCommand } from './formatter.js';
+import {
+  formatMessages,
+  extractRouting,
+  GENERIC_FAILURE_NOTICE,
+  isClearCommand,
+  isRunnerCommand,
+} from './formatter.js';
 import { isHandledErrorResultEcho, processQuery } from './poll-loop.js';
 import { AUTH_FAILURE_USER_TEXT } from './provider-auth-failure.js';
 import { OVERLOADED_USER_TEXT, RATE_LIMIT_USER_TEXT } from './user-failure-notice.js';
 import { FAILED_TURN_KEY, consumeFailedTurnNotice } from './failed-turn-notice.js';
-import { confirmationGatePaused, noteToolResult, resetConfirmationGateState } from './confirmation-gate-state.js';
 import { MockProvider } from './providers/mock.js';
 import {
   prependDeliveryFeedback,
   shouldSendErrorResponseForBatch,
   deliverMidTurnBlocks,
   dispatchResultText,
-  isAwaitingSensitiveConfirmation,
   shouldKeepaliveBridge,
 } from './poll-loop.js';
 import type { RoutingContext } from './formatter.js';
@@ -935,33 +939,6 @@ describe('dispatchResultText safety net (local fork patch)', () => {
     expect(JSON.parse(out[0].content)).toEqual({ action: 'silent_turn_complete' });
   });
 
-  it('SUPPRESSES the scary degraded fallback on an addressed turn that is awaiting sensitive-gate confirmation', async () => {
-    // 2026-05-18 confidence-killer: a gated request makes the model end
-    // its turn with only `<internal>Waiting for X confirmation.</internal>`
-    // (zero <message>) — an addressed, zero-output turn. Pre-fix this hit
-    // the "[degraded — likely tool failure] this is a bug, try again"
-    // safety-net BEFORE the user even tapped Confirm; the real answer
-    // arrived ~20s later. It is an EXPECTED pause, not a failure: must
-    // emit a quiet silent_turn_complete, NOT a chat message.
-    insertChannelDestination('boys-night');
-
-    await dispatchResultText(
-      '<internal>Waiting for Google Calendar confirmation.</internal>',
-      ROUTING,
-      true, // addressed
-    );
-
-    const out = getUndeliveredMessages();
-    expect(out).toHaveLength(1);
-    expect(out[0].kind).toBe('system');
-    expect(JSON.parse(out[0].content)).toEqual({
-      action: 'silent_turn_complete',
-    });
-    // Crucially: NO scary "this is a bug / tool failure" chat message.
-    const anyChat = out.find((m) => m.channel_type !== null);
-    expect(anyChat).toBeUndefined();
-  });
-
   it('REGRESSION GUARD: a genuine no-output addressed turn gets a non-alarming scoped fallback', async () => {
     // The real tool-failure case (2026-05-17 AI Friends) must not silently
     // disappear or synthesize an alarming internal diagnostic.
@@ -1453,82 +1430,7 @@ describe('dispatchResultText safety net (local fork patch)', () => {
   });
 });
 
-describe('isAwaitingSensitiveConfirmation (false-degraded suppression detector)', () => {
-  it('matches the model\'s standard "waiting for <provider> confirmation" internal note', () => {
-    expect(isAwaitingSensitiveConfirmation('<internal>Waiting for Google Calendar confirmation.</internal>')).toBe(
-      true,
-    );
-    expect(isAwaitingSensitiveConfirmation('Waiting for iXACT confirmation')).toBe(true);
-  });
-
-  it("matches the gate's verbatim pending-result language", () => {
-    expect(
-      isAwaitingSensitiveConfirmation("`google_call` is awaiting the user's confirmation (a prompt is shown in chat)."),
-    ).toBe(true);
-    expect(isAwaitingSensitiveConfirmation('A confirm prompt has been posted in the chat.')).toBe(true);
-  });
-
-  it('does NOT match a genuine tool failure / no-answer turn (the real degraded case must survive)', () => {
-    expect(
-      isAwaitingSensitiveConfirmation(
-        '<internal>search_conversations returned nothing and I have no answer.</internal>',
-      ),
-    ).toBe(false);
-    expect(isAwaitingSensitiveConfirmation('the calendar API returned a 500 error')).toBe(false);
-    expect(isAwaitingSensitiveConfirmation('')).toBe(false);
-    // Mentions "confirm" but not as a pending-gate pause — must not
-    // over-match and silence a real reply.
-    expect(isAwaitingSensitiveConfirmation('I booked it. Can you confirm the date works for you?')).toBe(false);
-  });
-
-  it('matches the verbatim Boys Night 2026-08-01 text that slipped through', () => {
-    // The live false failure. Every pre-fix pattern missed by a word or a
-    // sentence boundary: the model wrote "Waiting **on**" (not "waiting
-    // for"), and the period right after "prompt" stopped `[^.]*` from
-    // reaching a pending-ish qualifier.
-    expect(
-      isAwaitingSensitiveConfirmation(
-        '<internal>Precedent confirmed: same pattern as August. Waiting on the calendarList ' +
-          'confirmation prompt. Ending turn without commentary per tool instruction.</internal>',
-      ),
-    ).toBe(true);
-  });
-
-  it('matches common paraphrases of the same pause', () => {
-    expect(isAwaitingSensitiveConfirmation('<internal>Waiting on Google confirmation.</internal>')).toBe(true);
-    expect(isAwaitingSensitiveConfirmation('Awaiting your confirmation.')).toBe(true);
-    expect(isAwaitingSensitiveConfirmation('The confirmation card is up.')).toBe(true);
-    expect(isAwaitingSensitiveConfirmation('Ending my turn without commentary.')).toBe(true);
-  });
-});
-
-describe('confirmation-gate state (authoritative tool-result signal)', () => {
-  it('flags the turn from the gate tool result, independent of model prose', () => {
-    resetConfirmationGateState();
-    expect(confirmationGatePaused()).toBe(false);
-    // Verbatim gate pending-result, as the tool returns it.
-    noteToolResult(
-      "`google_call` is awaiting the user's confirmation (a prompt is already shown in chat). " +
-        'Do NOT message the user about it and do NOT re-issue this call. End your turn now without commentary.',
-      isAwaitingSensitiveConfirmation,
-    );
-    expect(confirmationGatePaused()).toBe(true);
-  });
-
-  it('ignores ordinary tool results and resets between turns', () => {
-    resetConfirmationGateState();
-    noteToolResult('{"items":[{"id":"tico","summary":"Tico"}]}', isAwaitingSensitiveConfirmation);
-    noteToolResult('', isAwaitingSensitiveConfirmation);
-    expect(confirmationGatePaused()).toBe(false);
-
-    noteToolResult("is awaiting the user's confirmation", isAwaitingSensitiveConfirmation);
-    expect(confirmationGatePaused()).toBe(true);
-    // Reset is load-bearing: a sticky flag would silence the safety net for
-    // genuinely broken later turns in the same container.
-    resetConfirmationGateState();
-    expect(confirmationGatePaused()).toBe(false);
-  });
-});
+describe('confirmation-gate state (authoritative tool-result signal)', () => {});
 
 describe('shouldKeepaliveBridge', () => {
   // Guards the post-result keep-warm wedge fix (2026-05-20). The
@@ -1802,7 +1704,20 @@ describe('error result with no <message> envelope', () => {
 
   it('alerts the operator once, without content, when a non-auth failure notice reaches a user', async () => {
     const { query } = makeResultQuery({ type: 'result', text: STALL, isError: true });
-    await processQuery(query, ERR_ROUTING, ['m1'], 'pi_rpc', null, false, 'TestBot', [], null, undefined, 'prompt', undefined);
+    await processQuery(
+      query,
+      ERR_ROUTING,
+      ['m1'],
+      'pi_rpc',
+      null,
+      false,
+      'TestBot',
+      [],
+      null,
+      undefined,
+      'prompt',
+      undefined,
+    );
 
     const chats = getUndeliveredMessages().filter((row) => row.kind === 'chat');
     expect(chats).toHaveLength(1);
@@ -1827,7 +1742,20 @@ describe('error result with no <message> envelope', () => {
 
   it('sends a clean notice for a raw provider error and keeps the raw detail in the operator alert', async () => {
     const { query } = makeResultQuery({ type: 'result', text: null, isError: true, error: RAW_PROVIDER_ERROR });
-    await processQuery(query, ERR_ROUTING, ['m1'], 'claude', null, false, 'TestBot', [], null, undefined, 'prompt', undefined);
+    await processQuery(
+      query,
+      ERR_ROUTING,
+      ['m1'],
+      'claude',
+      null,
+      false,
+      'TestBot',
+      [],
+      null,
+      undefined,
+      'prompt',
+      undefined,
+    );
 
     const chats = getUndeliveredMessages().filter((row) => row.kind === 'chat');
     expect(chats).toHaveLength(1);
@@ -1847,7 +1775,20 @@ describe('error result with no <message> envelope', () => {
       isError: true,
       error: 'Both claude and codex have reached their usage limits. Please try again after one of the limits resets.',
     });
-    await processQuery(query, ERR_ROUTING, ['m1'], 'claude', null, false, 'TestBot', [], null, undefined, 'prompt', undefined);
+    await processQuery(
+      query,
+      ERR_ROUTING,
+      ['m1'],
+      'claude',
+      null,
+      false,
+      'TestBot',
+      [],
+      null,
+      undefined,
+      'prompt',
+      undefined,
+    );
     const chats = getUndeliveredMessages().filter((row) => row.kind === 'chat');
     expect(chats.map((row) => JSON.parse(row.content).text)).toEqual([RATE_LIMIT_USER_TEXT]);
     expect(systemActions().find((a) => a.action === 'failure_notice_delivered')?.rawError).toContain('codex');
@@ -1855,7 +1796,20 @@ describe('error result with no <message> envelope', () => {
 
   it('leaves auth failure notices to the provider_auth_failure alert', async () => {
     const { query } = makeResultQuery({ type: 'result', text: REVOKED, isError: true });
-    await processQuery(query, ERR_ROUTING, ['m1'], 'claude', null, false, 'TestBot', [], null, undefined, 'prompt', undefined);
+    await processQuery(
+      query,
+      ERR_ROUTING,
+      ['m1'],
+      'claude',
+      null,
+      false,
+      'TestBot',
+      [],
+      null,
+      undefined,
+      'prompt',
+      undefined,
+    );
     expect(systemActions().filter((a) => a.action === 'failure_notice_delivered')).toHaveLength(0);
     expect(systemActions().filter((a) => a.action === 'provider_auth_failure')).toHaveLength(1);
   });

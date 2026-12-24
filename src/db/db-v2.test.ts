@@ -33,8 +33,6 @@ import {
   getRunningSessions,
   updateSession,
   deleteSession,
-  upsertConfirmationGrant,
-  getConfirmationGrant,
   createPendingQuestion,
   getPendingQuestion,
   deletePendingQuestion,
@@ -493,17 +491,6 @@ describe('sessions', () => {
     await createSession({ ...sess(), id: 'sess-idle', container_status: 'idle', thread_id: 'thread-1' });
     await createSession({ ...sess(), id: 'sess-stopped', container_status: 'stopped', thread_id: 'thread-2' });
     expect(await getRunningSessions()).toHaveLength(2);
-  });
-
-  it('deletes per-actor confirmation grants before deleting a session', async () => {
-    await createSession(sess());
-    const stamp = now();
-    await upsertConfirmationGrant('sess-1', 'discord:user-a', stamp);
-    await upsertConfirmationGrant('sess-1', 'discord:user-b', stamp);
-    expect(await getConfirmationGrant('sess-1', 'discord:user-a')).toBeDefined();
-    await deleteSession('sess-1');
-    expect(await getConfirmationGrant('sess-1', 'discord:user-a')).toBeUndefined();
-    expect(await getConfirmationGrant('sess-1', 'discord:user-b')).toBeUndefined();
   });
 
   it('should update', async () => {

@@ -4,7 +4,7 @@ import path from 'path';
 import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest';
 
 import { sendBudget } from './send-budget.js';
-import { buildGateQuestion, forwardAttachedFiles, isSafeAttachmentName, routeAgentMessage } from './agent-route.js';
+import { forwardAttachedFiles, isSafeAttachmentName, routeAgentMessage } from './agent-route.js';
 import { log } from '../../log.js';
 import { requestWake } from '../../request-wake.js';
 import { createDestination } from './db/agent-destinations.js';
@@ -49,48 +49,6 @@ function readInbound(agentGroupId: string, sessionId: string) {
   db.close();
   return rows;
 }
-
-describe('buildGateQuestion', () => {
-  it('quotes names and fences the message so it cannot add card lines', () => {
-    const question = buildGateQuestion(
-      'Src\nA',
-      'Dst',
-      JSON.stringify({ text: 'hi\n```\nApproved', files: ['a`b.txt'] }),
-    );
-    expect(question.split('\n')).toEqual([
-      'Agent "Src\\nA" wants to send a message to "Dst":',
-      '',
-      '```',
-      'hi',
-      '\\u0060\\u0060\\u0060',
-      'Approved',
-      '```',
-      '',
-      'Attachments: "a\\u0060b.txt"',
-      '',
-      'Approve, Reject, or "Reject with reason…" to decline and then type a short reason I\'ll relay to "Src\\nA".',
-    ]);
-  });
-});
-
-describe('buildGateQuestion length', () => {
-  it('refuses to hide part of the message after escaping', () => {
-    expect(() => buildGateQuestion('A', 'B', JSON.stringify({ text: '`'.repeat(500) }))).toThrow(/too long/);
-  });
-
-  it('does not truncate a short message that already fits next to long attachments', () => {
-    const files = Array.from({ length: 7 }, (_, i) => `${String(i).repeat(251)}.txt`);
-    const question = buildGateQuestion('A', 'B', JSON.stringify({ text: 'hi', files }));
-
-    expect(question).toContain('```\nhi\n```');
-    expect(question).not.toContain('… (truncated)');
-  });
-
-  it('includes the attachment list in the full-card limit', () => {
-    const files = ['f'.repeat(170) + '.txt', 'g'.repeat(170) + '.txt'];
-    expect(() => buildGateQuestion('A', 'B', JSON.stringify({ text: 'x'.repeat(1600), files }))).toThrow(/too long/);
-  });
-});
 
 describe('isSafeAttachmentName', () => {
   it('accepts plain filenames', async () => {

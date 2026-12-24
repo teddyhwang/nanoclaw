@@ -22,15 +22,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { peerDeliveryKey, peerDeliveryDigest, serializePeerDelivery } from './peer-delivery.js';
 import { getDb } from '../../db/connection.js';
 import { reservePeerWake } from './peer-wake-store.js';
-import { getMessagePolicy } from './db/agent-message-policies.js';
 import { AnchoredDir } from '../../anchored-dir.js';
 import { slashCommandName } from '../../slash-command.js';
 import { sendBudget, MAX_FILES, MAX_FILE_BYTES, MAX_MESSAGE_FILE_BYTES } from './send-budget.js';
-import { fenceForCard, quoteForCard } from '../../card-text.js';
-import { MAX_CARD_QUESTION_LENGTH } from '../../channels/ask-question.js';
 import { inboxFolderName, isSafeAttachmentName } from '../../attachment-safety.js';
-import { getAgentGroup } from '../../db/agent-groups.js';
-import { findSessionByAgentGroup, getSession } from '../../db/sessions.js';
+import { getSession } from '../../db/sessions.js';
 import { requestWake } from '../../request-wake.js';
 import { GuardDenyError, guard } from '../../guard/index.js';
 import { log } from '../../log.js';
@@ -40,12 +36,10 @@ import {
   withExistingMailboxSession,
   writeSessionMessageOnce,
 } from '../../session-manager.js';
-import type { PendingApproval, Session } from '../../types.js';
-import { requestApproval } from '../approvals/index.js';
-import { A2A_MESSAGE_GATE_ACTION, a2aSend } from './guard.js';
+import type { Session } from '../../types.js';
+import { a2aSend } from './guard.js';
 
 export { isSafeAttachmentName };
-export { A2A_MESSAGE_GATE_ACTION } from './guard.js';
 
 export interface ForwardedAttachment {
   name: string;
@@ -220,53 +214,31 @@ async function alreadyDelivered(
   return prior === true;
 }
 
-export async function routeAgentMessage(
-  msg: RoutableAgentMessage,
-  session: Session,
-  opts: { grant?: PendingApproval } = {},
-): Promise<void> {
-  // Snapshot claims once. Live approval validation still happens inside
-  // the per-operation queue, including for an exact duplicate.
+export async function routeAgentMessage(msg: RoutableAgentMessage, session: Session): Promise<void> {
+  // Snapshot claims once, even for an exact duplicate.
   const request = { id: msg.id, platform_id: msg.platform_id, content: msg.content, in_reply_to: msg.in_reply_to };
   const source = { ...session };
-  const grant = opts.grant ? { ...opts.grant } : undefined;
-  const key = peerDeliveryKey(
-    source.agent_group_id,
-    source.id,
-    request.platform_id ?? '',
-    request.id,
-    grant?.approval_id,
-  );
-  return serializePeerDelivery(key, () => routeOne(request, source, key, { grant }));
+  const key = peerDeliveryKey(source.agent_group_id, source.id, request.platform_id ?? '', request.id);
+  return serializePeerDelivery(key, () => routeOne(request, source, key));
 }
 
-async function routeOne(
-  msg: RoutableAgentMessage,
-  session: Session,
-  key: string,
-  opts: { grant?: PendingApproval },
-): Promise<void> {
+async function routeOne(msg: RoutableAgentMessage, session: Session, key: string): Promise<void> {
   const sourceAgentGroupId = session.agent_group_id;
   const targetAgentGroupId = msg.platform_id;
   if (!targetAgentGroupId) {
     throw new Error(`agent-to-agent message ${msg.id} is missing a target agent group id`);
   }
 
-  // Agent messages have no human command authority, even on self-edges
-  // or when an operator approves the transfer of a message.
+  // Agent messages have no human command authority, even on self-edges.
   const envelope = parseMessageContent(msg.content);
   if (slashCommandName(envelope.text.trim()) !== null) throw new GuardDenyError('Agent messages cannot run commands');
 
-  // The a2a.send decision (guard.ts) carries the checks verbatim in their
-  // original order: destination ACL deny, target-exists deny, self-send
-  // allow, agent_message_policies hold. An approved replay carries the
-  // grant — the hold is satisfied but the structure is re-checked live, so
-  // revoking a destination between hold and approve blocks delivery.
+  // Destination ACL and target checks (guard.ts).
   const decision = await guard(a2aSend, {
     actor: { kind: 'agent', agentGroupId: sourceAgentGroupId, sessionId: session.id },
     resource: { from: sourceAgentGroupId, to: targetAgentGroupId },
     payload: { id: msg.id, platform_id: targetAgentGroupId, content: msg.content, in_reply_to: msg.in_reply_to },
-    grant: opts.grant ?? null,
+    grant: null,
   });
 
   if (decision.effect === 'deny') {
@@ -277,7 +249,6 @@ async function routeOne(
     log.warn('Agent message throttled', { from: sourceAgentGroupId, to: targetAgentGroupId });
     throw new GuardDenyError('Agent message budget exhausted');
   }
-  // Pin approval to the exact bytes, not to mutable names in the outbox.
   // The same bounded buffers are written on delivery, even on a route retry.
   const snapshot = readSnapshot({
     agentGroupId: sourceAgentGroupId,
@@ -285,65 +256,10 @@ async function routeOne(
     messageId: msg.id,
     filenames: envelope.files,
   });
-  if ((decision.effect === 'hold' || opts.grant) && snapshot.length !== envelope.files.length)
-    throw new GuardDenyError('Cannot approve missing or oversized attachments');
   const fileDigest = snapshot.length ? snapshotDigest(snapshot) : null;
-  if (opts.grant && (JSON.parse(opts.grant.payload).fileDigest ?? null) !== fileDigest)
-    throw new GuardDenyError('Attachments changed since approval');
   const receipt = { key, digest: peerDeliveryDigest(key, msg.id, msg.content, msg.in_reply_to, fileDigest) };
-  // Gated edge: hold the message and return (not throw) so the delivery loop
-  // consumes the outbound row; `applyA2aMessageGate` re-enters here with the
-  // grant on approve.
-  if (decision.effect === 'hold') {
-    // An already committed direct send may have lost its source ack just
-    // before a policy change. Don't issue a second operation for it. Only
-    // inspect an existing target; a pending card must not create a session.
-    const priorTarget =
-      (await findReplySession(msg, session, targetAgentGroupId)) ?? (await findSessionByAgentGroup(targetAgentGroupId));
-    if (priorTarget && (await alreadyDelivered(session, priorTarget, receipt))) return;
-    const sourceName = (await getAgentGroup(sourceAgentGroupId))?.name ?? sourceAgentGroupId;
-    const targetName = (await getAgentGroup(targetAgentGroupId))?.name ?? targetAgentGroupId;
-    const policy = await getMessagePolicy(sourceAgentGroupId, targetAgentGroupId);
-    if (!policy || policy.approver !== decision.approverUserId) throw new GuardDenyError('Message policy changed');
-    const submission = await requestApproval({
-      session,
-      agentName: sourceName,
-      action: A2A_MESSAGE_GATE_ACTION,
-      approverUserId: decision.approverUserId,
-      title: GATE_CARD_TITLE,
-      question: buildGateQuestion(sourceName, targetName, msg.content),
-      payload: {
-        sourceAgentGroupId,
-        policyVersion: policy.created_at,
-        fileDigest,
-        id: msg.id,
-        platform_id: targetAgentGroupId,
-        content: msg.content,
-        in_reply_to: msg.in_reply_to,
-      },
-    });
-    if (submission === 'refused') return;
-    log.info('Agent message held for approval', {
-      from: sourceAgentGroupId,
-      to: targetAgentGroupId,
-      msgId: msg.id,
-    });
-    return;
-  }
-
-  // Keep the prior deterministic text id so pre-upgrade approvals remain
-  // idempotent. Files always use a fresh folder, even after a crash.
-  const replayId =
-    opts.grant && !envelope.files.length
-      ? 'a2a-' +
-        createHash('sha256')
-          .update(JSON.stringify([session.id, opts.grant.approval_id]))
-          .digest('hex')
-      : undefined;
-  await performAgentRoute(msg, session, targetAgentGroupId, snapshot, receipt, !!opts.grant, replayId);
+  await performAgentRoute(msg, session, targetAgentGroupId, snapshot, receipt);
 }
-
-const GATE_CARD_TITLE = 'Message approval';
 
 function parseMessageContent(contentStr: string): { text: string; files: string[]; failureNotice: boolean } {
   if (Buffer.byteLength(contentStr) > 32768) throw new GuardDenyError('Agent message exceeds 32 KiB');
@@ -379,22 +295,6 @@ function parseMessageContent(contentStr: string): { text: string; files: string[
   return { text, files, failureNotice: 'failureNotice' in body && body.failureNotice === true };
 }
 
-/** Exported for tests. */
-export function buildGateQuestion(sourceName: string, targetName: string, contentStr: string): string {
-  const { text, files } = parseMessageContent(contentStr);
-  const source = quoteForCard(sourceName);
-  const head = `Agent ${source} wants to send a message to ${quoteForCard(targetName)}:\n\n`;
-  const tailLines = files.length > 0 ? ['', `Attachments: ${files.map(quoteForCard).join(', ')}`] : [];
-  tailLines.push(
-    '',
-    `Approve, Reject, or "Reject with reason…" to decline and then type a short reason I'll relay to ${source}.`,
-  );
-  const question = head + fenceForCard(text) + '\n' + tailLines.join('\n');
-  if (question.length + GATE_CARD_TITLE.length > MAX_CARD_QUESTION_LENGTH)
-    throw new GuardDenyError('Message too long for full approval; shorten the text or attachment list');
-  return question;
-}
-
 /**
  * Cross-session route: pick the target session, forward files, write to its
  * inbound DB, wake it. Module-private — the only door is routeAgentMessage's
@@ -407,8 +307,6 @@ async function performAgentRoute(
   targetAgentGroupId: string,
   snapshot: Snapshot,
   receipt: DeliveryReceipt,
-  approved: boolean,
-  replayId?: string,
 ): Promise<void> {
   // A chat delete can remove the target session while the write is landing, which
   // leaves the message in an inbox nothing reads; route it once more if so.
@@ -416,8 +314,8 @@ async function performAgentRoute(
     const targetSession =
       (await findReplySession(msg, session, targetAgentGroupId)) ??
       (await resolveSession(targetAgentGroupId, null, null, 'agent-shared')).session;
-    if (await alreadyDelivered(session, targetSession, receipt, replayId)) return;
-    const a2aMsgId = replayId ?? `a2a-${randomUUID()}`;
+    if (await alreadyDelivered(session, targetSession, receipt)) return;
+    const a2aMsgId = `a2a-${randomUUID()}`;
 
     // If the source message references files (via `send_file`), forward the
     // bytes from the source's outbox into the target's inbox so the target
@@ -431,8 +329,6 @@ async function performAgentRoute(
     if (!(await reservePeerWake(getDb(), session.agent_group_id, targetAgentGroupId, snapshot.length > 0)))
       throw new GuardDenyError('Agent peer wake circuit open');
     const forwardedContent = forwardFileAttachments(msg, a2aMsgId, snapshot, targetAgentGroupId, targetSession.id);
-    if (approved && countForwardedFiles(forwardedContent) !== snapshot.length)
-      throw new GuardDenyError('Could not stage all approved attachments');
 
     const { inserted } = await writeSessionMessageOnce(
       targetAgentGroupId,

@@ -243,7 +243,7 @@ export async function _bootForHost(opts: { managedSignals: boolean }): Promise<v
   };
   setDeliveryAdapter(deliveryAdapter);
 
-  await startGatewayApprovalCoordinator(gatewayProvider, deliveryAdapter, stopGatewaySessionsForUnavailability, {
+  await startGatewayApprovalCoordinator(gatewayProvider, stopGatewaySessionsForUnavailability, {
     onAvailable: resumeGatewaySessionAdmission,
     waitUntilReady: true,
   });

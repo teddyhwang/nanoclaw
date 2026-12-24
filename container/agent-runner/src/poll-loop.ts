@@ -8,11 +8,6 @@ import {
   hasCommandReceipt,
   currentContinuation,
 } from './turn-identity.js';
-import {
-  confirmationGatePaused,
-  isAwaitingSensitiveConfirmation,
-  resetConfirmationGateState,
-} from './confirmation-gate-state.js';
 import { findByName, findByRouting, getAllDestinations, type DestinationEntry } from './destinations.js';
 import {
   getPendingMessages,
@@ -1614,10 +1609,6 @@ export async function processQuery(
   // those write straight to outbound.db and never appear as <message>
   // blocks. Captured once here, passed to every dispatchResultText call.
   const turnStartedAt = outboundDbNow();
-  // Clear the per-turn confirmation-gate flag. Sticky state here would
-  // suppress the addressed-silent safety net for genuinely broken later
-  // turns — the exact failure the net exists to catch.
-  resetConfirmationGateState();
   // Attribution: result events fold into one provider stream and the SDK
   // does not tag which pushed prompt produced a given <message> block.
   // The ROW COUNT and KEYS are always exact (one row per due task, keyed
@@ -3561,12 +3552,6 @@ export async function deliverMidTurnBlocks(
   return { delivered, replied, tail, dispatched, deliveredAssemblyFragment, dropped };
 }
 
-/**
- * True when a zero-output addressed turn is intentionally paused at the
- * sensitive-action confirmation gate. Re-exported for existing callers.
- */
-export { isAwaitingSensitiveConfirmation };
-
 /** Parse and dispatch the result-door representation of one provider turn. */
 export async function dispatchResultText(
   text: string,
@@ -3777,12 +3762,6 @@ export async function dispatchResultText(
           return { sent, hasUnwrapped, dispatched, resultBlocks, dropped };
         }
       }
-    }
-
-    if (addressed && (confirmationGatePaused() || isAwaitingSensitiveConfirmation(originalText))) {
-      log('Addressed turn is awaiting sensitive confirmation — suppressing degraded fallback');
-      await emitSilentTurnComplete();
-      return { sent, hasUnwrapped, dispatched, resultBlocks, dropped };
     }
 
     if (addressed) {

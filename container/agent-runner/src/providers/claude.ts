@@ -5,7 +5,6 @@ import {
   type PreCompactHookInput,
 } from '@anthropic-ai/claude-agent-sdk';
 
-import { isAwaitingSensitiveConfirmation, noteToolResult } from '../confirmation-gate-state.js';
 import { clearContainerToolInFlight, setContainerToolInFlight } from '../db/container-state.js';
 import { clearContinuationStartedAt, getContinuationStartedAt } from '../db/session-state.js';
 import { touchHeartbeat } from '../heartbeat.js';
@@ -242,17 +241,6 @@ const postToolUseHook: HookCallback = async (input) => {
     clearContainerToolInFlight();
   } catch (err) {
     log(`PostToolUse: failed to clear container_state: ${err instanceof Error ? err.message : String(err)}`);
-  }
-  // Record whether the sensitive-action gate paused this call. Testing the
-  // TOOL RESULT (emitted verbatim by the gate) rather than the model's later
-  // prose is what makes the addressed-silent suppression reliable — see
-  // confirmation-gate-state.ts for the 2026-08-01 Boys Night false failure
-  // this replaces.
-  try {
-    const i = input as { tool_response?: unknown };
-    noteToolResult(toolResponseText(i.tool_response), isAwaitingSensitiveConfirmation);
-  } catch (err) {
-    log(`PostToolUse: confirmation-gate sniff failed: ${err instanceof Error ? err.message : String(err)}`);
   }
   touchHeartbeat();
   return { continue: true };

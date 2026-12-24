@@ -106,7 +106,6 @@ function presentConfig(row: ContainerConfigRow): Record<string, unknown> {
     timezone: row.timezone,
     suppress_embeds: row.suppress_embeds === 1,
     assistant_prefix_separator: row.assistant_prefix_separator,
-    sensitive_gate_mode: row.sensitive_gate_mode === 'off' ? 'off' : 'enforce',
     updated_at: row.updated_at,
   };
 }
@@ -450,8 +449,7 @@ registerResource({
         'Update container config scalar fields. Changes are saved but do NOT take effect until you run `ncl groups restart`. ' +
         'Use --id <group-id> and any of: --provider, --model, --effort, --speed, --image-tag, --assistant-name, --max-messages-per-prompt, --cli-scope, ' +
         '--speed must be one of the speed tiers the group\'s provider declares (Claude: "standard", "fast"), or "" to follow the install default; a provider that declares none accepts only "". ' +
-        '--timezone (IANA id like "Europe/Lisbon"; "" clears back to the install default; scheduled-task times follow it immediately, message display after restart). ' +
-        '--sensitive-gate enforce|off (owner/admin only; takes effect immediately).',
+        '--timezone (IANA id like "Europe/Lisbon"; "" clears back to the install default; scheduled-task times follow it immediately, message display after restart).',
       handler: async (args) => {
         const id = args.id as string;
         if (!id) throw new Error('--id is required');
@@ -470,7 +468,6 @@ registerResource({
             | 'max_messages_per_prompt'
             | 'cli_scope'
             | 'timezone'
-            | 'sensitive_gate_mode'
           >
         > = {};
         if (args.provider !== undefined) updates.provider = args.provider as string;
@@ -497,17 +494,10 @@ registerResource({
           }
           updates.cli_scope = scope;
         }
-        if (args['sensitive-gate'] !== undefined || args.sensitive_gate_mode !== undefined) {
-          const mode = (args['sensitive-gate'] ?? args.sensitive_gate_mode) as string;
-          if (!['enforce', 'off'].includes(mode)) {
-            throw new Error('--sensitive-gate must be one of: enforce, off');
-          }
-          updates.sensitive_gate_mode = mode as 'enforce' | 'off';
-        }
 
         if (Object.keys(updates).length === 0) {
           throw new Error(
-            'Nothing to update — provide at least one of: --provider, --model, --effort, --speed, --image-tag, --assistant-name, --max-messages-per-prompt, --cli-scope, --timezone, --sensitive-gate',
+            'Nothing to update — provide at least one of: --provider, --model, --effort, --speed, --image-tag, --assistant-name, --max-messages-per-prompt, --cli-scope, --timezone',
           );
         }
 

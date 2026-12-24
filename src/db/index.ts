@@ -56,10 +56,6 @@ export {
   getRunningSessions,
   updateSession,
   deleteSession,
-  upsertConfirmationGrant,
-  getConfirmationGrant,
-  touchConfirmationGrant,
-  deleteConfirmationGrantsForSession,
   createPendingQuestion,
   getPendingQuestion,
   deletePendingQuestion,
@@ -72,7 +68,6 @@ export {
 export {
   getContainerConfig,
   getAllContainerConfigs,
-  getSensitiveGateMode,
   createContainerConfig,
   ensureContainerConfig,
   updateContainerConfigScalars,

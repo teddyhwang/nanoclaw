@@ -36,7 +36,6 @@
  */
 import type { AgentDestination } from '../../../types.js';
 import { getDb } from '../../../db/connection.js';
-import { deletePoliciesTouching, removeMessagePolicy } from './agent-message-policies.js';
 
 /**
  * ⚠️  Caller responsibility: after this returns, call
@@ -102,20 +101,11 @@ export async function hasDestination(
  * so the deletion propagates to the running container's inbound.db.
  */
 export async function deleteDestination(agentGroupId: string, localName: string): Promise<void> {
-  // Resolve the target first so we can drop a matching policy for this edge (no ghost gate on re-wire).
-  const row = await getDb().get<{ target_type: string; target_id: string }>(
-    'SELECT target_type, target_id FROM agent_destinations WHERE agent_group_id = ? AND local_name = ?',
-    agentGroupId,
-    localName,
-  );
   await getDb().run(
     'DELETE FROM agent_destinations WHERE agent_group_id = ? AND local_name = ?',
     agentGroupId,
     localName,
   );
-  if (row?.target_type === 'agent') {
-    await removeMessagePolicy(agentGroupId, row.target_id);
-  }
 }
 
 /**
@@ -135,7 +125,6 @@ export async function deleteAllDestinationsTouching(agentGroupId: string): Promi
     'agent',
     agentGroupId,
   );
-  await deletePoliciesTouching(agentGroupId);
 }
 
 /**

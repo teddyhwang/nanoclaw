@@ -38,7 +38,6 @@ vi.mock('./gateway-availability.js', () => ({
 vi.mock('./gateway-approval-coordinator.js', () => ({
   startGatewayApprovalCoordinator: async (
     _provider: unknown,
-    _delivery: unknown,
     _unavailable: unknown,
     options: { waitUntilReady?: boolean },
   ) => {

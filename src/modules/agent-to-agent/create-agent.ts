@@ -1,23 +1,9 @@
 /**
- * `create_agent` delivery-action bodies.
- *
- * SECURITY: `create_agent` writes to the CENTRAL DB (agent_groups,
- * container_configs, agent_destinations) and scaffolds host filesystem state —
- * a privileged operation a confined container is otherwise architecturally
- * barred from. The container's MCP tool gate is inside the (untrusted)
- * container and is trivially bypassed by writing the outbound system row
- * directly, so authorization MUST be enforced host-side: the delivery
- * registry wraps this action with the guard, whose `agents.create` decision
- * (./guard.ts) is the old cli_scope branch verbatim — trusted global-scope
- * groups allow, everything else (including unknown config, fail-closed)
- * holds for admin approval. On approve the continuation re-enters the
- * wrapped action with the approval row as its grant and `createAgent` runs.
- * `performCreateAgent` only creates plain agents. A template ref is not an
- * immutable manifest and cannot authorize a stamp.
+ * create_agent delivery-action bodies. The delivery registry wraps this action
+ * with the guard (./guard.ts); it runs when the agent asks. Only plain agents
+ * are created: a template ref is not an immutable manifest.
  */
 import { quoteForCard } from '../../card-text.js';
-import { cardQuestionTooLong } from '../../channels/ask-question.js';
-import { getDb } from '../../db/connection.js';
 import { createAgentGroup, getAgentGroup } from '../../db/agent-groups.js';
 import { getContainerConfig } from '../../db/container-configs.js';
 import { getSession } from '../../db/sessions.js';
@@ -27,7 +13,6 @@ import { initGroupFilesystem } from '../../group-init.js';
 import { log } from '../../log.js';
 import { writeSessionMessage } from '../../session-manager.js';
 import type { AgentGroup, Session } from '../../types.js';
-import { requestApproval } from '../approvals/index.js';
 import { createDestination, getDestinationByName, normalizeName } from './db/agent-destinations.js';
 import { writeDestinations } from './write-destinations.js';
 
@@ -66,7 +51,7 @@ function fitsRequest(content: Record<string, unknown>): boolean {
   }
 }
 
-/** Guard precheck: malformed requests are answered without ever creating a hold. */
+/** Guard precheck: malformed requests are answered before anything is written. */
 export async function validateCreateAgent(content: Record<string, unknown>, session: Session): Promise<boolean> {
   const name = typeof content.name === 'string' ? content.name : '';
   if (
@@ -80,7 +65,7 @@ export async function validateCreateAgent(content: Record<string, unknown>, sess
     );
     return false;
   }
-  // UTF-8 staging would silently replace an unpaired surrogate after approval.
+  // UTF-8 staging would silently replace an unpaired surrogate .
   if (
     content.instructions != null &&
     (typeof content.instructions !== 'string' || /\p{Cs}/u.test(content.instructions))
@@ -105,8 +90,7 @@ export async function validateCreateAgent(content: Record<string, unknown>, sess
   // A name the requester already has makes no folder: createAgent answers it as a collision, or a
   // wrapper resumes that agent (slack-agent-flow's parked app), so only a new name's folder is checked.
   if (await getDestinationByName(session.agent_group_id, base)) return true;
-  // Only what the name alone decides, so no admin is carded for it. Whether another group holds the
-  // folder is not a confined agent's to learn before approval; the create refuses a taken one.
+  // Only what the name alone decides, here. The create refuses a taken folder.
   const notify = (text: string): Promise<void> => notifyAgent(session, text);
   return (
     (await folderFor(name, notify, () => {
@@ -152,72 +136,6 @@ export function templateApprovalNote(content: Record<string, unknown>): string {
   return ` Instructions: ${instructions ? quoteForCard(instructions) : '(none)'}.`;
 }
 
-const MAX_GROUP_HOLDS = 4;
-const MAX_SESSION_HOLDS = 2;
-// Match the create guard's live-grant window. Module holds identify the source
-// via session_id, not pending_approvals.agent_group_id.
-const HOLD_WINDOW_MS = 15 * 60_000;
-
-// Reserve before reading pending rows. On the single host this closes the gap
-// between checking pending rows and requestApproval persisting its row.
-const sending = new Map<string, Map<string, string>>();
-
-/** Guard hold: card the requesting group's admin chain. */
-export async function requestCreateAgentHold(content: Record<string, unknown>, session: Session): Promise<void> {
-  if (content.template !== undefined) return notifyAgent(session, TEMPLATE_REFUSAL);
-  const payload = createAgentHoldPayload(content);
-  const sourceGroup = await getAgentGroup(session.agent_group_id);
-  if (!sourceGroup) return;
-  const name = quoteForCard(payload.name);
-  const detail = templateApprovalNote(payload);
-  const title = `Create agent: ${name}`;
-  const question = `Agent ${quoteForCard(sourceGroup.name)} wants to create a new sub-agent ${name} (a new agent group with its own workspace and container).${detail} Approve?`;
-  const tooLong = cardQuestionTooLong(title, question);
-  if (tooLong) return notifyAgent(session, `create_agent failed: ${tooLong}.`);
-
-  const key = JSON.stringify(payload);
-  const active = sending.get(sourceGroup.id) ?? new Map<string, string>();
-  const groupCount = active.size;
-  const sessionCount = [...active.values()].filter((id) => id === session.id).length;
-  const duplicate = () => notifyAgent(session, 'create_agent: this proposal is already awaiting approval.');
-  const full = () => notifyAgent(session, 'create_agent: too many pending proposals. Try again later.');
-  if (active.has(key)) return duplicate();
-  if (groupCount >= MAX_GROUP_HOLDS || sessionCount >= MAX_SESSION_HOLDS) return full();
-  active.set(key, session.id);
-  sending.set(sourceGroup.id, active);
-  try {
-    const now = Date.now();
-    const pending = await getDb().all<{ session_id: string; payload: string }>(
-      `SELECT p.session_id, p.payload FROM pending_approvals p
-       JOIN sessions s ON s.id = p.session_id
-       WHERE s.agent_group_id = ? AND p.action = 'create_agent'
-         AND p.status IN ('pending', 'awaiting_reason') AND p.created_at >= ?
-         AND (p.expires_at IS NULL OR p.expires_at > ?) LIMIT ?`,
-      sourceGroup.id,
-      new Date(now - HOLD_WINDOW_MS).toISOString(),
-      new Date(now).toISOString(),
-      MAX_GROUP_HOLDS,
-    );
-    // Ignore delivery metadata when matching a retry against a stored hold.
-    if (
-      pending.some((row) => {
-        const stored = JSON.parse(row.payload);
-        return stored.template === undefined && JSON.stringify(createAgentHoldPayload(stored)) === key;
-      })
-    )
-      return duplicate();
-    if (
-      pending.length + groupCount >= MAX_GROUP_HOLDS ||
-      pending.filter((row) => row.session_id === session.id).length + sessionCount >= MAX_SESSION_HOLDS
-    )
-      return full();
-    await requestApproval({ session, agentName: sourceGroup.name, action: 'create_agent', payload, title, question });
-  } finally {
-    active.delete(key);
-    if (!active.size) sending.delete(sourceGroup.id);
-  }
-}
-
 export interface CreateAgentOptions {
   /**
    * Suppress the terminal `Agent "<name>" created…` success notify. Error
@@ -229,7 +147,7 @@ export interface CreateAgentOptions {
   suppressCreatedNotify?: boolean;
 }
 
-/** Guard allow body: performs the creation (fresh global-scope call or approved replay). */
+/** Guard allow body: performs the creation. */
 export async function createAgent(
   content: Record<string, unknown>,
   session: Session,

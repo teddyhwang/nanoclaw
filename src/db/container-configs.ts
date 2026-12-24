@@ -1,7 +1,7 @@
 import { DEFAULT_AGENT_PROVIDER } from '../config.js';
 import type { McpServerConfig } from '../container-config.js';
 import { parseStoredPackages, validatePackageList } from '../package-policy.js';
-import type { ContainerConfigRow, SensitiveGateMode } from '../types.js';
+import type { ContainerConfigRow } from '../types.js';
 import { getDb } from './connection.js';
 
 const SCALAR_COLUMNS = new Set([
@@ -28,19 +28,6 @@ export async function getContainerConfig(agentGroupId: string): Promise<Containe
 
 export async function getAllContainerConfigs(): Promise<ContainerConfigRow[]> {
   return getDb().all<ContainerConfigRow>('SELECT * FROM container_configs');
-}
-
-/**
- * The single source of truth for "is the sensitive gate on for this agent
- * group?". NULL, missing row, or any unrecognized value ⇒ `'enforce'`
- * (fail-safe default — see migration 017). Only an explicit, deliberate
- * admin `'off'` disables the gate. The gate decision fn and any UI/CLI that
- * reports the mode MUST go through this so the NULL⇒enforce normalization
- * lives in exactly one place.
- */
-export async function getSensitiveGateMode(agentGroupId: string): Promise<SensitiveGateMode> {
-  const row = await getContainerConfig(agentGroupId);
-  return row?.sensitive_gate_mode === 'off' ? 'off' : 'enforce';
 }
 
 /** Insert a new config row. Caller must supply all JSON fields (use defaults for empty). */
@@ -116,7 +103,6 @@ export async function updateContainerConfigScalars(
       | 'cli_scope'
       | 'suppress_embeds'
       | 'assistant_prefix_separator'
-      | 'sensitive_gate_mode'
       | 'timezone'
       | 'speed'
     >

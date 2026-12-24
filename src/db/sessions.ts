@@ -1,4 +1,4 @@
-import type { ConfirmationGrant, PendingApproval, PendingQuestion, Session } from '../types.js';
+import type { PendingApproval, PendingQuestion, Session } from '../types.js';
 import { getDb, hasTable } from './connection.js';
 
 // ── Sessions ──
@@ -355,57 +355,6 @@ export async function deletePendingApproval(approvalId: string): Promise<void> {
 
 export async function getPendingApprovalsByAction(action: string): Promise<PendingApproval[]> {
   return getDb().all<PendingApproval>('SELECT * FROM pending_approvals WHERE action = ?', action);
-}
-
-// ── Confirmation grants (sensitive-action gate, Phase 1) ──
-//
-// Keyed (session_id, actor_id). See the `confirmation-grants` migration
-// for the rationale (not session alone — cross-user leak in shared
-// sessions). All four accessors no-op safely when the table is absent
-// (the approvals module migration may not have run in a minimal install),
-// guarded by hasTable so a host without the gate doesn't crash.
-
-/** Create or fully refresh a grant (called on a successful Confirm click). */
-export async function upsertConfirmationGrant(sessionId: string, actorId: string, now: string): Promise<void> {
-  const db = getDb();
-  if (!(await hasTable(db, 'confirmation_grants'))) return;
-  await db.run(
-    `INSERT INTO confirmation_grants (session_id, actor_id, granted_at, last_used_at)
-     VALUES (@session_id, @actor_id, @now, @now)
-     ON CONFLICT(session_id, actor_id)
-     DO UPDATE SET granted_at = @now, last_used_at = @now`,
-    { session_id: sessionId, actor_id: actorId, now },
-  );
-}
-
-/** Fetch a grant, or undefined if none / table absent. */
-export async function getConfirmationGrant(sessionId: string, actorId: string): Promise<ConfirmationGrant | undefined> {
-  const db = getDb();
-  if (!(await hasTable(db, 'confirmation_grants'))) return undefined;
-  return db.get<ConfirmationGrant>(
-    'SELECT * FROM confirmation_grants WHERE session_id = ? AND actor_id = ?',
-    sessionId,
-    actorId,
-  );
-}
-
-/** Bump last_used_at on a silent live-grant allow (does NOT extend the hard cap). */
-export async function touchConfirmationGrant(sessionId: string, actorId: string, now: string): Promise<void> {
-  const db = getDb();
-  if (!(await hasTable(db, 'confirmation_grants'))) return;
-  await db.run(
-    'UPDATE confirmation_grants SET last_used_at = ? WHERE session_id = ? AND actor_id = ?',
-    now,
-    sessionId,
-    actorId,
-  );
-}
-
-/** Drop all grants for a session — engine-authoritative cascade on session clear/reset. */
-export async function deleteConfirmationGrantsForSession(sessionId: string): Promise<void> {
-  const db = getDb();
-  if (!(await hasTable(db, 'confirmation_grants'))) return;
-  await db.run('DELETE FROM confirmation_grants WHERE session_id = ?', sessionId);
 }
 
 /**

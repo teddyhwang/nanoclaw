@@ -28,7 +28,6 @@ import {
   type RawOption,
 } from '../../channels/ask-question.js';
 import { approvalPromptDisabled } from './recipient-policy.js';
-import { getDb } from '../../db/connection.js';
 import { getMessagingGroup } from '../../db/messaging-groups.js';
 import { createPendingApproval, deletePendingApproval, getSession } from '../../db/sessions.js';
 import { getDeliveryAdapter } from '../../delivery.js';
@@ -38,8 +37,7 @@ import { log } from '../../log.js';
 import { logId } from '../../log-id.js';
 import { writeSessionMessage } from '../../session-manager.js';
 import type { MessagingGroup, PendingApproval, Session } from '../../types.js';
-import { getMessagePolicy } from '../agent-to-agent/db/agent-message-policies.js';
-import { getAdminsOfAgentGroup, getGlobalAdmins, getOwners, hasAdminPrivilege } from '../permissions/db/user-roles.js';
+import { getAdminsOfAgentGroup, getGlobalAdmins, getOwners } from '../permissions/db/user-roles.js';
 import { ensureUserDm } from '../permissions/user-dm.js';
 
 /**
@@ -59,16 +57,6 @@ const APPROVAL_OPTIONS: RawOption[] = [
   { label: 'Approve', selectedLabel: '✅ Approved', value: 'approve', style: 'primary' },
   { label: 'Reject', selectedLabel: '❌ Rejected', value: 'reject', style: 'danger' },
   { label: 'Reject with reason…', selectedLabel: '📝 Rejected (awaiting reason)', value: REJECT_WITH_REASON_VALUE },
-];
-
-/**
- * Two-button self-confirmation UI for `requestConfirmation()`. The value
- * strings are what the response handler matches on; keep `confirm`/`cancel`
- * stable (the sensitive-action handler keys off them).
- */
-const CONFIRM_OPTIONS: RawOption[] = [
-  { label: 'Confirm', selectedLabel: '✅ Confirmed', value: 'confirm' },
-  { label: 'Cancel', selectedLabel: '❌ Cancelled', value: 'cancel' },
 ];
 
 // ── Approval handler registry ──
@@ -322,27 +310,7 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<voi
     // makes resolution exact — only that user may decide the row.
     approver_user_id: approverUserId ?? target.userId ?? null,
   };
-  // DM resolution can yield while authority changes. Serialize the final
-  // check and insert with invalidation, never the delivery itself.
-  if (action === 'create_agent' || action === 'a2a_message_gate') {
-    const recorded = await getDb().transaction(async () => {
-      if (action === 'create_agent') {
-        if (!(await hasAdminPrivilege(target.userId, session.agent_group_id))) return false;
-      } else {
-        if (payload.sourceAgentGroupId !== session.agent_group_id || typeof payload.platform_id !== 'string')
-          return false;
-        const policy = await getMessagePolicy(session.agent_group_id, payload.platform_id);
-        if (!policy || policy.approver !== target.userId || policy.created_at !== payload.policyVersion) return false;
-      }
-      return createPendingApproval(row);
-    });
-    if (!recorded) {
-      await notifyAgent(session, `${action} failed: approval authority changed. Request a new approval.`);
-      return;
-    }
-  } else {
-    await createPendingApproval(row);
-  }
+  await createPendingApproval(row);
 
   const adapter = getDeliveryAdapter();
   if (!adapter) {
@@ -385,132 +353,4 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<voi
   }
 
   log.info('Approval requested', { action, approvalId, agentName, approver: logId(target.userId) });
-}
-
-export interface RequestConfirmationOptions {
-  session: Session;
-  agentName: string;
-  /** Free-form action id; must match the key registered via registerApprovalHandler. */
-  action: string;
-  /**
-   * Resolved `<channel>:<senderId>` of the triggering sender — the ONLY
-   * user whose click counts (clicker-auth, Phase 0 re-keyed). Carried on
-   * the row's payload as `actorId`.
-   */
-  actorId: string;
-  /** Optional human label for the actor, woven into the card text. */
-  actorName?: string;
-  /** JSON-serializable opaque payload. Carried on the row, handed to the handler on Confirm. */
-  payload: Record<string, unknown>;
-  /** Card title. */
-  title: string;
-  /** Card body. */
-  question: string;
-  /**
-   * Optional explicit delivery target. When set, the confirmation card is
-   * delivered to THIS messaging group instead of the session's
-   * `messaging_group_id`. Required for merged `agent-shared` agent groups:
-   * the shared session's `messaging_group_id` is a single canonical channel,
-   * so a trigger from a sibling channel would otherwise deliver the card to
-   * the wrong chat (boys-night → ai-friends, 2026-06-15). The caller resolves
-   * the source chat from the triggering message and passes it here. Falls
-   * back to the session group when omitted (legacy single-channel path).
-   */
-  deliverTo?: { channel_type: string; platform_id: string };
-}
-
-/**
- * Self-confirmation sibling of `requestApproval`. Differences:
- *   - Delivers the ask_question card IN-CHANNEL to the originating chat
- *     (`session.messaging_group_id`), NOT to a resolved approver's DM.
- *     No `pickApprover` / `pickApprovalDelivery` / `ensureUserDm`.
- *   - Options are [Confirm, Cancel]; the confirming user must be the
- *     recorded `actorId` (enforced by the response handler / Phase 0).
- *   - `actorId` is stored on the payload so the response handler can both
- *     authorize the clicker and (on Confirm) create the session grant.
- *
- * Runs in the engine/optimus-host process (where the delivery adapter and
- * response registry are live). It is NOT called by the dashboard-server
- * preHandler directly — that process signals the host over the
- * dashboard-bridge IPC, and the host calls this. See
- * knowledge/projects/sensitive-action-approvals.md (v6).
- *
- * Returns the unique approval id after the card is durably recorded and
- * delivered, or null when delivery fails. The id is also force-merged into
- * the row payload so a later replay can address this exact held call.
- */
-export async function requestConfirmation(opts: RequestConfirmationOptions): Promise<string | null> {
-  const { session, action, actorId, actorName, payload, title, question, agentName, deliverTo } = opts;
-
-  // Prefer the caller-supplied source chat (merged agent-shared groups); fall
-  // back to the session's canonical group for the legacy single-channel path.
-  const messagingGroup = deliverTo
-    ? { channel_type: deliverTo.channel_type, platform_id: deliverTo.platform_id }
-    : session.messaging_group_id
-      ? await getMessagingGroup(session.messaging_group_id)
-      : undefined;
-  if (!messagingGroup) {
-    // No originating chat to deliver into — self-confirm is in-channel only,
-    // there is no DM fallback by design. Tell the agent so the held-back
-    // call fails closed rather than silently proceeding.
-    await notifyAgent(session, `${action} could not be confirmed: no originating chat to deliver the confirmation to.`);
-    return null;
-  }
-
-  const approvalId = `cfm-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const normalizedOptions = normalizeOptions(CONFIRM_OPTIONS);
-  // actorId and approvalId are force-merged last so a caller cannot shadow
-  // either the authorization key or the exact replay identity.
-  const rowPayload = { ...payload, actorId, approvalId };
-  await createPendingApproval({
-    approval_id: approvalId,
-    session_id: session.id,
-    request_id: approvalId,
-    action,
-    payload: JSON.stringify(rowPayload),
-    created_at: new Date().toISOString(),
-    instance: 'instance' in messagingGroup ? (messagingGroup.instance ?? null) : null,
-    title,
-    question,
-    options_json: JSON.stringify(normalizedOptions),
-  });
-
-  const adapter = getDeliveryAdapter();
-  if (!adapter) {
-    await deletePendingApproval(approvalId);
-    await notifyAgent(session, `${action} could not be confirmed: no delivery adapter is configured.`);
-    return null;
-  }
-  {
-    const body = actorName ? `${actorName}: ${question}` : question;
-    try {
-      await adapter.deliver(
-        messagingGroup.channel_type,
-        messagingGroup.platform_id,
-        null,
-        'chat-sdk',
-        JSON.stringify({
-          type: 'ask_question',
-          questionId: approvalId,
-          title,
-          question: body,
-          options: CONFIRM_OPTIONS,
-        }),
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        'instance' in messagingGroup ? messagingGroup.instance : undefined,
-      );
-    } catch (err) {
-      log.error('Failed to deliver confirmation card', { action, approvalId, err });
-      await deletePendingApproval(approvalId);
-      await notifyAgent(session, `${action} could not be confirmed: failed to deliver the confirmation card.`);
-      return null;
-    }
-  }
-
-  log.info('Confirmation requested', { action, approvalId, agentName, actorId });
-  return approvalId;
 }
