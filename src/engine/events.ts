@@ -82,6 +82,8 @@ export interface EngineEventMap {
     seriesId: string | null;
     taskContent: string;
   };
+  /** A container start attempt ended; `error` is set when it failed. */
+  'container.start': { sessionId: string; error?: unknown };
   'inbound.dropped': { reason: string; channelType: string; platformId: string; userId: string | null };
   /**
    * Fires once per row a backfill writer (e.g. Optimus's deep-history

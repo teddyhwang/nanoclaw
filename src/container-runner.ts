@@ -238,6 +238,10 @@ export function getHostSessionActivity() {
  */
 const adoptionRetries = new Map<string, Promise<boolean>>();
 
+export function getActiveSessionIds(): string[] {
+  return [...activeContainers.keys()];
+}
+
 export function getActiveContainerCount(): number {
   return activeContainers.size;
 }
@@ -459,6 +463,7 @@ export function wakeContainer(session: Session): Promise<boolean> {
     }
     try {
       await spawnContainer(session);
+      emitEngineEvent('container.start', { sessionId: session.id });
       return true;
     } finally {
       release();
@@ -467,6 +472,7 @@ export function wakeContainer(session: Session): Promise<boolean> {
     .catch((err) => {
       log.warn('wakeContainer failed — host-sweep will retry', { sessionId: session.id, err });
       logPolicyRefusal(session.id, err);
+      emitEngineEvent('container.start', { sessionId: session.id, error: err });
       return false;
     })
     .finally(() => {

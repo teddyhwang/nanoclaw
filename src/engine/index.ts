@@ -157,7 +157,13 @@ export {
   dropSuppressedOutbound,
   type OutboundSuppressor,
 } from '../delivery.js';
-export { killContainer, isContainerRunning, type KillContainerOptions } from '../container-runner.js';
+export {
+  killContainer,
+  isContainerRunning,
+  getActiveSessionIds,
+  type KillContainerOptions,
+} from '../container-runner.js';
+export { getSession } from '../db/sessions.js';
 export {
   ChannelUnavailableError,
   isChannelUnavailableError,
