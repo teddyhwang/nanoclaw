@@ -6,7 +6,7 @@ registerResource({
   plural: 'approvals',
   table: 'pending_approvals',
   description:
-    'Pending approval — in-flight approval cards waiting for an admin response. Created by registered modules or the selected gateway. Rows are deleted after the admin approves/rejects or the request expires.',
+    'Stored approval history. Approvals were removed: nothing new is created and nothing waits on a response.',
   idColumn: 'approval_id',
   columns: [
     {

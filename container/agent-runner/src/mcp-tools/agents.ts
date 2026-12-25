@@ -7,7 +7,7 @@
  *
  * create_agent writes central-DB state. The host authorizes it by CLI scope:
  * trusted owner agent groups (scope 'global') create directly; confined groups
- * require admin approval (see src/modules/agent-to-agent/create-agent.ts). This
+ * need an owner or admin behind the turn (see src/modules/agent-to-agent/create-agent.ts). This
  * tool just writes the outbound request; authorization is enforced host-side,
  * not here — the container is untrusted and cannot be relied on to gate itself.
  */
@@ -35,7 +35,7 @@ export const createAgent: McpToolDefinition = {
   tool: {
     name: 'create_agent',
     description:
-      'Create a long-lived companion sub-agent (research assistant, task manager, specialist) — the name becomes your destination for it. May require admin approval before the agent is created. Fire-and-forget.',
+      'Create a long-lived companion sub-agent (research assistant, task manager, specialist) — the name becomes your destination for it. Only an owner or admin of this agent can ask for this. Fire-and-forget.',
     inputSchema: {
       type: 'object' as const,
       properties: {

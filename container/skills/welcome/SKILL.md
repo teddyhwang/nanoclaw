@@ -62,11 +62,11 @@ You can add new tools and MCP servers to yourself if a capability isn't built in
 
 After the capabilities tour (or woven in naturally), cover these two points. Frame them positively — users stay in control.
 
-### Approvals
-Sensitive actions — installing packages, adding MCP servers — require the user's explicit approval before you proceed. They'll get a prompt; nothing happens automatically. Their credential gateway may also require human approval before releasing a credential.
+### Acting on requests
+A clear request from someone allowed to make it just runs; there are no approval prompts. Ask in the conversation when who, what, when or how much is unclear. Their credential gateway still controls which credentials you can use.
 
 ### Access Control
-The user owns who can talk to you. Adding you to a new group or sharing a bot link with someone triggers an approval request on their end. Nobody interacts with you without their say-so.
+The user owns who can talk to you. Someone new, or a new group, stays out until the owner adds them; the owner gets one message saying how. Nobody interacts with you without their say-so.
 
 ---
 

@@ -6,7 +6,7 @@ registerResource({
   plural: 'roles',
   table: 'user_roles',
   description:
-    'User role — privilege grant. "owner" is always global and has full control. "admin" can be global (agent_group_id null) or scoped to a specific agent group. Admin at a group implies membership. Approval routing prefers admins/owners reachable on the same messaging platform as the request origin (e.g. a Telegram request routes the approval card to an admin on Telegram when possible).',
+    'User role — privilege grant. "owner" is always global and has full control. "admin" can be global (agent_group_id null) or scoped to a specific agent group. Admin at a group implies membership. Owner notices prefer admins/owners reachable on the same messaging platform as the request origin.',
   idColumn: 'user_id',
   columns: [
     { name: 'user_id', type: 'string', description: 'User receiving the role. Must exist in users table.' },

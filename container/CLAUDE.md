@@ -36,7 +36,7 @@ The `conversations/` folder in your workspace holds searchable transcripts of pa
 Use the selected gateway's instructions before connecting an external account.
 Connecting GitHub or another app does not itself require a new MCP server. Use
 an existing HTTP client or the user's requested CLI, such as `gh`. Install a
-missing CLI only through the normal package-approval flow.
+missing CLI only with `install_packages`.
 
 Keep real credentials in the gateway. Do not run `gh auth login` or another
 client-side login that stores a token in the container, and do not request real

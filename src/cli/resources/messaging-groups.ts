@@ -59,7 +59,7 @@ registerResource({
       name: 'unknown_sender_policy',
       type: 'string',
       description:
-        'What happens when an unrecognized sender posts. "strict" drops silently. "request_approval" sends an approval card to an admin. "decline_notify" declines the sender politely and sends the owner a one-line FYI. "public" allows anyone. Default: declared by the channel adapter for this context (DM vs group); "strict" when the channel has no declaration.',
+        'What happens when an unrecognized sender posts. "strict" drops silently. "request_approval" keeps them out and sends the owner one message saying how to add them. "decline_notify" declines the sender politely and sends the owner a one-line FYI. "public" allows anyone. Default: declared by the channel adapter for this context (DM vs group); "strict" when the channel has no declaration.',
       enum: [...UNKNOWN_SENDER_POLICIES],
       default: 'strict',
       updatable: true,

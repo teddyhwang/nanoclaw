@@ -25,8 +25,7 @@ registerResource({
     {
       name: 'display_name',
       type: 'string',
-      description:
-        'Human-readable name. Shown in approval cards and logs. Often auto-populated from the channel adapter.',
+      description: 'Human-readable name. Shown in notices and logs. Often auto-populated from the channel adapter.',
       updatable: true,
     },
     { name: 'created_at', type: 'string', description: 'Auto-set.', generated: true },
