@@ -238,7 +238,6 @@ async function routeOne(msg: RoutableAgentMessage, session: Session, key: string
     actor: { kind: 'agent', agentGroupId: sourceAgentGroupId, sessionId: session.id },
     resource: { from: sourceAgentGroupId, to: targetAgentGroupId },
     payload: { id: msg.id, platform_id: targetAgentGroupId, content: msg.content, in_reply_to: msg.in_reply_to },
-    grant: null,
   });
 
   if (decision.effect === 'deny') {

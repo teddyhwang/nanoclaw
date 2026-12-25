@@ -16,10 +16,6 @@
  */
 import '../mailbox/compose.js';
 
-// Approvals (default tier) must load before self-mod (optional) so the
-// registerApprovalHandler / requestApproval symbols are bound when self-mod
-// registers its handlers at import time.
-import './approvals/index.js';
 import './interactive/index.js';
 import './permissions/index.js';
 import './agent-to-agent/index.js';

@@ -17,14 +17,12 @@ vi.mock('./reconcile-session.js', () => ({
 }));
 vi.mock('./db/sessions.js', () => ({ getActiveSessions: vi.fn() }));
 vi.mock('./egress-lockdown.js', () => ({ ensureEgressNetwork: vi.fn() }));
-vi.mock('./modules/approvals/index.js', () => ({ sweepAwaitingReasonRejects: vi.fn() }));
 vi.mock('./container-runner.js', () => ({ stopOrphanedSessions: vi.fn(), retryPendingAdoptions: vi.fn() }));
 
 import { retryPendingAdoptions, stopOrphanedSessions } from './container-runner.js';
 import { getActiveSessions } from './db/sessions.js';
 import { ensureEgressNetwork } from './egress-lockdown.js';
 import { RECONCILE_CONCURRENCY, startHostSweep, stopHostSweep } from './host-sweep.js';
-import { sweepAwaitingReasonRejects } from './modules/approvals/index.js';
 import { reconcileSession } from './reconcile-session.js';
 
 const SWEEP_INTERVAL_MS = 60_000;
@@ -54,11 +52,6 @@ beforeEach(() => {
     .mockImplementation(() => {
       order.push('egress');
       return true;
-    });
-  vi.mocked(sweepAwaitingReasonRejects)
-    .mockReset()
-    .mockImplementation(async () => {
-      order.push('approvals');
     });
   vi.mocked(stopOrphanedSessions)
     .mockReset()
@@ -91,7 +84,7 @@ describe('sweep over the workqueue', () => {
     await runSweepTick();
 
     expect(reconcileSession).toHaveBeenCalledTimes(2);
-    expect(order.filter((step) => step !== 'orphans')).toEqual(['egress', 'session:s-1', 'session:s-2', 'approvals']);
+    expect(order.filter((step) => step !== 'orphans')).toEqual(['egress', 'session:s-1', 'session:s-2']);
     expect(order).toContain('orphans');
 
     await runSweepTick();
@@ -104,7 +97,6 @@ describe('sweep over the workqueue', () => {
 
     expect(reconcileSession).not.toHaveBeenCalled();
     expect(ensureEgressNetwork).toHaveBeenCalledTimes(1);
-    expect(sweepAwaitingReasonRejects).toHaveBeenCalledTimes(1);
 
     // Next tick recovers.
     await runSweepTick();
@@ -143,7 +135,7 @@ describe('sweep over the workqueue', () => {
 
     await runSweepTick();
     // s-2 and the closing singleton still ran; the tick completed and re-armed.
-    expect(order.filter((step) => step !== 'orphans')).toEqual(['egress', 'session:s-2', 'approvals']);
+    expect(order.filter((step) => step !== 'orphans')).toEqual(['egress', 'session:s-2']);
   });
 
   it('stops orphaned sessions once per tick, and a failure there still re-arms', async () => {

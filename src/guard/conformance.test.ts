@@ -9,7 +9,7 @@ import '../cli/delivery-action.js';
 import '../cli/dispatch.js'; // loads the dispatcher
 
 import { defineGuardedAction, listGuardedActions } from './guard-actions.js';
-import { HOLD } from './types.js';
+import { ALLOW } from './types.js';
 
 describe('guard conformance', () => {
   it('the domain catalog entries are defined once the module barrels load', () => {
@@ -26,8 +26,8 @@ describe('guard conformance', () => {
   });
 
   it('defining the same action twice throws — names are the catalog key', () => {
-    defineGuardedAction({ action: 'test.dup-define', decide: () => HOLD('x') });
-    expect(() => defineGuardedAction({ action: 'test.dup-define', decide: () => HOLD('x') })).toThrow(
+    defineGuardedAction({ action: 'test.dup-define', decide: () => ALLOW('x') });
+    expect(() => defineGuardedAction({ action: 'test.dup-define', decide: () => ALLOW('x') })).toThrow(
       /already defined/,
     );
   });

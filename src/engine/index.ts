@@ -323,14 +323,7 @@ export { routeInbound } from '../router.js';
 export { setApprovalPromptDisabled } from '../modules/approvals/recipient-policy.js';
 export { evaluatePolicy, type CallClassification } from '../read-policy.js';
 
-// Approval primitive + handler registry (ncl admin writes).
-export {
-  requestApproval,
-  registerApprovalHandler,
-  notifyAgent,
-  type RequestApprovalOptions,
-  type ApprovalHandlerContext,
-} from '../modules/approvals/primitive.js';
+export { notifyAgent } from '../modules/approvals/primitive.js';
 // Owner/admin role reads. Re-exported so a host plugin can target the
 // install owner specifically (e.g. the auto-escalation gate, which must
 // route approval to the owner rather than the standard pickApprover

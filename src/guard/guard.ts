@@ -12,19 +12,11 @@
  * the one policy table (agent_message_policies) is consulted inside
  * a2a.send's decide.
  *
- * Grants: an approved replay carries the verified approval row. A valid
- * grant (live pending row whose action matches the entry's approval action,
- * plus any domain binding) satisfies a hold — the human already decided —
- * but NEVER a deny: the checks re-run live, so approve-then-revoke
- * no longer executes. A grant that is present but invalid fails closed to
- * deny (no second card).
- *
  * The guard itself fails closed: a throwing decide denies.
  */
-import { getPendingApproval } from '../db/sessions.js';
 import { log } from '../log.js';
 import { isGuardedAction, type GuardedAction } from './guard-actions.js';
-import { ALLOW, DENY, type GuardDecision, type GuardInput } from './types.js';
+import { DENY, type GuardDecision, type GuardInput } from './types.js';
 
 export async function guard(action: GuardedAction, input: GuardInput): Promise<GuardDecision> {
   if (!isGuardedAction(action)) {
@@ -37,36 +29,10 @@ export async function guard(action: GuardedAction, input: GuardInput): Promise<G
     return DENY('guard consulted with an undefined action (failing closed)');
   }
 
-  let decision: GuardDecision;
   try {
-    decision = await action.decide(input);
+    return await action.decide(input);
   } catch (err) {
     log.error('Guard evaluation threw — failing closed', { action: action.action, err });
     return DENY('guard failure (failing closed)');
   }
-
-  if (!input.grant || decision.effect !== 'hold') {
-    // A grant never loosens a deny (the checks re-run live), and a
-    // grant on an already-allowed action is a no-op.
-    return decision;
-  }
-
-  // An invalid grant on a replay is a refusal, not a fresh hold — approved
-  // replays must execute exactly once.
-  if (await grantSatisfies(action, input)) {
-    return ALLOW(`hold satisfied by approval ${input.grant.approval_id}`);
-  }
-  return DENY('replay carried an invalid or mismatched grant');
-}
-
-async function grantSatisfies(action: GuardedAction, input: GuardInput): Promise<boolean> {
-  const grant = input.grant;
-  if (!grant || !action.grantActionName) return false;
-  if (grant.action !== action.grantActionName) return false;
-  // The row must still be live — resolution deletes it, so a grant can only
-  // execute once and a fabricated row object doesn't pass.
-  const live = await getPendingApproval(grant.approval_id);
-  if (!live || live.action !== action.grantActionName) return false;
-  if (action.grantCoversRequest && !action.grantCoversRequest(grant, input)) return false;
-  return true;
 }

@@ -14,7 +14,6 @@
  * (grants match on the name).
  */
 import type { GuardDecision, GuardInput } from './types.js';
-import type { PendingApproval } from '../types.js';
 
 export interface GuardedActionSpec {
   /** Dotted action name, e.g. 'roles.grant', 'agents.create', 'a2a.send'. */
@@ -25,18 +24,6 @@ export interface GuardedActionSpec {
    * satisfies a hold, never a deny).
    */
   decide: (input: GuardInput) => GuardDecision | Promise<GuardDecision>;
-  /**
-   * The pending_approvals.action its holds resolve through — a grant is only
-   * accepted when its row carries this action. Omit for actions that can
-   * never be held (deny/allow-only decisions).
-   */
-  grantActionName?: string;
-  /**
-   * Extra domain binding between a grant and the replayed input (e.g. the
-   * a2a target must match the held message). Runs in addition to the
-   * grantActionName + live-row checks.
-   */
-  grantCoversRequest?: (grant: PendingApproval, input: GuardInput) => boolean;
 }
 
 declare const guardedActionBrand: unique symbol;

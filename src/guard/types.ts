@@ -8,8 +8,6 @@
  * their module edges and pass the returned value to every consult and
  * registration site — the wiring is a symbol reference the compiler checks.
  */
-import type { PendingApproval } from '../types.js';
-
 /** Who is attempting the action. Mirrors the CLI CallerContext + click identities. */
 export type GuardActor =
   | { kind: 'host' }
@@ -23,12 +21,6 @@ export interface GuardInput {
   resource?: Record<string, string>;
   /** Action arguments — what the card summarizes and rules may later match on. */
   payload: Record<string, unknown>;
-  /**
-   * Verified approval row carried by an approved replay. A valid grant
-   * satisfies a hold (the human already decided) but never a deny — the
-   * structural checks re-run live on every replay.
-   */
-  grant?: PendingApproval | null;
 }
 
 const unguardedBrand = Symbol('unguarded');
@@ -56,24 +48,10 @@ export function isUnguarded(decl: object): decl is Unguarded {
   return unguardedBrand in decl;
 }
 
-export type GuardDecision =
-  | { effect: 'allow'; reason: string }
-  | { effect: 'hold'; reason: string; approverUserId?: string }
-  | { effect: 'deny'; reason: string };
+export type GuardDecision = { effect: 'allow'; reason: string } | { effect: 'deny'; reason: string };
 
 export const ALLOW = (reason: string): GuardDecision => ({ effect: 'allow', reason });
 export const DENY = (reason: string): GuardDecision => ({ effect: 'deny', reason });
-/**
- * approverUserId names an exclusive approver for the hold (the a2a policy
- * row's named approver). Absent, the hold goes to the approvals primitive's
- * default chain (scoped admins → global admins → owners).
- */
-export const HOLD = (reason: string, approverUserId?: string): GuardDecision => ({
-  effect: 'hold',
-  reason,
-  approverUserId,
-});
-
 /**
  * A guard deny travelling as an exception — for flows whose entry point
  * signals refusal by throwing (the a2a route). Catching it lets a caller

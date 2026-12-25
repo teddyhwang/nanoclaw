@@ -15,7 +15,6 @@ function deferred(): { promise: Promise<void>; resolve: () => void; reject: (err
 
 const noopSingletons: Record<SingletonKey, () => Promise<void>> = {
   'singleton:egress-reheal': async () => {},
-  'singleton:approvals-scan': async () => {},
   'singleton:orphan-containers': async () => {},
   'singleton:owed-completions-prune': async () => {},
 };
@@ -183,18 +182,17 @@ describe('reconcile queue', () => {
         'singleton:egress-reheal': async () => {
           calls.push('egress');
         },
-        'singleton:approvals-scan': async () => {
-          calls.push('approvals');
+        'singleton:orphan-containers': async () => {
+          calls.push('orphans');
         },
-        'singleton:orphan-containers': async () => {},
         'singleton:owed-completions-prune': async () => {},
       },
     });
 
     queue.add('singleton:egress-reheal');
     queue.add(sessionKey('s-1'));
-    queue.add('singleton:approvals-scan');
+    queue.add('singleton:orphan-containers');
     await queue.idle();
-    expect(calls).toEqual(['egress', 'session', 'approvals']);
+    expect(calls).toEqual(['egress', 'session', 'orphans']);
   });
 });

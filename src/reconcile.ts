@@ -29,7 +29,6 @@ export type ReconcileFn = (sessionId: string) => Promise<void>;
  */
 export const SINGLETON_KEYS = [
   'singleton:egress-reheal',
-  'singleton:approvals-scan',
   'singleton:orphan-containers',
   'singleton:owed-completions-prune',
 ] as const;

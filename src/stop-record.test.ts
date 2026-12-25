@@ -51,9 +51,9 @@ import {
 } from './reconcile-session.js';
 import { engineEvents } from './engine/events.js';
 import { setDeliveryAdapter } from './delivery.js';
-import { runGuarded, splitReplayPayload, DELIVERY_MESSAGE_ID_KEY, holdContext } from './delivery-guard.js';
+import { runGuarded } from './delivery-guard.js';
 import { defineGuardedAction } from './guard/guard-actions.js';
-import { ALLOW, HOLD } from './guard/types.js';
+import { ALLOW } from './guard/types.js';
 import type { Session } from './types.js';
 
 const now = () => new Date().toISOString();
@@ -261,28 +261,8 @@ describe('5. guarded actions see their originating row id', () => {
     const handler = vi.fn(async () => undefined);
     const spec = {
       guardAction: defineGuardedAction({ action: 'test.stoprec.allow', decide: () => ALLOW('ok') }),
-      requestHold: vi.fn(async () => undefined),
     };
-    await runGuarded('test.stoprec.allow', spec, handler, { a: 1 }, session, null, { messageId: 'out-1' });
+    await runGuarded('test.stoprec.allow', spec, handler, { a: 1 }, session, { messageId: 'out-1' });
     expect(handler).toHaveBeenCalledWith({ a: 1 }, session, { messageId: 'out-1' });
-  });
-
-  it('a hold remembers the row id and the approved replay hands it back', async () => {
-    let seen: unknown;
-    const spec = {
-      guardAction: defineGuardedAction({ action: 'test.stoprec.hold', decide: () => HOLD('ask') }),
-      requestHold: vi.fn(async () => {
-        seen = holdContext();
-      }),
-    };
-    await runGuarded('test.stoprec.hold', spec, vi.fn(), { a: 1 }, session, null, { messageId: 'out-2' });
-    expect(seen).toEqual({ messageId: 'out-2' });
-    expect(holdContext()).toBeUndefined();
-    // requestApproval stores it under the reserved key; the replay splits it.
-    expect(splitReplayPayload({ a: 1, [DELIVERY_MESSAGE_ID_KEY]: 'out-2' })).toEqual({
-      content: { a: 1 },
-      context: { messageId: 'out-2' },
-    });
-    expect(splitReplayPayload({ a: 1 })).toEqual({ content: { a: 1 } });
   });
 });

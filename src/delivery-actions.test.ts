@@ -18,7 +18,7 @@ vi.mock('./container-runner.js', () => ({
 }));
 
 import { registerDeliveryAction, getDeliveryAction, type DeliveryActionHandler } from './delivery.js';
-import { defineGuardedAction, HOLD, unguarded } from './guard/index.js';
+import { ALLOW, defineGuardedAction, unguarded } from './guard/index.js';
 
 const testUnguarded = unguarded('test — registry mechanics only');
 
@@ -44,11 +44,10 @@ describe('delivery action registry', () => {
   it('refuses to replace a guard-wrapped action with an unguarded handler', () => {
     const guardAction = defineGuardedAction({
       action: 'test.guarded-overwrite',
-      decide: () => HOLD('t'),
+      decide: () => ALLOW('t'),
     });
     registerDeliveryAction('test_guarded_overwrite', async () => {}, {
       guardAction,
-      requestHold: async () => {},
     });
 
     // Disarming the guard by re-registering unguarded must throw — otherwise
@@ -62,7 +61,6 @@ describe('delivery action registry', () => {
     // keeps the action guarded).
     registerDeliveryAction('test_guarded_overwrite', async () => {}, {
       guardAction,
-      requestHold: async () => {},
     });
     expect(getDeliveryAction('test_guarded_overwrite')).toBeDefined();
   });

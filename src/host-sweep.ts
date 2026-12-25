@@ -70,8 +70,7 @@ export { SweepTimeoutError as _SweepTimeoutErrorForTesting };
  * sessions × 40 ms/hop ≈ 25 s per tick). Keys never overlap with themselves
  * (the queue serializes per key), sessions are independent by the mailbox
  * contract, and the two singleton duties tolerate running alongside sessions
- * (spawn re-heals the egress network itself; the approvals scan is a central
- * query). 8 is a modest fan-out for a remote store; local SQLite is
+ * (spawn re-heals the egress network itself). 8 is a modest fan-out for a remote store; local SQLite is
  * synchronous IO and neither gains nor loses.
  */
 export const RECONCILE_CONCURRENCY = 8;
@@ -161,19 +160,6 @@ export function startHostSweep(): void {
           log.error('Owed completions prune failed', { err });
         }
       },
-      // Finalize any "Reject with reason…" holds whose reply window elapsed
-      // (admin ghosted, or the host restarted mid-capture). Central-DB scan,
-      // once per tick — not per session.
-      // MODULE-HOOK:approvals-reason-sweep:start
-      'singleton:approvals-scan': async () => {
-        try {
-          const { sweepAwaitingReasonRejects } = await import('./modules/approvals/index.js');
-          await sweepAwaitingReasonRejects();
-        } catch (err) {
-          log.error('Reject-with-reason sweep failed', { err });
-        }
-      },
-      // MODULE-HOOK:approvals-reason-sweep:end
     },
   });
   // Event feeds — additive over the resync floor: mail writes and runtime
@@ -229,7 +215,7 @@ async function sweep(generation: number): Promise<void> {
   if (!running || !tickQueue || generation !== sweepGeneration) return;
 
   // Enqueue order matches the loop this replaces: egress re-heal, then every
-  // active session, then the approvals scan; the orphan-container stop last. Keys START in that order; up to
+  // active session; the orphan-container stop last. Keys START in that order; up to
   // RECONCILE_CONCURRENCY of them run at once.
   tickQueue.add('singleton:egress-reheal');
   try {
@@ -240,7 +226,6 @@ async function sweep(generation: number): Promise<void> {
   } catch (err) {
     log.error('Host sweep error', { err });
   }
-  tickQueue.add('singleton:approvals-scan');
   tickQueue.add('singleton:orphan-containers');
   tickQueue.add('singleton:owed-completions-prune');
 

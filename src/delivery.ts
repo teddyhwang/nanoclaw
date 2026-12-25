@@ -1387,7 +1387,7 @@ export function getDeliveryAction(action: string): DeliveryActionHandler | undef
   const entry = getDeliveryActions().get(action);
   if (!entry) return undefined;
   if (isUnguardedEntry(entry)) return entry.handler;
-  return (content, session, context) => runGuarded(action, entry.guard, entry.handler, content, session, null, context);
+  return (content, session, context) => runGuarded(action, entry.guard, entry.handler, content, session, context);
 }
 
 /**
