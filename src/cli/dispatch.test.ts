@@ -3,32 +3,14 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 // --- Mocks ---
 
 const approvalState = vi.hoisted(() => ({
-  requestApproval: vi.fn(),
-  approvalHandler: null as
-    | null
-    | ((args: {
-        session: unknown;
-        payload: Record<string, unknown>;
-        approval: Record<string, unknown>;
-        userId: string;
-        notify: (text: string) => void;
-      }) => Promise<void>),
-  registerApprovalHandler: vi.fn(
-    (
-      action: string,
-      handler: (args: {
-        session: unknown;
-        payload: Record<string, unknown>;
-        approval: Record<string, unknown>;
-        userId: string;
-        notify: (text: string) => void;
-      }) => Promise<void>,
-    ) => {
-      if (action === 'cli_command') approvalState.approvalHandler = handler;
-    },
-  ),
+  isAdmin: vi.fn(),
   observedContexts: [] as CallerContext[],
   wiringUpdates: [] as Record<string, unknown>[],
+}));
+
+vi.mock('../modules/permissions/turn-requester.js', () => ({
+  OWNER_ONLY: 'only an owner or admin of this agent can ask for this',
+  requesterHasAdminPrivilege: approvalState.isAdmin,
 }));
 
 vi.mock('../log.js', () => ({
@@ -40,19 +22,9 @@ vi.mock('../db/container-configs.js', () => ({
   getContainerConfig: (...args: unknown[]) => mockGetContainerConfig(...args),
 }));
 
-const mockGetAgentGroup = vi.fn();
-vi.mock('../db/agent-groups.js', () => ({
-  getAgentGroup: (...args: unknown[]) => mockGetAgentGroup(...args),
-}));
-
 const mockGetSession = vi.fn();
-// The guard's grant check re-fetches the approval row to prove it's live.
-const mockGetPendingApproval = vi.fn();
-const mockOutstanding = vi.fn();
 vi.mock('../db/sessions.js', () => ({
   getSession: (...args: unknown[]) => mockGetSession(...args),
-  getPendingApprovalsByAction: (...args: unknown[]) => mockOutstanding(...args),
-  getPendingApproval: (...args: unknown[]) => mockGetPendingApproval(...args),
 }));
 
 const mockGetMessagingGroupAgentByPair = vi.fn();
@@ -66,11 +38,6 @@ const mockGetResource = vi.fn();
 vi.mock('./crud.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./crud.js')>()),
   getResource: (...args: unknown[]) => mockGetResource(...args),
-}));
-
-vi.mock('../modules/approvals/index.js', () => ({
-  registerApprovalHandler: approvalState.registerApprovalHandler,
-  requestApproval: approvalState.requestApproval,
 }));
 
 // Register a test command so dispatch has something to find
@@ -161,7 +128,7 @@ register({
   name: 'wirings-update',
   description: 'test command (wirings update)',
   resource: 'wirings',
-  access: 'approval',
+  access: 'admin',
   parseArgs: (raw) => raw,
   handler: async (args) => {
     approvalState.wiringUpdates.push(args as Record<string, unknown>);
@@ -173,7 +140,7 @@ register({
   name: 'host-only-cmd',
   description: 'test command (operator-only, like add-mount)',
   resource: 'groups',
-  access: 'approval',
+  access: 'admin',
   hostOnly: true,
   parseArgs: (raw) => raw,
   handler: async (args) => ({ echo: args }),
@@ -183,7 +150,7 @@ register({
   name: 'approval-context-command',
   description: 'approval command that records caller context',
   resource: 'groups',
-  access: 'approval',
+  access: 'admin',
   parseArgs: (raw) => raw,
   handler: async (_args, ctx) => {
     approvalState.observedContexts.push(ctx);
@@ -271,19 +238,15 @@ register({
   handler: async (args) => ({ echo: args }),
 });
 
-import { MAX_CARD_QUESTION_LENGTH } from '../channels/ask-question.js';
 import { dispatch } from './dispatch.js';
 import type { CallerContext, RequestFrame } from './frame.js';
 
-let clock = 0;
 afterEach(() => {
   vi.restoreAllMocks();
 });
 
 beforeEach(() => {
   vi.clearAllMocks();
-  vi.spyOn(performance, 'now').mockReturnValue((clock += 61_000));
-  mockOutstanding.mockResolvedValue([]);
   approvalState.observedContexts.length = 0;
   approvalState.wiringUpdates.length = 0;
   mockGetMessagingGroupAgentByPair.mockReturnValue({ id: 'w-current', agent_group_id: 'g1' });
@@ -341,7 +304,7 @@ describe('request bounds', () => {
       });
     }
     expect(mockGetContainerConfig).not.toHaveBeenCalled();
-    expect(approvalState.requestApproval).not.toHaveBeenCalled();
+    expect(approvalState.observedContexts).toHaveLength(0);
   });
 });
 
@@ -572,43 +535,7 @@ describe('CLI scope enforcement', () => {
 
     expect(resp.ok).toBe(false);
     if (!resp.ok) expect(resp.error.code).toBe('forbidden');
-    expect(approvalState.requestApproval).not.toHaveBeenCalled();
-  });
-
-  it.each(['current', 'missing'])('group: re-resolves a %s conversation wiring on approved replay', async (state) => {
-    mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
-    mockGetSession.mockReturnValue({ id: 's1', agent_group_id: 'g1', messaging_group_id: 'mg1' });
-    mockGetAgentGroup.mockReturnValue({ id: 'g1', name: 'Group One' });
-
-    const resp = await dispatch(
-      {
-        id: '1',
-        command: 'wirings-update',
-        args: { engage_mode: 'pattern', engage_pattern: '.' },
-      },
-      agentCtx(),
-    );
-    expect(resp.ok).toBe(false);
-    if (!resp.ok) expect(resp.error.code).toBe('approval-pending');
-
-    const request = approvalState.requestApproval.mock.calls[0][0] as { payload: Record<string, unknown> };
-    const grant = { approval_id: `appr-${state}`, action: 'cli_command', payload: JSON.stringify(request.payload) };
-    mockGetPendingApproval.mockReturnValue(grant);
-    if (state === 'missing') mockGetMessagingGroupAgentByPair.mockReturnValue(undefined);
-    const notify = vi.fn();
-
-    await approvalState.approvalHandler!({
-      session: { id: 's1', agent_group_id: 'g1', messaging_group_id: 'mg1' },
-      payload: request.payload,
-      approval: grant,
-      userId: 'telegram:admin',
-      notify,
-    });
-
-    expect(approvalState.wiringUpdates).toHaveLength(state === 'current' ? 1 : 0);
-    expect(notify).toHaveBeenCalledWith(
-      expect.stringContaining(state === 'current' ? 'approved and executed' : 'failed'),
-    );
+    expect(approvalState.observedContexts).toHaveLength(0);
   });
 
   it('group: rejects cross-group --agent_group_id', async () => {
@@ -691,115 +618,7 @@ describe('CLI scope enforcement', () => {
     expect(mockGetContainerConfig).not.toHaveBeenCalled();
   });
 
-  it('approval replay preserves the original agent caller context', async () => {
-    mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
-    mockGetSession.mockReturnValue({ id: 's1', agent_group_id: 'g1', messaging_group_id: 'mg1' });
-    mockGetAgentGroup.mockReturnValue({ id: 'g1', name: 'Group One' });
-
-    const ctx = agentCtx();
-    const resp = await dispatch({ id: '1', command: 'approval-context-command', args: {} }, ctx);
-
-    expect(resp.ok).toBe(false);
-    expect(approvalState.requestApproval).toHaveBeenCalledTimes(1);
-
-    const approval = approvalState.requestApproval.mock.calls[0][0] as { payload: Record<string, unknown> };
-    expect(approval.payload).toEqual({
-      frame: {
-        id: '1',
-        command: 'approval-context-command',
-        args: { agent_group_id: 'g1', group: 'g1', id: 'g1' },
-      },
-      callerContext: ctx,
-    });
-
-    // The approve path hands the handler the live approval row — the grant
-    // the replay carries back into dispatch.
-    const grantRow = {
-      approval_id: 'appr-t1',
-      action: 'cli_command',
-      payload: JSON.stringify(approval.payload),
-    };
-    mockGetPendingApproval.mockReturnValue(grantRow);
-
-    expect(approvalState.approvalHandler).toBeTypeOf('function');
-    await approvalState.approvalHandler!({
-      session: { id: 's1', agent_group_id: 'g1', messaging_group_id: 'mg1' },
-      payload: approval.payload,
-      approval: grantRow,
-      userId: 'telegram:admin',
-      notify: vi.fn(),
-    });
-
-    expect(approvalState.observedContexts).toEqual([ctx]);
-    expect(approvalState.requestApproval).toHaveBeenCalledTimes(1);
-  });
-
   // --- Grant-carrying replay (the `approved: true` boolean no longer exists) ---
-
-  it('replay with a dead grant (row deleted) refuses instead of re-holding', async () => {
-    mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
-    mockGetSession.mockReturnValue({ id: 's1', agent_group_id: 'g1', messaging_group_id: 'mg1' });
-    mockGetAgentGroup.mockReturnValue({ id: 'g1', name: 'Group One' });
-
-    const ctx = agentCtx();
-    await dispatch({ id: '1', command: 'approval-context-command', args: {} }, ctx);
-    const approval = approvalState.requestApproval.mock.calls[0][0] as { payload: Record<string, unknown> };
-
-    mockGetPendingApproval.mockReturnValue(undefined); // resolution already deleted the row
-    const notify = vi.fn();
-    await approvalState.approvalHandler!({
-      session: { id: 's1', agent_group_id: 'g1', messaging_group_id: 'mg1' },
-      payload: approval.payload,
-      approval: { approval_id: 'appr-dead', action: 'cli_command', payload: JSON.stringify(approval.payload) },
-      userId: 'telegram:admin',
-      notify,
-    });
-
-    expect(approvalState.observedContexts).toHaveLength(0); // handler never ran
-    expect(approvalState.requestApproval).toHaveBeenCalledTimes(1); // no second card
-    expect(notify.mock.calls[0][0]).toContain('failed');
-  });
-
-  it("a grant approved for one command doesn't transfer to another", async () => {
-    mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
-
-    // A live cli_command row, but held for a DIFFERENT command.
-    const grantRow = {
-      approval_id: 'appr-other',
-      action: 'cli_command',
-      payload: JSON.stringify({ frame: { command: 'members-add' } }),
-    };
-    mockGetPendingApproval.mockReturnValue(grantRow);
-
-    const resp = await dispatch({ id: '1', command: 'approval-context-command', args: {} }, agentCtx(), {
-      grant: grantRow as never,
-    });
-
-    expect(resp.ok).toBe(false);
-    if (!resp.ok) {
-      expect(resp.error.code).toBe('forbidden');
-      expect(resp.error.message).toContain('grant');
-    }
-    expect(approvalState.observedContexts).toHaveLength(0);
-  });
-
-  it('a fabricated grant object without a live row is refused', async () => {
-    mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
-    mockGetPendingApproval.mockReturnValue(undefined);
-
-    const forged = {
-      approval_id: 'appr-forged',
-      action: 'cli_command',
-      payload: JSON.stringify({ frame: { command: 'approval-context-command' } }),
-    };
-    const resp = await dispatch({ id: '1', command: 'approval-context-command', args: {} }, agentCtx(), {
-      grant: forged as never,
-    });
-
-    expect(resp.ok).toBe(false);
-    if (!resp.ok) expect(resp.error.code).toBe('forbidden');
-    expect(approvalState.requestApproval).not.toHaveBeenCalled(); // refusal, not a fresh hold
-  });
 
   // --- Post-handler filtering ---
 
@@ -1031,7 +850,7 @@ describe('--help interception', () => {
     const resp = await dispatch({ id: '1', command: 'approval-context-command', args: { help: true } }, agentCtx());
 
     expect(resp.ok).toBe(true);
-    expect(approvalState.requestApproval).not.toHaveBeenCalled();
+    expect(approvalState.observedContexts).toHaveLength(0);
     expect(approvalState.observedContexts).toHaveLength(0); // handler never ran
   });
 
@@ -1113,7 +932,7 @@ describe('--help interception', () => {
     const resp = await dispatch({ id: '1', command, args: { help: true } }, agentCtx());
 
     expect(resp.ok).toBe(true);
-    expect(approvalState.requestApproval).not.toHaveBeenCalled();
+    expect(approvalState.observedContexts).toHaveLength(0);
   });
 });
 
@@ -1132,7 +951,7 @@ describe('unknown-command errors', () => {
             columns: [],
             operations: { list: 'open', get: 'open' },
             customOperations: {
-              restart: { access: 'approval', description: 'Restart.', handler: async () => ({}) },
+              restart: { access: 'admin', description: 'Restart.', handler: async () => ({}) },
             },
           }
         : undefined,
@@ -1221,155 +1040,21 @@ describe('formatHuman hook', () => {
   });
 });
 
-describe('CLI approval admission', () => {
-  const frame = { id: 'first', command: 'approval-context-command', args: { value: 1 } };
-  beforeEach(() => {
-    mockGetContainerConfig.mockReturnValue({ cli_scope: 'global' });
-    mockGetSession.mockReturnValue({ id: 's1', agent_group_id: 'g1' });
-    mockGetAgentGroup.mockReturnValue({ name: 'Group One' });
+describe('admin writes from an agent', () => {
+  const frame = { id: '1', command: 'approval-context-command', args: {} };
+
+  it("an owner's or admin's request runs once, at once", async () => {
+    approvalState.isAdmin.mockResolvedValue(true);
+    expect((await dispatch(frame, agentCtx())).ok).toBe(true);
+    expect(approvalState.observedContexts).toHaveLength(1);
+    expect(approvalState.isAdmin).toHaveBeenCalledWith('g1', 's1');
   });
 
-  it('reserves before config lookup yields, without blocking host, help or approved replay', async () => {
-    const ctx = agentCtx();
-    const first = dispatch(frame, ctx);
-    const duplicate = dispatch({ ...frame, id: 'second' }, ctx);
-    const sibling = dispatch(frame, agentCtx({ sessionId: 's2' }));
-    expect(mockGetContainerConfig).toHaveBeenCalledTimes(1);
-    expect(await duplicate).toMatchObject({ id: 'second', ok: false, error: { code: 'approval-pending' } });
-    expect(await sibling).toMatchObject({ ok: false, error: { message: expect.stringMatching(/retry/i) } });
-    expect(await first).toMatchObject({ ok: false, error: { code: 'approval-pending' } });
-    expect(approvalState.requestApproval).toHaveBeenCalledTimes(1);
-    expect(approvalState.observedContexts).toEqual([]);
-
-    const payload = approvalState.requestApproval.mock.calls[0][0].payload;
-    expect(payload.frame.id).toBe('first');
-    const grant = { approval_id: 'synthetic', action: 'cli_command', payload: JSON.stringify(payload) };
-    mockGetPendingApproval.mockReturnValue(grant);
-    const busy = dispatch({ ...frame, args: { value: 2 } }, ctx);
-    const host = dispatch(frame, { caller: 'host' });
-    const help = dispatch({ ...frame, args: { help: true } }, ctx);
-    const replay = dispatch(frame, ctx, { grant: grant as never });
-    expect(await host).toMatchObject({ ok: true });
-    expect(await help).toMatchObject({ ok: true });
-    expect(await replay).toMatchObject({ ok: true });
-    await busy;
-    expect(approvalState.observedContexts).toEqual([{ caller: 'host' }, ctx]);
-    expect(approvalState.requestApproval).toHaveBeenCalledTimes(2);
-  });
-
-  it('coalesces a stored hold without replacing its original frame or executing', async () => {
-    const ctx = agentCtx();
-    const payload = JSON.stringify({ frame, callerContext: ctx });
-    mockOutstanding.mockResolvedValue([{ session_id: 's1', status: 'pending', payload }]);
-    const result = await dispatch({ ...frame, id: 'retry' }, ctx);
-    expect(mockOutstanding).toHaveBeenCalledWith('cli_command');
-    expect(result).toMatchObject({ id: 'retry', ok: false, error: { code: 'approval-pending' } });
-    expect(approvalState.requestApproval).not.toHaveBeenCalled();
-    expect(approvalState.observedContexts).toEqual([]);
-  });
-
-  it('refuses excess creations with a retry message, not a pending result', async () => {
-    for (let value = 0; value < 4; value++) {
-      await dispatch({ ...frame, args: { value } }, agentCtx());
-    }
-    expect(await dispatch({ ...frame, args: { value: 4 } }, agentCtx())).toMatchObject({
-      ok: false,
-      error: { code: 'handler-error', message: expect.stringMatching(/retry/i) },
-    });
-    expect(approvalState.requestApproval).toHaveBeenCalledTimes(4);
-    expect(approvalState.observedContexts).toEqual([]);
-  });
-
-  it('releases the reservation when creation throws', async () => {
-    approvalState.requestApproval.mockRejectedValueOnce(new Error('synthetic failure'));
-    await expect(dispatch(frame, agentCtx())).rejects.toThrow('synthetic failure');
-    await dispatch(frame, agentCtx());
-    expect(approvalState.requestApproval).toHaveBeenCalledTimes(2);
-  });
-});
-
-describe('approval card question', () => {
-  function heldQuestionLines(): string[] {
-    const request = approvalState.requestApproval.mock.calls[0][0] as { question: string };
-    return request.question.split('\n');
-  }
-
-  beforeEach(() => {
-    mockGetSession.mockReturnValue({ id: 's1', agent_group_id: 'g1', messaging_group_id: 'mg1' });
-    mockGetAgentGroup.mockReturnValue({ id: 'g1', name: 'Group One' });
-  });
-
-  it('shows each argument JSON-encoded in a code fence that an argument cannot close', async () => {
-    mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
-    await dispatch(
-      {
-        id: '1',
-        command: 'wirings-update',
-        args: { engage_mode: 'pattern', engage_pattern: 'a` --role owner\n*b*' },
-      },
-      agentCtx(),
-    );
-
-    const lines = heldQuestionLines();
-    expect(lines).toEqual(['Agent "Group One" wants to run:', '```', expect.any(String), '```']);
-    expect(lines[2]).toContain('--engage_mode "pattern" --engage_pattern "a\\u0060 --role owner\\n*b*"');
-    expect(lines[2]).not.toContain('`');
-  });
-
-  it('keeps the fence intact when the agent name contains one', async () => {
-    mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
-    mockGetAgentGroup.mockReturnValue({ id: 'g1', name: 'helper\n```\n' });
-    await dispatch({ id: '1', command: 'wirings-update', args: { engage_mode: 'pattern' } }, agentCtx());
-
-    const lines = heldQuestionLines();
-    expect(lines).toHaveLength(4);
-    expect(lines[0]).toBe('Agent "helper\\n\\u0060\\u0060\\u0060\\n" wants to run:');
-  });
-
-  it('quotes a flag name that is not a plain word', async () => {
-    mockGetContainerConfig.mockReturnValue({ cli_scope: 'global' });
-    await dispatch({ id: '1', command: 'wirings-update', args: { 'a b': 'owner' } }, agentCtx());
-
-    expect(heldQuestionLines()[2]).toContain('--"a b" "owner"');
-  });
-
-  it('refuses a command too long to show in full instead of carding it', async () => {
-    mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
-    const resp = await dispatch(
-      { id: '1', command: 'wirings-update', args: { engage_pattern: 'x'.repeat(MAX_CARD_QUESTION_LENGTH) } },
-      agentCtx(),
-    );
-
-    expect(resp.ok).toBe(false);
-    if (!resp.ok) {
-      expect(resp.error.code).toBe('invalid-args');
-      expect(resp.error.message).toMatch(/too long to show in full/);
-    }
-    expect(approvalState.requestApproval).not.toHaveBeenCalled();
-  });
-
-  it('measures the escaped command, not the raw arguments', async () => {
-    mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
-    // 400 zero-width spaces: short raw, but each shows as a 6-character \u200b.
-    const resp = await dispatch(
-      { id: '1', command: 'wirings-update', args: { engage_pattern: '\u200b'.repeat(400) } },
-      agentCtx(),
-    );
-
-    expect(resp.ok).toBe(false);
-    expect(approvalState.requestApproval).not.toHaveBeenCalled();
-  });
-
-  it('still cards a long command that fits', async () => {
-    mockGetContainerConfig.mockReturnValue({ cli_scope: 'group' });
-    const resp = await dispatch(
-      { id: '1', command: 'wirings-update', args: { engage_pattern: 'x'.repeat(1500) } },
-      agentCtx(),
-    );
-
-    expect(resp.ok).toBe(false);
-    if (!resp.ok) expect(resp.error.code).toBe('approval-pending');
-    expect(approvalState.requestApproval).toHaveBeenCalledTimes(1);
-    expect(heldQuestionLines()[2]).toContain('x'.repeat(1500));
+  it("a group member's or unverified turn's request does not run", async () => {
+    approvalState.isAdmin.mockResolvedValue(false);
+    const resp = await dispatch(frame, agentCtx());
+    expect(resp).toMatchObject({ ok: false, error: { code: 'forbidden' } });
+    expect(JSON.stringify(resp)).toContain('only an owner or admin');
+    expect(approvalState.observedContexts).toHaveLength(0);
   });
 });

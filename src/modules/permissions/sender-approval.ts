@@ -1,40 +1,13 @@
 /**
- * Unknown-sender approval flow.
- *
- * When `messaging_groups.unknown_sender_policy = 'request_approval'` and a
- * non-member writes into a wired chat, the access gate drops the routing
- * attempt and calls `requestSenderApproval` to:
- *
- *   1. Pick an eligible approver (owner / admin of the agent group).
- *   2. Open / reuse a DM to that approver on a reachable channel.
- *   3. Deliver an Approve / Deny card.
- *   4. Record a pending_sender_approvals row that holds the original message
- *      so it can be re-routed on approve.
- *
- * On approve: the handler in index.ts adds an agent_group_members row for
- * the sender and re-invokes routeInbound with the stored event — the second
- * routing attempt passes the gate because the user is now a member.
- *
- * Failure modes (logged + row NOT created, so the dedup gate lets a future
- * attempt try again):
- *   - No eligible approver in user_roles — fresh install, no owner yet.
- *   - Approver has no reachable DM (no user_dms row + channel can't
- *     openDM) — e.g. owner hasn't registered on any channel we're wired to.
- *   - Delivery adapter missing.
- *
- * Dedup: `pending_sender_approvals` has UNIQUE(messaging_group_id,
- * sender_identity). A retry / rapid second message from the same unknown
- * sender is silently dropped (no duplicate card sent).
- *
- * This file also carries the `decline_notify` continuation: no
- * card, no buttons — a polite in-DM decline plus a one-line owner FYI,
- * deduped per (sender, messaging group) per 24h via a persisted decline
- * stamp reusing this table's UNIQUE key. See declineAndNotify at the bottom.
+ * Unknown senders. They stay out until an owner or admin adds them.
+ * `request_approval` groups tell an owner once (notifyUnknownSender);
+ * `decline_notify` groups decline politely and tell the owner, at most once a
+ * day (declineAndNotify). Both use the pending_sender_approvals UNIQUE key to
+ * remember what was sent.
  */
 import { approvalPromptDisabled } from '../approvals/recipient-policy.js';
-import { normalizeOptions, type RawOption } from '../../channels/ask-question.js';
 import { quoteForCard } from '../../card-text.js';
-import { getAllAgentGroups } from '../../db/agent-groups.js';
+import { getAgentGroup, getAllAgentGroups } from '../../db/agent-groups.js';
 import { getMessagingGroup } from '../../db/messaging-groups.js';
 import { getDeliveryAdapter } from '../../delivery.js';
 import { log } from '../../log.js';
@@ -46,22 +19,17 @@ import {
   createPendingSenderApproval,
   getDeclineStampAt,
   hasInFlightSenderApproval,
+  deletePendingSenderApproval,
   upsertDeclineStamp,
 } from './db/pending-sender-approvals.js';
 import { getOwners } from './db/user-roles.js';
 import { getUser } from './db/users.js';
-import { AGENT_ACCESS_SCOPE_WARNING } from './channel-approval.js';
-
-const APPROVAL_OPTIONS: RawOption[] = [
-  { label: 'Allow', selectedLabel: '✅ Allowed', value: 'approve', style: 'primary' },
-  { label: 'Deny', selectedLabel: '❌ Denied', value: 'reject', style: 'danger' },
-];
 
 function generateId(): string {
   return `nsa-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-export interface RequestSenderApprovalInput {
+export interface NotifyUnknownSenderInput {
   messagingGroupId: string;
   agentGroupId: string;
   senderIdentity: string; // namespaced user id (channel_type:handle)
@@ -69,97 +37,68 @@ export interface RequestSenderApprovalInput {
   event: InboundEvent;
 }
 
-export async function requestSenderApproval(input: RequestSenderApprovalInput): Promise<void> {
-  const { messagingGroupId, agentGroupId, senderIdentity, senderName, event } = input;
+/**
+ * Tell an owner or admin about an unknown sender, once. The sender stays out
+ * until added; nothing waits on the message. The row only records that the
+ * notice was sent, and is removed when the send fails.
+ */
+export async function notifyUnknownSender(input: NotifyUnknownSenderInput): Promise<void> {
+  const { messagingGroupId, agentGroupId, senderIdentity, senderName } = input;
 
-  // A stale decline stamp (mg was decline_notify before flipping back to
-  // request_approval) occupies the UNIQUE(messaging_group_id, sender_identity)
-  // key this flow needs — clear it so the in-flight check and the row insert
-  // see a clean slate.
+  // A stale decline stamp (mg was decline_notify before) occupies the
+  // UNIQUE(messaging_group_id, sender_identity) key this marker needs.
   await clearDeclineStamp(messagingGroupId, senderIdentity);
-
-  // In-flight dedup: don't spam the admin if the same unknown sender
-  // retries while a card is already pending.
-  if (await hasInFlightSenderApproval(messagingGroupId, senderIdentity)) {
-    log.debug('Unknown-sender approval already in flight — dropping retry', {
-      messagingGroupId,
-      senderIdentity: logId(senderIdentity),
-    });
-    return;
-  }
-
-  const approvers = await pickApprover(agentGroupId);
-  if (approvers.length === 0) {
-    log.warn('Unknown-sender approval skipped — no owner or admin configured', {
-      messagingGroupId,
-      agentGroupId,
-      senderIdentity: logId(senderIdentity),
-    });
-    return;
-  }
+  if (await hasInFlightSenderApproval(messagingGroupId, senderIdentity)) return;
 
   const originMg = await getMessagingGroup(messagingGroupId);
   const originChannelType = originMg?.channel_type ?? '';
-  const target = await pickApprovalDelivery(approvers, originChannelType, originMg?.instance);
-  if (!target) {
-    log.warn('Unknown-sender approval skipped — no DM channel for any approver', {
+  const target = await pickApprovalDelivery(await pickApprover(agentGroupId), originChannelType, originMg?.instance);
+  const adapter = getDeliveryAdapter();
+  if (!target || !adapter) {
+    log.warn('Unknown sender notice skipped — no reachable owner or admin', {
       messagingGroupId,
       agentGroupId,
       senderIdentity: logId(senderIdentity),
     });
     return;
   }
-
   if (approvalPromptDisabled(target.userId)) {
-    log.warn('Sender admission refused: approval prompting disabled');
+    log.warn('Unknown sender notice skipped: this recipient is not to be messaged');
     return;
   }
-  const approvalId = generateId();
-  const senderDisplay = quoteForCard(senderName && senderName.length > 0 ? senderName : senderIdentity);
-  const originName = originMg?.name ? quoteForCard(originMg.name) : `a ${originChannelType} channel`;
 
-  const title = '👤 New sender';
-  const question = `${senderDisplay} wants to talk to your agent in ${originName}. ${AGENT_ACCESS_SCOPE_WARNING} Allow?`;
-  const options = normalizeOptions(APPROVAL_OPTIONS);
+  const who =
+    senderName && senderName !== senderIdentity
+      ? `${quoteForCard(senderName)} (${quoteForCard(senderIdentity)})`
+      : quoteForCard(senderIdentity);
+  const where = originMg?.name ? quoteForCard(originMg.name) : `a ${originChannelType} chat`;
+  const agentName = (await getAgentGroup(agentGroupId))?.name ?? agentGroupId;
+  const text =
+    `${who} wrote to your agent ${quoteForCard(agentName)} in ${where} on ${originChannelType}. ` +
+    `Their messages are ignored until you add them. To add them, ask that agent, or run ` +
+    `\`ncl members add --user ${senderIdentity} --group ${agentGroupId}\`.`;
 
+  const id = generateId();
   await createPendingSenderApproval({
-    id: approvalId,
+    id,
     messaging_group_id: messagingGroupId,
     agent_group_id: agentGroupId,
     sender_identity: senderIdentity,
     sender_name: senderName,
-    original_message: JSON.stringify(event),
+    original_message: '{}',
     approver_user_id: target.userId,
     created_at: new Date().toISOString(),
-    title,
-    question,
-    options_json: JSON.stringify(options),
+    title: 'Unknown sender',
+    question: text,
+    options_json: '[]',
   });
-
-  const adapter = getDeliveryAdapter();
-  if (!adapter) {
-    // Without a delivery adapter, the card can't be sent. Log + leave the
-    // row in place so the admin can see it via DB or manual tooling; the
-    // dedup gate will suppress further cards until it's cleared.
-    log.error('Unknown-sender approval row created but no delivery adapter is wired', {
-      approvalId,
-    });
-    return;
-  }
-
   try {
     await adapter.deliver(
       target.messagingGroup.channel_type,
       target.messagingGroup.platform_id,
       null,
       'chat-sdk',
-      JSON.stringify({
-        type: 'ask_question',
-        questionId: approvalId,
-        title,
-        question,
-        options,
-      }),
+      JSON.stringify({ text }),
       undefined,
       undefined,
       undefined,
@@ -167,27 +106,12 @@ export async function requestSenderApproval(input: RequestSenderApprovalInput): 
       undefined,
       target.messagingGroup.instance,
     );
-    log.info('Unknown-sender approval card delivered', {
-      approvalId,
-      senderIdentity: logId(senderIdentity),
-      approver: logId(target.userId),
-      messagingGroupId,
-      agentGroupId,
-    });
+    log.info('Unknown sender notice sent', { messagingGroupId, senderIdentity: logId(senderIdentity) });
   } catch (err) {
-    log.error('Unknown-sender approval card delivery failed', {
-      approvalId,
-      err,
-    });
+    await deletePendingSenderApproval(id);
+    log.warn('Unknown sender notice failed', { messagingGroupId, err });
   }
 }
-
-/**
- * Option value the admin clicked that means "allow" — shared with the
- * response handler so the two sides can't drift.
- */
-export const APPROVE_VALUE = 'approve';
-export const REJECT_VALUE = 'reject';
 
 // ── Decline-and-notify (unknown_sender_policy = 'decline_notify') ──
 
@@ -300,8 +224,8 @@ export async function declineAndNotify(input: DeclineAndNotifyInput): Promise<vo
     return;
   }
 
-  // (b) Owner FYI — informational one-liner through the same approver-DM
-  // resolution the card flows use.
+  // (b) Owner FYI — informational one-liner through the same owner/admin DM
+  // resolution the other notices use.
   const approvers = await pickApprover(agentGroupId);
   if (approvers.length === 0) {
     log.warn('decline_notify FYI skipped — no owner or admin configured', {

@@ -67,7 +67,7 @@ export async function deletePendingSenderApproval(id: string): Promise<boolean> 
 // distinguishes stamps from real card rows. Stamps never render a card and
 // no click can resolve them (response handlers look up by exact id). A
 // policy flip back to request_approval clears the stamp before carding
-// (clearDeclineStamp in requestSenderApproval) so the UNIQUE key is free.
+// (clearDeclineStamp in notifyUnknownSender) so the UNIQUE key is free.
 // The mirror collision (a card row left pending when the policy flipped TO
 // decline_notify) is resolved by upsertDeclineStamp converting the row into
 // the stamp shape — the card is obsolete once the policy no longer cards.

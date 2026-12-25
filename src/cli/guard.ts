@@ -10,14 +10,15 @@
  *   unremovable by data);
  *   cli_scope 'disabled' → deny; 'group' → resource allowlist, cross-group
  *   arg denial, cli_scope-change denial;
- *   access 'approval' for agent callers → hold for the group's admin chain.
+ *   access 'admin' for agent callers → only for a verified owner or admin.
  *
  * Arg auto-fill, the sessions-get existence oracle, and post-handler row
  * filtering stay in dispatch.ts — mechanics, not policy.
  */
 import { getContainerConfig } from '../db/container-configs.js';
-import { ALLOW, DENY, HOLD, type GuardedActionSpec, type GuardInput } from '../guard/index.js';
+import { ALLOW, DENY, type GuardedActionSpec, type GuardInput } from '../guard/index.js';
 import { normalizeArgs } from './args.js';
+import { OWNER_ONLY, requesterHasAdminPrivilege } from '../modules/permissions/turn-requester.js';
 import { GROUP_SCOPE_RESOURCES, type CommandDef } from './registry.js';
 
 const GROUP_WIRING_COMMANDS = new Set(['wirings-get', 'wirings-update']);
@@ -32,16 +33,6 @@ export function commandGuardAction(cmd: Pick<CommandDef, 'name' | 'action'>): st
 export function commandGuardSpec(cmd: CommandDef): GuardedActionSpec {
   return {
     action: commandGuardAction(cmd),
-    grantActionName: cmd.access === 'approval' ? 'cli_command' : undefined,
-    // Bind a cli_command grant to the exact command it was approved for.
-    grantCoversRequest: (grant) => {
-      try {
-        const payload = JSON.parse(grant.payload) as { frame?: { command?: string } };
-        return payload.frame?.command === cmd.name;
-      } catch {
-        return false;
-      }
-    },
     decide: (input) => commandDecide(cmd, input),
   };
 }
@@ -52,9 +43,9 @@ async function commandDecide(cmd: CommandDef, input: GuardInput) {
   if (actor.kind !== 'agent') return DENY('CLI commands accept host or agent callers only.');
 
   // Host-only commands (e.g. mount management) are operator-only: rejected for
-  // ANY container caller, regardless of cli_scope (even `global`) or approval.
+  // ANY container caller, regardless of cli_scope (even `global`).
   // The mount allowlist is the boundary cli_scope itself lives inside, so an
-  // agent must never alter it — not even with admin approval.
+  // agent must never alter it — not even for an owner.
   if (cmd.hostOnly) {
     return DENY(`"${cmd.name}" is operator-only and cannot be run from inside a container.`);
   }
@@ -111,8 +102,12 @@ async function commandDecide(cmd: CommandDef, input: GuardInput) {
     }
   }
 
-  if (cmd.access === 'approval') {
-    return HOLD(`agent-initiated "${cmd.name}" requires admin approval`);
+  // Admin writes run only for a verified owner or admin behind the turn. A
+  // `--help` request never runs the handler.
+  if (cmd.access === 'admin' && args.help !== true) {
+    if (!(await requesterHasAdminPrivilege(actor.agentGroupId, actor.sessionId))) {
+      return DENY(`"${cmd.name}": ${OWNER_ONLY}`);
+    }
   }
 
   return ALLOW('open command');

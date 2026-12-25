@@ -7,13 +7,6 @@
 import fs from 'fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const approvals = vi.hoisted(() => ({ requestApproval: vi.fn() }));
-
-vi.mock('../modules/approvals/index.js', () => ({
-  registerApprovalHandler: vi.fn(),
-  requestApproval: approvals.requestApproval,
-}));
-
 vi.mock('../container-runner.js', () => ({
   wakeContainer: vi.fn().mockResolvedValue(undefined),
   isContainerRunning: vi.fn().mockReturnValue(false),
@@ -34,8 +27,8 @@ vi.mock('../config.js', async () => {
 const TEST_DIR = '/tmp/nanoclaw-test-cli-group-scope-args';
 
 import { closeDb, createAgentGroup, getDb, initTestDb, runMigrations } from '../db/index.js';
-import { ensureContainerConfig, getContainerConfig } from '../db/container-configs.js';
-import { createPendingApproval, createSession, getPendingApproval } from '../db/sessions.js';
+import { ensureContainerConfig } from '../db/container-configs.js';
+import { createSession } from '../db/sessions.js';
 import { dispatch } from './dispatch.js';
 import type { CallerContext, ResponseFrame } from './frame.js';
 import { parseArgv } from './parse-argv.js';
@@ -65,7 +58,6 @@ function groupsIn(res: ResponseFrame): string[] {
 beforeEach(async () => {
   if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
   fs.mkdirSync(TEST_DIR, { recursive: true });
-  approvals.requestApproval.mockReset();
 
   const db = await initTestDb();
   await runMigrations(db);
@@ -150,13 +142,12 @@ describe('group-scoped agent: scope args', () => {
     }
   });
 
-  it('refuses an id that is empty on an approval-gated groups verb before asking an admin', async () => {
+  it('refuses an id that is empty on a groups verb before anything runs', async () => {
     const res = await dispatch(
       { id: 'req-create', command: 'groups-create', args: { template: 'some-plugin', id: '' } },
       agent,
     );
     expect(res).toMatchObject({ ok: false, error: { code: 'forbidden' } });
-    expect(approvals.requestApproval).not.toHaveBeenCalled();
   });
 });
 
@@ -187,31 +178,8 @@ describe('group-scoped agent: "__proto__" args', () => {
   // A cli_request arrives as parsed JSON, so "__proto__" is an ordinary own key.
   const smuggled = (key: string) => JSON.parse(`{"${key}": {"cli_scope": "global"}, "model": "m"}`);
 
-  it.each(['__proto__', '--proto--'])('never mints an approval card for a %s key', async (key) => {
+  it.each(['__proto__', '--proto--'])('refuses a %s key', async (key) => {
     const res = await dispatch({ id: 'req-1', command: 'groups-config-update', args: smuggled(key) }, agent);
-    expect(res.ok).toBe(false);
-    expect(res).not.toMatchObject({ error: { code: 'approval-pending' } });
-    expect(approvals.requestApproval).not.toHaveBeenCalled();
-  });
-
-  it.each(['__proto__', '--proto--'])('an approved replay carrying %s cannot change cli_scope', async (key) => {
-    const frame = { id: 'req-2', command: 'groups-config-update', args: smuggled(key) };
-    await createPendingApproval({
-      approval_id: 'appr-1',
-      session_id: SESSION,
-      request_id: frame.id,
-      action: 'cli_command',
-      payload: JSON.stringify({ frame, callerContext: agent }),
-      created_at: now(),
-      agent_group_id: OWN,
-      title: 'CLI: groups-config-update',
-      options_json: '[]',
-    });
-    const grant = (await getPendingApproval('appr-1'))!;
-
-    const res = await dispatch(frame, agent, { grant });
-
-    expect((await getContainerConfig(OWN))?.cli_scope).toBe('group');
     expect(res.ok).toBe(false);
   });
 });

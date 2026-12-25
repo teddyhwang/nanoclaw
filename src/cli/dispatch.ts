@@ -4,38 +4,20 @@
  * same frame and a transport-supplied CallerContext.
  *
  * Every command passes the guard before its handler runs — the decision
- * (allow / hold / deny) comes from the command's catalog entry, derived at
+ * (allow / deny) comes from the command's catalog entry, derived at
  * registration (see cli/guard.ts). Dispatch keeps the mechanics: arg
- * auto-fill, the sessions-get/-history existence-oracle guard, `--help` interception,
- * parseArgs, and post-handler row filtering. An approved replay re-enters
- * here carrying the verified approval row as its grant — the guard re-checks
- * the structural checks live, and the `approved: true` boolean no longer
- * exists.
+ * auto-fill, the sessions-get/-history existence-oracle guard, `--help`
+ * interception, parseArgs, and post-handler row filtering.
  */
-import { escapeInvisibles, quoteForCard } from '../card-text.js';
-import { cardQuestionTooLong } from '../channels/ask-question.js';
 import { getContainerConfig } from '../db/container-configs.js';
-import { getAgentGroup } from '../db/agent-groups.js';
 import { getMessagingGroupAgentByPair } from '../db/messaging-groups.js';
-import { getPendingApprovalsByAction, getSession } from '../db/sessions.js';
+import { getSession } from '../db/sessions.js';
 import { guard, type GuardActor } from '../guard/index.js';
-import { registerApprovalHandler, requestApproval } from '../modules/approvals/index.js';
-import type { PendingApproval } from '../types.js';
 import type { CallerContext, ErrorCode, RequestFrame, ResponseFrame } from './frame.js';
-import { ApprovalAdmission, type Reservation } from './approval-admission.js';
 import { normalizeArgs } from './args.js';
-import { localizeIsoTimestamps } from './format.js';
 import { getResource, listLimit } from './crud.js';
 import { listVerbs, renderVerbHelp } from './help-render.js';
-import { commandGuard, listCommands, lookup, type CommandDef } from './registry.js';
-
-const admission = new ApprovalAdmission();
-
-function refused(id: string, reason: 'duplicate' | 'busy'): ResponseFrame {
-  return reason === 'duplicate'
-    ? err(id, 'approval-pending', 'An identical request is already in progress. No new request was created.')
-    : err(id, 'handler-error', 'Approval capacity reached. Retry later.');
-}
+import { commandGuard, listCommands, lookup } from './registry.js';
 
 const MAX_ID_LENGTH = 128;
 const MAX_COMMAND_LENGTH = 512; // Includes any dash-joined positional ID.
@@ -45,22 +27,13 @@ function validField(value: unknown, max: number): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= max && !/\s|\p{Cc}/u.test(value);
 }
 
-type DispatchOptions = {
-  /** Verified approval row when a command is replayed after approval. */
-  grant?: PendingApproval;
-};
-
 function actorFor(ctx: CallerContext): GuardActor {
   return ctx.caller === 'host'
     ? { kind: 'host' }
     : { kind: 'agent', agentGroupId: ctx.agentGroupId, sessionId: ctx.sessionId };
 }
 
-export async function dispatch(
-  req: RequestFrame,
-  ctx: CallerContext,
-  opts: DispatchOptions = {},
-): Promise<ResponseFrame> {
+export async function dispatch(req: RequestFrame, ctx: CallerContext): Promise<ResponseFrame> {
   if (!req || typeof req !== 'object' || Array.isArray(req) || !validField(req.id, MAX_ID_LENGTH)) {
     return err(
       '',
@@ -114,28 +87,8 @@ export async function dispatch(
     return err(req.id, 'unknown-command', unknownCommandMessage(req.command));
   }
 
-  // Reserve before the first await, but only charge actual creation attempts.
-  if (ctx.caller === 'agent' && cmd.access === 'approval' && !cmd.hostOnly && !opts.grant && req.args.help !== true) {
-    const slot = admission.reserve(ctx, req);
-    if (typeof slot === 'string') return refused(req.id, slot);
-    try {
-      return await dispatchResolved(req, ctx, opts, cmd, slot);
-    } finally {
-      slot.release();
-    }
-  }
-  return dispatchResolved(req, ctx, opts, cmd);
-}
-
-async function dispatchResolved(
-  req: RequestFrame,
-  ctx: CallerContext,
-  opts: DispatchOptions,
-  cmd: CommandDef,
-  slot?: Reservation,
-): Promise<ResponseFrame> {
   // Group-scope mechanics for agent callers (visibility, not policy — the
-  // allow/hold/deny decisions live in the guard decision, cli/guard.ts).
+  // allow/deny decisions live in the guard decision, cli/guard.ts).
   // Read once: the auto-fill and the post-handler filter must agree.
   const agentCliScope =
     ctx.caller === 'agent' ? ((await getContainerConfig(ctx.agentGroupId))?.cli_scope ?? 'group') : undefined;
@@ -182,7 +135,6 @@ async function dispatchResolved(
   const decision = await guard(commandGuard(cmd.name), {
     actor: actorFor(ctx),
     payload: req.args,
-    grant: opts.grant ?? null,
   });
 
   if (decision.effect === 'deny') {
@@ -191,57 +143,12 @@ async function dispatchResolved(
 
   // `--help` interception: answer with the command's generated help instead of
   // executing. Placed after the guard's deny (a group-scoped agent can't probe
-  // forbidden resources) and BEFORE hold execution — asking for help on an
-  // approval-gated verb must never mint an approval card.
+  // forbidden resources) and after nothing has run.
   if (req.args.help === true) {
     // Carry the help text in `human` too, so both clients print it verbatim
     // as clean multi-line text instead of a JSON-stringified blob.
     const helpText = commandHelp(cmd.name, cmd.resource, cmd.description);
     return { id: req.id, ok: true, data: helpText, human: helpText };
-  }
-
-  if (decision.effect === 'hold') {
-    if (ctx.caller !== 'agent' || !slot) {
-      // Holds only arise for agent callers; anything else is a guard bug —
-      // fail closed rather than card a ghost.
-      return err(req.id, 'forbidden', decision.reason);
-    }
-    const session = await getSession(ctx.sessionId);
-    if (!session) {
-      return err(req.id, 'handler-error', 'Session not found.');
-    }
-    const agentGroup = await getAgentGroup(ctx.agentGroupId);
-    const agentName = agentGroup?.name ?? ctx.agentGroupId;
-
-    // Arguments are agent-controlled: JSON-encode each flag and value inside a
-    // code fence so no value can add lines, pass as another flag, or close the
-    // fence and reach the card's markup.
-    const argSummary = Object.entries(req.args)
-      .map(([k, v]) => `--${/^[\w-]+$/.test(k) ? k : JSON.stringify(k)} ${JSON.stringify(v)}`)
-      .join(' ');
-    const commandLine = escapeInvisibles(`ncl ${req.command}${argSummary ? ' ' + argSummary : ''}`);
-    const title = `CLI: ${req.command}`;
-    const question = `Agent ${quoteForCard(agentName)} wants to run:\n` + '```\n' + commandLine + '\n```';
-    // The approver must see every argument; answer the agent now instead of
-    // carding a command that can't be shown in full.
-    const tooLong = cardQuestionTooLong(title, question);
-    if (tooLong) return err(req.id, 'invalid-args', `${tooLong}. Shorten the arguments and try again.`);
-
-    const status = slot.admit(req, await getPendingApprovalsByAction('cli_command'));
-    if (status !== 'ready') return refused(req.id, status);
-
-    const submission = await requestApproval({
-      session,
-      agentName,
-      action: 'cli_command',
-      payload: { frame: { id: req.id, command: req.command, args: req.args }, callerContext: ctx },
-      title,
-      question,
-    });
-
-    if (submission === 'refused')
-      return err(req.id, 'forbidden', 'Approval required but prompting is disabled. No request submitted.');
-    return err(req.id, 'approval-pending', 'Approval request sent to admin. You will be notified of the result.');
   }
 
   const isList = cmd.generic === 'list' || cmd.name.endsWith('-list');
@@ -267,7 +174,7 @@ async function dispatchResolved(
     // Custom operations return ad-hoc shapes (e.g. `groups config get` → a config
     // object with no `id`) and are NOT checked here — they would be falsely
     // rejected, and they're already pinned to the caller's group by the
-    // pre-handler `--id` auto-fill (groups/destinations) or gated behind approval,
+    // pre-handler `--id` auto-fill (groups/destinations) or an owner's request,
     // so they can't reach another group's data anyway.
     // Filter unless this request began at `global`: a scope that changed
     // mid-request (e.g. `disabled` to `group`) must not skip the filter.
@@ -314,40 +221,6 @@ async function dispatchResolved(
   } catch (e) {
     return err(req.id, 'handler-error', errMsg(e));
   }
-}
-
-registerApprovalHandler('cli_command', async ({ payload, approval, notify }) => {
-  const frame = payload.frame as RequestFrame;
-  const callerContext = parseCallerContext(payload.callerContext) ?? { caller: 'host' };
-  const response = await dispatch(frame, callerContext, { grant: approval });
-
-  if (response.ok) {
-    const localized = localizeIsoTimestamps(response.data);
-    const data = typeof localized === 'string' ? localized : JSON.stringify(localized, null, 2);
-    await notify(`Your \`ncl ${frame.command}\` request was approved and executed.\n\n${data}`);
-  } else {
-    await notify(`Your \`ncl ${frame.command}\` request was approved but failed: ${response.error.message}`);
-  }
-});
-
-function parseCallerContext(value: unknown): CallerContext | undefined {
-  if (!value || typeof value !== 'object') return undefined;
-  const record = value as Record<string, unknown>;
-  if (record.caller === 'host') return { caller: 'host' };
-  if (
-    record.caller === 'agent' &&
-    typeof record.sessionId === 'string' &&
-    typeof record.agentGroupId === 'string' &&
-    typeof record.messagingGroupId === 'string'
-  ) {
-    return {
-      caller: 'agent',
-      sessionId: record.sessionId,
-      agentGroupId: record.agentGroupId,
-      messagingGroupId: record.messagingGroupId,
-    };
-  }
-  return undefined;
 }
 
 /** Help text for a resolved command: deep verb help when derivable, else description. */

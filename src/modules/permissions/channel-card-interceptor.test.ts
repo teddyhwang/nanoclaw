@@ -161,7 +161,7 @@ describe('channel-card interceptor seam', () => {
 
     expect(deliverMock).toHaveBeenCalledTimes(1);
     const payload = JSON.parse(deliverMock.mock.calls[0][4] as string);
-    expect(payload.type).toBe('ask_question');
+    expect(payload.text).toContain('To add it');
     expect(await pendingCount()).toBe(1);
   });
 

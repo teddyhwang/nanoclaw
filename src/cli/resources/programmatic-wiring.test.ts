@@ -10,7 +10,7 @@
  *     agent-group folder → ag) and is idempotent on the (mg, ag) pair.
  *
  * Dispatch is invoked with `{ caller: 'host' }` — the same path setup takes —
- * so the create verbs' `access: 'approval'` gate (container agents only) is
+ * so the create verbs' `access: 'admin'` gate (container agents only) is
  * bypassed, exactly as during `/setup`.
  *
  * The 'resend' channel has no registered declaration in this test env, so

@@ -75,7 +75,7 @@ registerResource({
   ],
   // Idempotent create: a skill re-running `ncl messaging-groups create` gets the existing row back.
   naturalKey: ['channel_type', 'platform_id', 'instance'],
-  operations: { list: 'open', get: 'open', create: 'approval', update: 'approval' },
+  operations: { list: 'open', get: 'open', create: 'admin', update: 'admin' },
   resolveDefaults: (values) => {
     if (values.unknown_sender_policy !== undefined) return;
     const channelType = String(values.channel_type);
@@ -95,7 +95,7 @@ registerResource({
   },
   customOperations: {
     delete: {
-      access: 'approval',
+      access: 'admin',
       description:
         'Delete a messaging group and the rows that point at it (its sessions with their questions, approvals and ' +
         'host bookkeeping; channel destinations; DM cache entries; pending sender and channel approvals; wirings). ' +
@@ -315,7 +315,7 @@ registerResource({
       },
     },
     send: {
-      access: 'approval',
+      access: 'admin',
       description:
         'Inject a message into a messaging group as if a sender posted it, waking the wired agent — used to send a welcome on first wire. Use --channel-type, --platform-id, --text, optionally --instance, --sender-id, --sender.',
       handler: async (args) => {

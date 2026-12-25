@@ -14,7 +14,7 @@ const res: ResourceDef = {
     { name: 'name', type: 'string', description: 'Display name.', required: true, updatable: true },
     { name: 'size', type: 'string', description: 'Widget size.', enum: ['s', 'm', 'l'], default: 'm' },
   ],
-  operations: { list: 'open', get: 'open', create: 'approval', update: 'approval' },
+  operations: { list: 'open', get: 'open', create: 'admin', update: 'admin' },
   customOperations: {
     ping: {
       access: 'open',
@@ -72,16 +72,16 @@ describe('renderVerbHelp — custom operation', () => {
   it('tags non-open access on the usage line', () => {
     const gated: ResourceDef = {
       ...res,
-      customOperations: { ping: { ...res.customOperations!.ping, access: 'approval' } },
+      customOperations: { ping: { ...res.customOperations!.ping, access: 'admin' } },
     };
-    expect(renderVerbHelp(gated, 'ping')).toContain('ncl widgets ping [approval]');
+    expect(renderVerbHelp(gated, 'ping')).toContain('ncl widgets ping [admin]');
   });
 });
 
 describe('renderVerbHelp — generic verbs', () => {
   it('create renders non-generated columns as flags', () => {
     const out = renderVerbHelp(res, 'create')!;
-    expect(out).toContain('ncl widgets create [approval]');
+    expect(out).toContain('ncl widgets create [admin]');
     expect(out).toContain('--name');
     expect(out).toContain('(required)');
     expect(out).toContain('--size');
@@ -91,7 +91,7 @@ describe('renderVerbHelp — generic verbs', () => {
 
   it('update renders only updatable columns and takes <id>', () => {
     const out = renderVerbHelp(res, 'update')!;
-    expect(out).toContain('ncl widgets update <id> [approval]');
+    expect(out).toContain('ncl widgets update <id> [admin]');
     expect(out).toContain('--name');
     expect(out).not.toContain('--size');
   });

@@ -93,7 +93,7 @@ registerResource({
       },
     },
     add: {
-      access: 'approval',
+      access: 'admin',
       description: 'Add a destination for an agent. Use --agent-group-id, --local-name, --target-type, --target-id.',
       handler: async (args) => {
         const agentGroupId = args.agent_group_id as string;
@@ -120,7 +120,7 @@ registerResource({
       },
     },
     remove: {
-      access: 'approval',
+      access: 'admin',
       description: 'Remove a destination from an agent. Use --agent-group-id and --local-name.',
       handler: async (args) => {
         const agentGroupId = args.agent_group_id as string;

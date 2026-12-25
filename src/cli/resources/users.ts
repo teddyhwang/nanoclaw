@@ -33,5 +33,5 @@ registerResource({
   ],
   // Idempotent create on the user id, so re-wiring the same owner is a no-op.
   naturalKey: ['id'],
-  operations: { list: 'open', get: 'open', create: 'approval', update: 'approval' },
+  operations: { list: 'open', get: 'open', create: 'admin', update: 'admin' },
 });

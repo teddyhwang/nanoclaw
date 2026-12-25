@@ -28,7 +28,7 @@ registerResource({
   operations: { list: 'open' },
   customOperations: {
     grant: {
-      access: 'approval',
+      access: 'admin',
       description: 'Grant a role. Use --user, --role, and optionally --group for scoped admin.',
       handler: async (args) => {
         const userId = args.user as string;
@@ -52,7 +52,7 @@ registerResource({
       },
     },
     revoke: {
-      access: 'approval',
+      access: 'admin',
       description: 'Revoke a role. Use --user, --role, and --group if scoped.',
       handler: async (args) => {
         const userId = args.user as string;

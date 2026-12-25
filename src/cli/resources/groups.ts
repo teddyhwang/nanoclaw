@@ -140,7 +140,7 @@ registerResource({
   // branch, and the generic create inserts a bare agent_groups row but never
   // the container_config a working group needs; the generic single-table
   // DELETE violates FK constraints (#2525).
-  operations: { list: 'open', get: 'open', update: 'approval' },
+  operations: { list: 'open', get: 'open', update: 'admin' },
   customOperations: {
     connect: {
       access: 'open',
@@ -153,7 +153,7 @@ registerResource({
       },
     },
     create: {
-      access: 'approval',
+      access: 'admin',
       description:
         'Create (or return the existing) agent group with its container config. Idempotent on --folder (bare creates only; --folder cannot be combined with --template). ' +
         'With --template <ref>, stamp from a local agent plugin under templates/ (skills + MCP servers ' +
@@ -251,7 +251,7 @@ registerResource({
           : JSON.stringify(localizeIsoTimestamps(data), null, 2),
     },
     delete: {
-      access: 'approval',
+      access: 'admin',
       description:
         'Delete an agent group and its dependent rows (sessions and their host bookkeeping, destinations, approvals, role grants, ' +
         'memberships, channel wirings). FK-ordered cascade in a single transaction. ' +
@@ -366,7 +366,7 @@ registerResource({
       },
     },
     restart: {
-      access: 'approval',
+      access: 'admin',
       description:
         'Restart containers for a group. Use --id <group-id> [--rebuild] [--message <text>]. ' +
         'From inside a container, --id is auto-filled and only the calling session is restarted; ' +
@@ -444,7 +444,7 @@ registerResource({
       },
     },
     'config update': {
-      access: 'approval',
+      access: 'admin',
       description:
         'Update container config scalar fields. Changes are saved but do NOT take effect until you run `ncl groups restart`. ' +
         'Use --id <group-id> and any of: --provider, --model, --effort, --speed, --image-tag, --assistant-name, --max-messages-per-prompt, --cli-scope, ' +
@@ -508,7 +508,7 @@ registerResource({
       },
     },
     'config add-mcp-server': {
-      access: 'approval',
+      access: 'admin',
       description:
         'Add an MCP server to a group. Requires `ncl groups restart` to take effect. ' +
         'Use --id <group-id> --name <server-name> with either --command <cmd> [--args <json-array>] [--env <json-object>] ' +
@@ -544,7 +544,7 @@ registerResource({
       },
     },
     'config remove-mcp-server': {
-      access: 'approval',
+      access: 'admin',
       description:
         'Remove an MCP server from a group. Requires `ncl groups restart` to take effect. Use --id <group-id> --name <server-name>.',
       handler: async (args) => {
@@ -572,7 +572,7 @@ registerResource({
       },
     },
     'config add-package': {
-      access: 'approval',
+      access: 'admin',
       description:
         'Add a package to a group. Requires `ncl groups restart --rebuild` to take effect. Use --id <group-id> and --apt <pkg> or --npm <pkg>.',
       handler: async (args) => {
@@ -602,7 +602,7 @@ registerResource({
       },
     },
     'config remove-package': {
-      access: 'approval',
+      access: 'admin',
       description:
         'Remove a package from a group. Requires `ncl groups restart --rebuild` to take effect. Use --id <group-id> and --apt <pkg> or --npm <pkg>.',
       handler: async (args) => {
@@ -630,7 +630,7 @@ registerResource({
       },
     },
     'config add-mount': {
-      access: 'approval',
+      access: 'admin',
       hostOnly: true,
       description:
         "Mount a host directory into a group's containers. OPERATOR-ONLY — never runnable from " +
@@ -699,7 +699,7 @@ registerResource({
       },
     },
     'config remove-mount': {
-      access: 'approval',
+      access: 'admin',
       hostOnly: true,
       description:
         'Remove a host mount from a group. OPERATOR-ONLY. Requires `ncl groups restart` to take effect. ' +

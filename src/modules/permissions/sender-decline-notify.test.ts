@@ -349,7 +349,7 @@ describe('unknown-sender decline_notify flow', () => {
     expect(stamps!.c).toBe(0);
   });
 
-  it('policy flip back to request_approval clears the stale stamp and cards normally', async () => {
+  it('policy flip back to request_approval clears the stale stamp and tells the owner', async () => {
     const { routeInbound } = await import('../../router.js');
     await routeInbound(strangerDm('hello'));
     await waitForDeliveries(2);
@@ -360,15 +360,15 @@ describe('unknown-sender decline_notify flow', () => {
     await routeInbound(strangerDm('let me in'));
     await waitForDeliveries(1);
 
-    // One card to the owner — the decline stamp did not block the UNIQUE key.
+    // One notice to the owner — the decline stamp did not block the UNIQUE key.
     const [, platform, , , content] = deliverMock.mock.calls[0];
     expect(platform).toBe('dm-owner');
     const payload = JSON.parse(content as string);
-    expect(payload.type).toBe('ask_question');
+    expect(payload.text).toContain('ncl members add');
 
     const rows = await getDb().all<{ id: string }>('SELECT id FROM pending_sender_approvals');
     expect(rows).toHaveLength(1);
-    expect(rows[0].id).toMatch(/^nsa-/); // real card row; stamp gone
+    expect(rows[0].id).toMatch(/^nsa-/); // notice marker; stamp gone
   });
 
   it('fyiText null: declines, sends the owner nothing, and still dedupes', async () => {

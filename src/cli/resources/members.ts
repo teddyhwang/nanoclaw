@@ -30,7 +30,7 @@ registerResource({
   operations: { list: 'open' },
   customOperations: {
     add: {
-      access: 'approval',
+      access: 'admin',
       description: 'Add a user as a member of an agent group. Use --user and --group.',
       handler: async (args) => {
         const userId = args.user as string;
@@ -51,7 +51,7 @@ registerResource({
       },
     },
     remove: {
-      access: 'approval',
+      access: 'admin',
       description: 'Remove a user from an agent group. Use --user and --group.',
       handler: async (args) => {
         const userId = args.user as string;
