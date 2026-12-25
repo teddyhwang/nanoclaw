@@ -1,12 +1,5 @@
 /** Guard conformance, checked with the real registries. */
-import or typo'd name is a
- * compile error), and the keyed registries require a guard spec or an
- * explicit unguarded(<reason>) declaration. What's left to verify is the
- * cross-registry pairing the compiler can't see: every holding action has a
- * registered approve continuation. (At runtime a missing continuation is
- * handled loudly at click time — the requester is told no handler is
- * installed; this test keeps the tree from shipping that state.)
- */
+
 import { describe, expect, it } from 'vitest';
 
 // Production barrels — side-effect imports populate the real registries.
