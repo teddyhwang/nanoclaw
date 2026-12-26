@@ -207,7 +207,7 @@ export async function _bootForHost(opts: { managedSignals: boolean }): Promise<v
       const observed = { ...route, channelType, platformId, threadId };
       // A split send is recorded part by part, each under its own id, as it is
       // posted: the platform does not echo our own messages back.
-      let reportedParts = false;
+      const reported = new Set<string>();
       const deliveredId = await adapter.deliver(platformId, threadId, {
         kind,
         content: parsed,
@@ -220,7 +220,7 @@ export async function _bootForHost(opts: { managedSignals: boolean }): Promise<v
         onPartPosted:
           operation === 'send'
             ? (part) => {
-                reportedParts = true;
+                reported.add(part.messageId);
                 emitEngineEvent('channel.outbound_observed', {
                   ...observed,
                   messageId: part.messageId,
@@ -235,7 +235,8 @@ export async function _bootForHost(opts: { managedSignals: boolean }): Promise<v
       });
       const messageId =
         operation === 'send' ? deliveredId : typeof parsed.messageId === 'string' ? parsed.messageId : undefined;
-      if (operation && messageId && !reportedParts) {
+      // A fallback that sends the whole text again under a new id is still recorded.
+      if (operation && messageId && !reported.has(messageId)) {
         const history = outboundHistory(parsed, operation);
         emitEngineEvent('channel.outbound_observed', {
           ...observed,
