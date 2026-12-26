@@ -14,7 +14,7 @@ import type { Adapter, AdapterPostableMessage, RawMessage } from 'chat';
 import { closeDb, getDb, initDb, initTestDb } from '../db/connection.js';
 import { runMigrations } from '../db/migrations/index.js';
 import { SqliteStateAdapter } from '../state-sqlite.js';
-import type { ChannelAdapter, OutboundFile, OutboundMessage } from './adapter.js';
+import type { ChannelAdapter, OutboundFile, OutboundMessage, PostedPart } from './adapter.js';
 import { createChatSdkBridge } from './chat-sdk-bridge.js';
 
 vi.mock('../webhook-server.js', () => ({ registerWebhookAdapter: vi.fn() }));
@@ -174,6 +174,39 @@ describe('createChatSdkBridge.deliver — retry after a failed part', () => {
 
     expect(markdownOf(posts)).toEqual(ALL_FIVE);
     expect(id).toBe('id-1');
+  });
+
+  it('reports each part with its own id as it is posted, and a resumed send reports the earlier ones again', async () => {
+    const { adapter } = fakeAdapter((call) => call === 3);
+    const bridge = await splitBridge(adapter, FIVE_LIMIT);
+    const reported: PostedPart[] = [];
+    const message = {
+      ...textMessage(FIVE, { deliveryId: 'out-1' }),
+      onPartPosted: (p: PostedPart) => reported.push(p),
+    };
+
+    await expect(bridge.deliver('stub:C1', null, message)).rejects.toThrow();
+    // The parts that landed are recorded although the send failed.
+    const first = [...reported];
+    expect(first.map((p) => [p.index, p.messageId, p.text])).toEqual([
+      [0, 'id-1', 'part one'],
+      [1, 'id-2', 'part two'],
+    ]);
+    reported.length = 0;
+
+    await bridge.deliver('stub:C1', null, message);
+
+    expect(reported.slice(0, 2)).toEqual(first);
+    expect(reported.map((p) => [p.messageId, p.text])).toEqual(ALL_FIVE.map((text, i) => [`id-${i + 1}`, text]));
+  });
+
+  it('reports no parts for a text posted as one message', async () => {
+    const { adapter } = fakeAdapter();
+    const onPartPosted = vi.fn();
+
+    await (await splitBridge(adapter, 2000)).deliver('stub:C1', null, { ...textMessage(TEXT), onPartPosted });
+
+    expect(onPartPosted).not.toHaveBeenCalled();
   });
 
   it('a retry after every part landed (the delivery ack failed) posts nothing and returns part 1 id', async () => {

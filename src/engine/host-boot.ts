@@ -189,6 +189,7 @@ export async function _bootForHost(opts: { managedSignals: boolean }): Promise<v
       assistantPrefixSeparator?: string,
       suppressEmbeds?: boolean,
       instance?: string,
+      deliveryId?: string,
     ): Promise<string | undefined> {
       const adapter = getChannelAdapterExact(instance ?? channelType);
       if (!adapter) {
@@ -196,6 +197,17 @@ export async function _bootForHost(opts: { managedSignals: boolean }): Promise<v
       }
       const parsed = JSON.parse(content) as Record<string, unknown>;
       const route = await observedRoute(channelType, platformId, instance ?? channelType);
+      const rawOperation = parsed.operation;
+      const operation =
+        rawOperation === 'edit' || rawOperation === 'delete'
+          ? rawOperation
+          : rawOperation === undefined
+            ? 'send'
+            : null;
+      const observed = { ...route, channelType, platformId, threadId };
+      // A split send is recorded part by part, each under its own id, as it is
+      // posted: the platform does not echo our own messages back.
+      let reportedParts = false;
       const deliveredId = await adapter.deliver(platformId, threadId, {
         kind,
         content: parsed,
@@ -204,23 +216,29 @@ export async function _bootForHost(opts: { managedSignals: boolean }): Promise<v
         assistantName,
         assistantPrefixSeparator,
         suppressEmbeds,
+        deliveryId,
+        onPartPosted:
+          operation === 'send'
+            ? (part) => {
+                reportedParts = true;
+                emitEngineEvent('channel.outbound_observed', {
+                  ...observed,
+                  messageId: part.messageId,
+                  operation,
+                  text: part.text,
+                  ts: part.postedAt,
+                  // Attachments are posted with the first part.
+                  ...(part.index === 0 && files?.length ? { files } : {}),
+                });
+              }
+            : undefined,
       });
-      const rawOperation = parsed.operation;
-      const operation =
-        rawOperation === 'edit' || rawOperation === 'delete'
-          ? rawOperation
-          : rawOperation === undefined
-            ? 'send'
-            : null;
       const messageId =
         operation === 'send' ? deliveredId : typeof parsed.messageId === 'string' ? parsed.messageId : undefined;
-      if (operation && messageId) {
+      if (operation && messageId && !reportedParts) {
         const history = outboundHistory(parsed, operation);
         emitEngineEvent('channel.outbound_observed', {
-          ...route,
-          channelType,
-          platformId,
-          threadId,
+          ...observed,
           messageId,
           operation,
           text: history.text,

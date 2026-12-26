@@ -245,6 +245,20 @@ export interface OutboundMessage {
   suppressEmbeds?: boolean;
   /** Unique host-wide (session and outbound row id), the same on every retry of this message. */
   deliveryId?: string;
+  /**
+   * Called for each platform message of a text split over several, as soon as
+   * it is posted, and again for the parts an earlier attempt of a resumed send
+   * posted. `deliver` returns only the first id, so history needs this.
+   */
+  onPartPosted?: (part: PostedPart) => void;
+}
+
+/** One platform message of a split send. */
+export interface PostedPart {
+  index: number;
+  messageId: string;
+  text: string;
+  postedAt: string;
 }
 
 /** Discovered conversation info (from syncConversations). */

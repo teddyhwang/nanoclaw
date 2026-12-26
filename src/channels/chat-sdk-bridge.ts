@@ -1273,7 +1273,11 @@ interface SplitProgress {
   digest: string;
   posted: number;
   firstId?: string;
+  /** Id and post time by part index, so a resumed send reports them again. */
+  parts?: SentPart[];
 }
+
+type SentPart = { messageId: string; postedAt: string } | null;
 
 /**
  * How many parts of one split reply are posted, kept in the bridge's state
@@ -1308,9 +1312,9 @@ class SplitProgressStore {
     return saved;
   }
 
-  async save(posted: number, firstId: string | undefined): Promise<void> {
+  async save(posted: number, firstId: string | undefined, parts: SentPart[]): Promise<void> {
     if (this.unread) return;
-    const progress: SplitProgress = { digest: this.digest, posted, firstId };
+    const progress: SplitProgress = { digest: this.digest, posted, firstId, parts };
     await this.attempt('save', () => this.state.set(this.key, progress, SPLIT_PROGRESS_TTL_MS));
   }
 
@@ -2376,6 +2380,12 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
             : undefined;
         const resumed = await progress?.read();
         let firstId = resumed?.firstId;
+        const parts: SentPart[] = [...(resumed?.parts ?? [])];
+        const report = (index: number) => {
+          const part = parts[index];
+          if (chunks.length > 1 && part) message.onPartPosted?.({ ...part, index, text: chunks[index] });
+        };
+        parts.forEach((_, index) => report(index));
         for (let i = resumed?.posted ?? 0; i < chunks.length; i++) {
           const chunk = chunks[i];
           const attachFiles = i === 0 && fileUploads && fileUploads.length > 0;
@@ -2392,7 +2402,9 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
           }
           const result = await postReply(post, replyForChunk);
           if (i === 0) firstId = result?.id;
-          await progress?.save(i + 1, firstId);
+          parts[i] = result?.id ? { messageId: result.id, postedAt: new Date().toISOString() } : null;
+          report(i);
+          await progress?.save(i + 1, firstId, parts);
         }
         return firstId;
       } else if (message.files && message.files.length > 0) {

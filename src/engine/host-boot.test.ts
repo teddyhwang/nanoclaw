@@ -223,6 +223,34 @@ it('observes question cards and terminal edits as readable history, not blank te
     expect(observed).toHaveBeenLastCalledWith(
       expect.objectContaining({ operation: 'send', messageId: 'sent-card', files }),
     );
+    // A split send is observed part by part, not once under the first id, and
+    // the delivery id reaches the bridge so a retry can resume.
+    observed.mockClear();
+    channelAdapter.deliver.mockImplementationOnce((async (...args: unknown[]) => {
+      const message = args[2] as import('../channels/adapter.js').OutboundMessage;
+      expect(message.deliveryId).toBe('session:out-1');
+      for (const [index, messageId] of ['head', 'tail'].entries())
+        message.onPartPosted?.({ index, messageId, text: messageId, postedAt: `2026-12-26T00:00:0${index}Z` });
+      return 'head';
+    }) as never);
+    await adapter.deliver(
+      'discord',
+      'discord:@me:room',
+      null,
+      'chat-sdk',
+      JSON.stringify({ text: 'head tail' }),
+      files,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      'session:out-1',
+    );
+    expect(observed.mock.calls.map(([e]) => [e.messageId, e.text, e.ts, !!e.files, e.messagingGroupId])).toEqual([
+      ['head', 'head', '2026-12-26T00:00:00Z', true, 'fixture-owner'],
+      ['tail', 'tail', '2026-12-26T00:00:01Z', false, 'fixture-owner'],
+    ]);
   } finally {
     off();
     await _shutdownForHost('test');
