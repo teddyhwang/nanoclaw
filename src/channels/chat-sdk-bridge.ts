@@ -906,34 +906,30 @@ export function splitForLimit(text: string, limit: number): string[] {
   text = htmlToMarkdown(text);
   if (text.length <= limit) return [text];
 
+  // Too small a limit to hold fences and content: split it as plain text.
+  const blocks = limit < MIN_FENCE_LIMIT ? [] : parseFenceBlocks(text, limit);
   const chunks: string[] = [];
-  let remaining = text;
-  let carryFence: string | null = null;
+  let pos = 0;
 
-  while (remaining.length > 0) {
-    const prefix = carryFence ?? '';
-    const budget = limit - prefix.length;
-
-    if (prefix.length + remaining.length <= limit) {
-      chunks.push(prefix + remaining);
+  while (pos < text.length) {
+    const open = blocks.find((b) => b.bodyStart <= pos && pos < b.closeStart);
+    const prefix = open ? open.reopen : '';
+    if (prefix.length + text.length - pos <= limit) {
+      chunks.push(prefix + text.slice(pos));
       break;
     }
 
-    const cut = findCut(remaining, budget, SPLIT_TOLERANCE);
-    const head = remaining.slice(0, cut.headEnd);
-    const tail = remaining.slice(cut.tailStart);
-
-    const fenceState = scanFenceState(prefix + head);
-    if (fenceState.open) {
-      const closed = (prefix + head).trimEnd() + '\n```';
-      chunks.push(closed);
-      carryFence = '```' + fenceState.lang + '\n';
-    } else {
-      chunks.push(prefix + head);
-      carryFence = null;
+    const cut = chooseCut(text, pos, limit - prefix.length, limit, blocks);
+    let head = prefix + text.slice(pos, cut.headEnd);
+    let next = cut.tailStart;
+    const inside = blocks.find((b) => b.bodyStart <= cut.headEnd && cut.headEnd < b.closeStart);
+    if (inside) {
+      head = head.trimEnd() + '\n' + FENCE;
+      // Only the closing fence is left: it would post as an empty code block.
+      if (next >= inside.closeStart) next = skipLeading(text, inside.end, /\n/);
     }
-
-    remaining = tail;
+    if (head.trim()) chunks.push(head);
+    pos = next;
   }
 
   return chunks;
@@ -944,16 +940,150 @@ interface SplitCut {
   tailStart: number;
 }
 
+/** A fenced block, as offsets into the whole text. */
+interface FenceBlock {
+  /** A heading just above the block or its caption, else `captionStart`. */
+  headingStart: number;
+  /** The non-blank lines directly above the opening fence, else `open`. */
+  captionStart: number;
+  /** The one line directly above the opening fence, else `open`. */
+  lastLineStart: number;
+  open: number;
+  bodyStart: number;
+  /** Start of the closing fence line; the text length when never closed. */
+  closeStart: number;
+  end: number;
+  /** What a part that continues this block starts with. */
+  reopen: string;
+  /** Characters of table headings at the top of the body, repeated by `reopen`. */
+  rowsLength: number;
+}
+
+/** Below this, a part cannot hold two fences and some content. */
+const MIN_FENCE_LIMIT = 32;
+const HEADING_LINE = /^#{1,6} /;
+/** Two words set apart as columns: a run of spaces, a tab or a pipe. */
+const COLUMNS = /\S(?: {2,}|\t| *\| *)\S/;
+const RULE_LINE = /^(?=.*-)[\s|:+-]+$/;
+
+function parseFenceBlocks(text: string, limit: number): FenceBlock[] {
+  const lines = text.split('\n');
+  const starts: number[] = [];
+  let offset = 0;
+  for (const line of lines) {
+    starts.push(offset);
+    offset += line.length + 1;
+  }
+
+  const blocks: FenceBlock[] = [];
+  let floor = 0; // first line after the previous block
+  for (let i = 0; i < lines.length; i++) {
+    if (!lines[i].startsWith(FENCE)) continue;
+    let close = i + 1;
+    while (close < lines.length && !lines[close].startsWith(FENCE)) close++;
+
+    let caption = i;
+    while (caption > floor && lines[caption - 1].trim()) caption--;
+    let above = caption - 1;
+    while (above >= floor && !lines[above].trim()) above--;
+    const heading = above >= floor && HEADING_LINE.test(lines[above]) ? above : caption;
+    const lastLine = caption < i ? i - 1 : i;
+
+    const closed = close < lines.length;
+    const body = lines.slice(i + 1, close);
+    const { reopen, rows } = continuation(lines[i], caption < i ? lines[i - 1] : '', body, limit);
+    blocks.push({
+      headingStart: starts[heading],
+      captionStart: starts[caption],
+      lastLineStart: starts[lastLine],
+      open: starts[i],
+      bodyStart: Math.min(starts[i] + lines[i].length + 1, text.length),
+      closeStart: closed ? starts[close] : text.length,
+      end: closed ? starts[close] + lines[close].length : text.length,
+      reopen,
+      rowsLength: rows.length,
+    });
+    floor = close + 1;
+    i = close;
+  }
+  return blocks;
+}
+
+/**
+ * What each further part of a long block repeats: the line directly above the
+ * fence, and, in a block with no language (or `text`) whose first two lines are
+ * in columns, its first row — only when that line above is not itself column
+ * headings and the row has no digits or is underlined. Code with a language
+ * never repeats a line of its body.
+ */
+function continuation(
+  fence: string,
+  captionLine: string,
+  body: string[],
+  limit: number,
+): { reopen: string; rows: string } {
+  const max = Math.floor(limit / 4);
+  const lang = fence.slice(FENCE.length).trim();
+  const bare = `${FENCE}${lang.length < max ? lang : ''}\n`;
+  const caption = captionLine && captionLine.length <= max ? `${captionLine}\n` : '';
+  const [first = '', second = ''] = body;
+  const ruled = RULE_LINE.test(second);
+  const table =
+    (lang === '' || lang === 'text' || lang === 'txt') &&
+    !COLUMNS.test(captionLine.trim()) &&
+    COLUMNS.test(first.trim()) &&
+    (ruled || (COLUMNS.test(second.trim()) && !/\d/.test(first)));
+  const rows = table ? `${first}\n${ruled ? `${second}\n` : ''}` : '';
+  if (rows && caption.length + bare.length + rows.length <= max * 2) {
+    return { reopen: caption + bare + rows, rows };
+  }
+  return { reopen: caption + bare, rows: '' };
+}
+
+/**
+ * Where the part that starts at `pos` ends. A block that fits in one message is
+ * never cut: the part ends before it, taking the lines that introduce it to the
+ * next one. A longer block is cut between its lines.
+ */
+function chooseCut(text: string, pos: number, budget: number, limit: number, blocks: FenceBlock[]): SplitCut {
+  const rest = text.slice(pos);
+  const after = (end: number): SplitCut => ({ headEnd: end, tailStart: skipLeading(text, end, /\n/) });
+  const before = (start: number): SplitCut => {
+    let end = start;
+    while (end > pos && text[end - 1] === '\n') end--;
+    return { headEnd: end, tailStart: start };
+  };
+
+  // Just after a closing fence, unless that leaves a needlessly small part.
+  const minAccept = Math.floor(budget * (1 - SPLIT_TOLERANCE));
+  const closed = blocks.filter((b) => b.closeStart < text.length && b.end - pos >= minAccept && b.end - pos <= budget);
+  if (closed.length > 0) return after(closed[closed.length - 1].end);
+
+  const plain = findCut(rest, budget, SPLIT_TOLERANCE);
+  const cut = { headEnd: pos + plain.headEnd, tailStart: pos + plain.tailStart };
+  const block = blocks.find((b) => b.headingStart < cut.headEnd && cut.headEnd < b.end && b.end > pos);
+  if (!block) return cut;
+  const hasTextBefore = (start: number) => start > pos && text.slice(pos, start).trim() !== '';
+
+  const whole = [block.headingStart, block.captionStart, block.lastLineStart].find((s) => block.end - s <= limit);
+  if (whole !== undefined) return whole > pos ? before(whole) : after(block.end);
+
+  // Longer than a message: end on a line of the body, leaving room to close it.
+  const room = pos + budget - FENCE.length - 1;
+  const firstRow = pos < block.bodyStart ? block.bodyStart + block.rowsLength : pos;
+  const line = text.lastIndexOf('\n', Math.min(room, block.closeStart - 1));
+  if (line > firstRow) return after(line);
+
+  const start = [block.headingStart, block.captionStart, block.open].find(hasTextBefore);
+  if (start !== undefined) return before(start);
+  if (room <= firstRow) return cut;
+  // One line longer than a message.
+  return before(isHighSurrogate(text.charCodeAt(room - 1)) ? room - 1 : room);
+}
+
 function findCut(text: string, budget: number, tolerance: number): SplitCut {
   const minAccept = Math.floor(budget * (1 - tolerance));
   const window = text.slice(0, budget);
-
-  // Closed code-fence boundary: prefer a `\n```\n` boundary regardless of tier.
-  const fenceIdx = window.lastIndexOf('\n```\n');
-  if (fenceIdx >= 0) {
-    const end = fenceIdx + 5;
-    return { headEnd: end, tailStart: end };
-  }
 
   // A break that starts right at the budget still fits: the head ends before it.
   const tiers: Array<() => SplitCut | null> = [
@@ -1001,23 +1131,6 @@ function skipLeading(text: string, start: number, re: RegExp): number {
   let i = start;
   while (i < text.length && re.test(text[i])) i++;
   return i;
-}
-
-function scanFenceState(text: string): { open: boolean; lang: string } {
-  const fenceRe = /^```([^\n]*)$/gm;
-  let open = false;
-  let lang = '';
-  let m: RegExpExecArray | null;
-  while ((m = fenceRe.exec(text)) !== null) {
-    if (open) {
-      open = false;
-      lang = '';
-    } else {
-      open = true;
-      lang = m[1].trim();
-    }
-  }
-  return { open, lang };
 }
 
 /**

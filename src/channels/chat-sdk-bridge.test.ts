@@ -3658,3 +3658,96 @@ describe('createChatSdkBridge — Gateway reconnect recovery', () => {
     }
   });
 });
+
+describe('splitForLimit — fenced blocks and their headings', () => {
+  const headings = '      Azores   Dolomites';
+  const rows = ['Ease   10    6', 'Food    8   10', 'Cost    7    5', 'Views   9   10'].join('\n');
+  const scorecard = `## My family-trip scorecard\n\n${headings}\n\`\`\`\n${rows}\n\`\`\``;
+  const fenced = (chunk: string) => (chunk.match(/^```/gm) ?? []).length;
+  const check = (chunks: string[], limit: number) => {
+    for (const chunk of chunks) {
+      expect(chunk.length).toBeLessThanOrEqual(limit);
+      expect(chunk.trim()).not.toBe('');
+      expect(fenced(chunk) % 2).toBe(0);
+      expect(chunk).not.toMatch(/^```[a-z]*\n```$/m);
+    }
+  };
+  const paragraphs = (length: number) =>
+    'Some words here.\n\n'
+      .repeat(Math.ceil(length / 18))
+      .slice(0, length)
+      .trim();
+
+  // The 2026-12-27 reply: the limit fell between the opening fence and row one.
+  it.each([4096, 2000])('keeps the column headings with their table at %i', (limit) => {
+    const lead = paragraphs(limit - scorecard.indexOf(rows) - 2);
+    const out = splitForLimit(`${lead}\n\n${scorecard}\n\nDone.`, limit);
+    check(out, limit);
+    expect(out).toEqual([lead, `${scorecard}\n\nDone.`]);
+  });
+
+  it('moves a tagged block whole, without taking its opening fence for a closing one', () => {
+    const block = 'Run this:\n```sh\n' + 'echo hello\n'.repeat(5) + '```';
+    const lead = paragraphs(170);
+    const out = splitForLimit(`${lead}\n\n${block}`, 200);
+    check(out, 200);
+    expect(out).toEqual([lead, block]);
+  });
+
+  it('does not take a closing fence that would leave a tiny part', () => {
+    const out = splitForLimit('```\nhi\n```\n' + 'word '.repeat(100), 200);
+    check(out, 200);
+    expect(out[0].length).toBeGreaterThan(150);
+  });
+
+  it('repeats the line above the fence in each part of a long block', () => {
+    const lines = Array.from({ length: 40 }, (_, i) => `Item ${i}   ${i}   ${i * 2}`);
+    const out = splitForLimit(`${headings}\n\`\`\`\n${lines.join('\n')}\n\`\`\``, 200);
+    check(out, 200);
+    expect(out.length).toBeGreaterThan(2);
+    for (const chunk of out) expect(chunk.startsWith(`${headings}\n\`\`\`\n`)).toBe(true);
+    expect(out.flatMap((c) => c.split('\n').filter((l) => l.startsWith('Item')))).toEqual(lines);
+  });
+
+  it('repeats the heading row of a long table block', () => {
+    const header = 'Name    Score\n----    -----\n';
+    const lines = Array.from({ length: 40 }, (_, i) => `p${i}      ${i}`);
+    const out = splitForLimit(`\`\`\`\n${header}${lines.join('\n')}\n\`\`\``, 200);
+    check(out, 200);
+    for (const chunk of out) expect(chunk.startsWith(`\`\`\`\n${header}`)).toBe(true);
+    expect(out.flatMap((c) => c.split('\n').filter((l) => /^p\d/.test(l)))).toEqual(lines);
+  });
+
+  it('never repeats a line of tagged code', () => {
+    const lines = Array.from({ length: 40 }, (_, i) => `const  value${i} = ${i};`);
+    const out = splitForLimit(`\`\`\`ts\n${lines.join('\n')}\n\`\`\``, 200);
+    check(out, 200);
+    expect(out.flatMap((c) => c.split('\n').filter((l) => l.startsWith('const')))).toEqual(lines);
+  });
+
+  it('cuts neither of two blocks that each fit', () => {
+    const one = 'First   table\n```\n' + 'a   1\n'.repeat(12) + '```';
+    const two = 'Second   table\n```\n' + 'b   2\n'.repeat(12) + '```';
+    const out = splitForLimit(`${one}\n\n${two}`, 140);
+    check(out, 140);
+    expect(out).toEqual([one, two]);
+  });
+
+  it('keeps emoji whole in a long fenced line', () => {
+    const out = splitForLimit('```\n' + '😀'.repeat(200) + '\n```', 64);
+    check(out, 64);
+    for (const chunk of out) expect(chunk).not.toMatch(/\p{Surrogate}/u);
+    expect(out.join('').match(/😀/gu)).toHaveLength(200);
+  });
+
+  it('keeps every line and stays in the limit at any limit', () => {
+    const text = `Intro line.\n\n${scorecard}\n\n\`\`\`py\n${'x = 1\n'.repeat(30)}\`\`\`\nThe end.`;
+    for (let limit = 32; limit <= 260; limit++) {
+      const out = splitForLimit(text, limit);
+      check(out, limit);
+      const all = out.join('\n');
+      for (const line of ['Intro line.', 'Views   9   10', 'The end.']) expect(all).toContain(line);
+      expect((all.match(/^x = 1$/gm) ?? []).length).toBe(30);
+    }
+  });
+});
