@@ -201,7 +201,7 @@ export function consumeRotationNotice(): string | undefined {
  * path. Null routing fields mean the batch has no channel (a task run).
  */
 export interface ReplyRoute {
-  inReplyTo: string;
+  inReplyTo: string | null;
   channelType: string | null;
   platformId: string | null;
   threadId: string | null;
@@ -243,7 +243,7 @@ export function getCurrentReplyRoute(): ReplyRoute | null {
   if (!row) return null;
   try {
     const parsed = JSON.parse(row.value) as Partial<ReplyRoute>;
-    if (typeof parsed.inReplyTo !== 'string') return null;
+    if (parsed.inReplyTo !== null && typeof parsed.inReplyTo !== 'string') return null;
     return {
       inReplyTo: parsed.inReplyTo,
       channelType: parsed.channelType ?? null,

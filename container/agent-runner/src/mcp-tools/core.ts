@@ -183,13 +183,16 @@ function resolveRouting(
   to: string | undefined,
 ): { channel_type: string; platform_id: string; thread_id: string | null; resolvedName: string } | { error: string } {
   if (!to) {
-    // Default: reply to whatever thread/channel this session is bound to.
+    // Default: reply in the chat (and thread) being answered.
     const session = getSessionRouting();
     if (session.channel_type && session.platform_id) {
       return {
         channel_type: session.channel_type,
         platform_id: session.platform_id,
-        thread_id: session.thread_id,
+        thread_id:
+          session.thread_id ??
+          resolveDestinationThread(session.channel_type, session.platform_id, getCurrentReplyRoute())?.threadId ??
+          null,
         resolvedName: '(current conversation)',
       };
     }

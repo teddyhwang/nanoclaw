@@ -320,7 +320,6 @@ export {
 // run identically to a real chat message.
 export { routeInbound } from '../router.js';
 
-export { setApprovalPromptDisabled } from '../modules/approvals/recipient-policy.js';
 export { evaluatePolicy, type CallClassification } from '../read-policy.js';
 
 export { notifyAgent } from '../modules/approvals/primitive.js';

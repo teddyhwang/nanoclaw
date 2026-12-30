@@ -126,7 +126,7 @@ async function handleUnknownSender(
     isDeclineNotify
       ? 'MESSAGE DROPPED — unknown sender (decline-and-notify policy)'
       : mg.unknown_sender_policy === 'request_approval'
-        ? 'MESSAGE DROPPED — unknown sender (owner told once)'
+        ? 'MESSAGE DROPPED — unknown sender (request-approval policy)'
         : 'MESSAGE DROPPED — unknown sender (strict policy)',
     {
       messagingGroupId: mg.id,
@@ -189,8 +189,9 @@ addAccessGate(async (event, userId, mg, agentGroupId, intent): Promise<AccessGat
   }
 
   if (!userId) {
-    if (intent !== 'context') await handleUnknownSender(mg, null, agentGroupId, 'unknown_user', event);
-    return { allowed: false, reason: 'unknown_user' };
+    if (intent === 'context') return { allowed: false, reason: 'unknown_user' };
+    await handleUnknownSender(mg, null, agentGroupId, 'unknown_user', event);
+    return { allowed: false, reason: 'unknown_user', dropRecorded: true };
   }
 
   const decision = await canAccessAgentGroup(userId, agentGroupId);
@@ -198,8 +199,9 @@ addAccessGate(async (event, userId, mg, agentGroupId, intent): Promise<AccessGat
     return { allowed: true };
   }
 
-  if (intent !== 'context') await handleUnknownSender(mg, userId, agentGroupId, decision.reason, event);
-  return { allowed: false, reason: decision.reason };
+  if (intent === 'context') return { allowed: false, reason: decision.reason };
+  await handleUnknownSender(mg, userId, agentGroupId, decision.reason, event);
+  return { allowed: false, reason: decision.reason, dropRecorded: true };
 });
 
 /**

@@ -5,7 +5,6 @@
  * day (declineAndNotify). Both use the pending_sender_approvals UNIQUE key to
  * remember what was sent.
  */
-import { approvalPromptDisabled } from '../approvals/recipient-policy.js';
 import { quoteForCard } from '../../card-text.js';
 import { getAgentGroup, getAllAgentGroups } from '../../db/agent-groups.js';
 import { getMessagingGroup } from '../../db/messaging-groups.js';
@@ -62,11 +61,6 @@ export async function notifyUnknownSender(input: NotifyUnknownSenderInput): Prom
     });
     return;
   }
-  if (approvalPromptDisabled(target.userId)) {
-    log.warn('Unknown sender notice skipped: this recipient is not to be messaged');
-    return;
-  }
-
   const who =
     senderName && senderName !== senderIdentity
       ? `${quoteForCard(senderName)} (${quoteForCard(senderIdentity)})`
@@ -243,10 +237,6 @@ export async function declineAndNotify(input: DeclineAndNotifyInput): Promise<vo
     return;
   }
 
-  if (approvalPromptDisabled(target.userId)) {
-    log.info('Owner FYI skipped: approval prompting disabled');
-    return;
-  }
   const senderDisplay = senderName && senderName.length > 0 ? senderName : senderIdentity;
   const who = !senderDisplay
     ? 'An unknown sender'

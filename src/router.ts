@@ -75,7 +75,9 @@ export function setSenderResolver(fn: SenderResolverFn): void {
  * own `dropped_messages` row on refusal (structural drops are already
  * recorded by core before the gate runs).
  */
-export type AccessGateResult = { allowed: true } | { allowed: false; reason: string };
+export type AccessGateResult =
+  /** `dropRecorded`: the gate already logged this drop with its own reason. */
+  { allowed: true } | { allowed: false; reason: string; dropRecorded?: boolean };
 
 export type AccessGateFn = (
   event: InboundEvent,
@@ -565,6 +567,7 @@ export async function routeAdapterInbound(event: InboundEvent, receivingBotUserI
 
   let engagedCount = 0;
   let accumulatedCount = 0;
+  let dropRecorded = false;
   let subscribed = false;
 
   try {
@@ -630,10 +633,12 @@ export async function routeAdapterInbound(event: InboundEvent, receivingBotUserI
       // Apply both policies before resolving a session, without prompting
       // anyone to approve a message that did not address this agent.
       const accumulate = !engages && !isSelfEcho && agent.ignored_message_policy === 'accumulate';
-      const accessOk =
-        (engages || accumulate) &&
-        (!accessGate ||
-          (await accessGate(event, userId, mg, agent.agent_group_id, engages ? 'engage' : 'context')).allowed);
+      const access =
+        (engages || accumulate) && accessGate
+          ? await accessGate(event, userId, mg, agent.agent_group_id, engages ? 'engage' : 'context')
+          : null;
+      if (access && !access.allowed && access.dropRecorded) dropRecorded = true;
+      const accessOk = (engages || accumulate) && (access?.allowed ?? true);
       const scopeOk = accessOk && (!senderScopeGate || (await senderScopeGate(event, userId, mg, agent)).allowed);
 
       const outcome = await applyEngagementGates({
@@ -716,15 +721,18 @@ export async function routeAdapterInbound(event: InboundEvent, receivingBotUserI
 
   if (engagedCount + accumulatedCount === 0) {
     const dropReason = isSelfEcho ? 'self_echo' : 'no_agent_engaged';
-    await recordDroppedMessage({
-      channel_type: event.channelType,
-      platform_id: event.platformId,
-      user_id: userId,
-      sender_name: parsed.sender ?? null,
-      reason: dropReason,
-      messaging_group_id: mg.id,
-      agent_group_id: null,
-    });
+    // One row per chat: a second write here would replace the gate's reason.
+    if (!dropRecorded) {
+      await recordDroppedMessage({
+        channel_type: event.channelType,
+        platform_id: event.platformId,
+        user_id: userId,
+        sender_name: parsed.sender ?? null,
+        reason: dropReason,
+        messaging_group_id: mg.id,
+        agent_group_id: null,
+      });
+    }
     emitEngineEvent('inbound.dropped', {
       reason: dropReason,
       channelType: event.channelType,

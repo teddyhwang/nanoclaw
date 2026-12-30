@@ -170,6 +170,11 @@ describe('unknown sender', () => {
 
     expect(sent()).toHaveLength(1);
     expect(sent()[0].text).toContain('ncl members add --user telegram:stranger --group ag-1');
+    const drop = await getDb().get<{ reason: string; message_count: number }>(
+      'SELECT reason, message_count FROM unregistered_senders WHERE platform_id = ?',
+      mg.platform_id,
+    );
+    expect(drop).toMatchObject({ reason: 'unknown_sender_request_approval', message_count: 2 });
     const members = await getDb().get<{ c: number }>('SELECT COUNT(*) AS c FROM agent_group_members');
     expect(members!.c).toBe(0);
   });

@@ -6,7 +6,6 @@
  * row only records that the notice was sent, so it is sent once per channel,
  * across restarts.
  */
-import { approvalPromptDisabled } from '../approvals/recipient-policy.js';
 import { quoteForCard } from '../../card-text.js';
 import { getAllAgentGroups } from '../../db/agent-groups.js';
 import { getChannelAdapter } from '../../channels/channel-registry.js';
@@ -177,11 +176,6 @@ export async function requestChannelApproval(input: RequestChannelApprovalInput)
   let rowCreated = false;
   let attempts = 0;
   for await (const delivery of approvalDeliveryCandidates(approvers, channelType, originMg?.instance)) {
-    if (approvalPromptDisabled(delivery.userId)) {
-      if (rowCreated) await deletePendingChannelApproval(messagingGroupId);
-      log.warn('Unknown channel notice skipped: this recipient is not to be messaged');
-      return;
-    }
     if (!rowCreated) {
       await createPendingChannelApproval({
         messaging_group_id: messagingGroupId,

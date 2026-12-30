@@ -28,7 +28,12 @@ import { sendMessage, sendFile, editMessage, addReaction, removeReaction } from 
  * session_state in outbound.db.
  */
 function publishReplyRoute(
-  route: { inReplyTo: string; channelType?: string | null; platformId?: string | null; threadId?: string | null },
+  route: {
+    inReplyTo: string | null;
+    channelType?: string | null;
+    platformId?: string | null;
+    threadId?: string | null;
+  },
   ageMs = 0,
 ): void {
   const updatedAt = new Date(Date.now() - ageMs).toISOString();
@@ -97,6 +102,50 @@ function seedInbound(id: string, channelType: string, platformId: string, thread
       JSON.stringify({ sender: 'Alice', text: 'hi' }),
     );
 }
+
+// The bound row is written when a container starts; one shared session then
+// serves several chats without being rewritten.
+describe('default destination follows the answered chat', () => {
+  async function sentTo(tool: typeof sendMessage, args: Record<string, unknown>) {
+    await tool.handler(args);
+    const last = getUndeliveredMessages().at(-1)!;
+    return [last.platform_id, last.thread_id];
+  }
+
+  it('moves with a follow-up from another chat in the same container', async () => {
+    seedBoundThread('discord', 'general', null);
+    publishReplyRoute({ inReplyTo: 'm1', channelType: 'discord', platformId: 'general' });
+    expect(await sentTo(sendMessage, { text: 'a' })).toEqual(['general', null]);
+    publishReplyRoute({ inReplyTo: 'm2', channelType: 'discord', platformId: 'gaming', threadId: 't9' });
+    expect(await sentTo(sendMessage, { text: 'b' })).toEqual(['gaming', 't9']);
+    const file = path.join(os.tmpdir(), `shared-session-${process.pid}.txt`);
+    fs.writeFileSync(file, 'x');
+    const outbox = spyOn(fs, 'mkdirSync').mockImplementation(() => undefined);
+    const copy = spyOn(fs, 'copyFileSync').mockImplementation(() => undefined);
+    try {
+      expect(await sentTo(sendFile, { path: file })).toEqual(['gaming', 't9']);
+    } finally {
+      outbox.mockRestore();
+      copy.mockRestore();
+      fs.rmSync(file, { force: true });
+    }
+  });
+
+  it('follows a host-written wake that has no message to reply-pill', async () => {
+    seedBoundThread('discord', 'general', null);
+    publishReplyRoute({ inReplyTo: null, channelType: 'discord', platformId: 'gaming' });
+    expect(await sentTo(sendMessage, { text: 'a' })).toEqual(['gaming', null]);
+  });
+
+  it('keeps the bound chat for a per-thread session and an agent turn', async () => {
+    seedBoundThread('discord', 'general', 'own-thread');
+    publishReplyRoute({ inReplyTo: 'm1', channelType: 'discord', platformId: 'gaming' });
+    expect(await sentTo(sendMessage, { text: 'a' })).toEqual(['general', 'own-thread']);
+    getInboundDb().exec('UPDATE session_routing SET thread_id = NULL');
+    publishReplyRoute({ inReplyTo: 'm2', channelType: 'agent', platformId: 'ag-other' });
+    expect(await sentTo(sendMessage, { text: 'b' })).toEqual(['general', null]);
+  });
+});
 
 beforeEach(() => {
   initTestSessionDb();

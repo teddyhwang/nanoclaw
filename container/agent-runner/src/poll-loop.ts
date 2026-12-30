@@ -4007,8 +4007,11 @@ function resolveExplicitReplyTarget(
 function publishReplyRoute(routing: RoutingContext): void {
   setCurrentInReplyTo(routing.inReplyTo);
   setCurrentBatchReplyTarget(routing.inReplyTo);
+  // A host-written wake (escalation result, operator note) has no message to
+  // reply-pill but still answers a chat, and the send tools need to know which.
+  const answersChat = !routing.taskFire && !!routing.channelType && !!routing.platformId;
   setCurrentReplyRoute(
-    routing.inReplyTo
+    routing.inReplyTo || answersChat
       ? {
           inReplyTo: routing.inReplyTo,
           channelType: routing.channelType,

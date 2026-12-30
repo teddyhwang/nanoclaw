@@ -221,15 +221,14 @@ describe('unknown-sender decline_notify flow', () => {
     expect(fyi.text).toContain('"Stranger" ("tg:stranger")');
     expect(fyi.text).toContain('ncl members add');
 
-    // Drop recorded. (The gate writes reason 'unknown_sender_decline_notify';
-    // core's structural no_agent_engaged record then upserts the same row —
-    // pre-existing behavior shared with every refusal path.)
-    const drop = await getDb().get<{ user_id: string }>(
-      'SELECT user_id FROM unregistered_senders WHERE platform_id = ?',
+    // Drop recorded once, with the gate's reason.
+    const drop = await getDb().get<{ user_id: string; reason: string }>(
+      'SELECT user_id, reason FROM unregistered_senders WHERE platform_id = ?',
       'dm-stranger',
     );
     expect(drop).toBeDefined();
     expect(drop!.user_id).toBe('tg:stranger');
+    expect(drop!.reason).toBe('unknown_sender_decline_notify');
 
     // No card rows anywhere — only the decline stamp.
     const rows = await getDb().all<{ id: string }>('SELECT id FROM pending_sender_approvals');
@@ -248,16 +247,14 @@ describe('unknown-sender decline_notify flow', () => {
     await routeInbound(strangerDm('are you there?'));
     await settle();
 
-    // Still just the original decline + FYI pair; both drops recorded (each
-    // message upserts twice: the gate's policy record + core's structural
-    // no_agent_engaged record — pre-existing double-count on refusals).
+    // Still just the original decline + FYI pair; each drop counted once.
     expect(deliverMock).toHaveBeenCalledTimes(2);
     const drop = await getDb().get<{ message_count: number }>(
       'SELECT message_count FROM unregistered_senders WHERE platform_id = ?',
       'dm-stranger',
     );
     expect(drop).toBeDefined();
-    expect(drop!.message_count).toBe(4);
+    expect(drop!.message_count).toBe(2);
   });
 
   it('declines again once the 24h stamp expires', async () => {

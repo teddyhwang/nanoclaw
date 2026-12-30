@@ -1,10 +1,8 @@
 /**
- * Reply routing: the chat this session is bound to (`getSessionRouting`, written
- * by the host on every wake — see src/session-manager.ts `writeSessionRouting`)
- * and the thread a send to a channel should land in (`resolveDestinationThread`).
+ * Reply routing: the chat a tool is working in (`getSessionRouting`) and the thread a send to a channel should land in (`resolveDestinationThread`).
  */
 import { getAgentMailbox } from '../mailbox/index.js';
-import type { ReplyRoute } from './session-state.js';
+import { getCurrentReplyRoute, type ReplyRoute } from './session-state.js';
 
 export interface SessionRouting {
   channel_type: string | null;
@@ -12,13 +10,28 @@ export interface SessionRouting {
   thread_id: string | null;
 }
 
+/**
+ * The chat of the message being answered, else the chat this session is bound
+ * to. The host writes the bound row only when a container starts (see
+ * src/session-manager.ts `writeSessionRouting`), and one shared session serves
+ * several chats, so it goes stale as soon as a turn comes from another one.
+ *
+ * The bound row still wins for a session with its own thread (per-thread and
+ * task sessions) and for a turn with no channel to answer (a task run, an
+ * agent-to-agent message). `thread_id` is always the bound one; see
+ * `resolveDestinationThread` for where a send lands.
+ */
 export function getSessionRouting(): SessionRouting {
   const routing = getAgentMailbox().operations.getSessionRouting();
-  return {
+  const bound = {
     channel_type: routing.channelType,
     platform_id: routing.platformId,
     thread_id: routing.threadId,
   };
+  if (bound.thread_id !== null) return bound;
+  const route = getCurrentReplyRoute();
+  if (!route?.channelType || !route.platformId || route.channelType === 'agent') return bound;
+  return { ...bound, channel_type: route.channelType, platform_id: route.platformId };
 }
 
 /**
@@ -41,7 +54,7 @@ export function getSessionRouting(): SessionRouting {
 export function resolveDestinationThread(
   channelType: string,
   platformId: string,
-  replyingTo?: (Omit<ReplyRoute, 'inReplyTo'> & { inReplyTo: string | null }) | null,
+  replyingTo?: ReplyRoute | null,
 ): { threadId: string | null; inReplyTo: string | null } | null {
   if (replyingTo && replyingTo.channelType === channelType && replyingTo.platformId === platformId) {
     return { threadId: replyingTo.threadId, inReplyTo: replyingTo.inReplyTo };
