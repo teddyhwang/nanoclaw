@@ -6,6 +6,7 @@
  * remember what was sent.
  */
 import { quoteForCard } from '../../card-text.js';
+import { NCL_COMMAND } from '../../cli/launcher-command.js';
 import { getAgentGroup, getAllAgentGroups } from '../../db/agent-groups.js';
 import { getMessagingGroup } from '../../db/messaging-groups.js';
 import { getDeliveryAdapter } from '../../delivery.js';
@@ -70,7 +71,7 @@ export async function notifyUnknownSender(input: NotifyUnknownSenderInput): Prom
   const text =
     `${who} wrote to your agent ${quoteForCard(agentName)} in ${where} on ${originChannelType}. ` +
     `Their messages are ignored until you add them. To add them, ask that agent, or run ` +
-    `\`ncl members add --user ${senderIdentity} --group ${agentGroupId}\`.`;
+    `\`${NCL_COMMAND} members add --user ${senderIdentity} --group ${agentGroupId}\`.`;
 
   const id = generateId();
   await createPendingSenderApproval({
@@ -245,7 +246,7 @@ export async function declineAndNotify(input: DeclineAndNotifyInput): Promise<vo
       : quoteForCard(senderDisplay);
   const fyiText =
     input.fyiText ??
-    `FYI: ${who} DMed your agent on ${event.channelType} — I sent a polite decline. Allow them any time with \`ncl members add\`.`;
+    `FYI: ${who} DMed your agent on ${event.channelType} — I sent a polite decline. Allow them any time with \`${NCL_COMMAND} members add --user ${senderIdentity || '<user id>'} --group ${agentGroupId}\`.`;
   try {
     await adapter.deliver(
       target.messagingGroup.channel_type,

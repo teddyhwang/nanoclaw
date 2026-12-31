@@ -7,6 +7,7 @@
  * across restarts.
  */
 import { quoteForCard } from '../../card-text.js';
+import { NCL_COMMAND } from '../../cli/launcher-command.js';
 import { getAllAgentGroups } from '../../db/agent-groups.js';
 import { getChannelAdapter } from '../../channels/channel-registry.js';
 import { getMessagingGroup, updateMessagingGroup } from '../../db/messaging-groups.js';
@@ -160,7 +161,8 @@ export async function requestChannelApproval(input: RequestChannelApprovalInput)
   const text =
     `${who} ${where}. It is ignored until you add it. ` +
     `To add it: in the dashboard open Agents, pick an agent and choose Add chat, ` +
-    `or ask an admin agent to run \`ncl wirings create\` for messaging group ${messagingGroupId}.`;
+    `or ask an admin agent to wire messaging group ${messagingGroupId}, or run ` +
+    `\`${NCL_COMMAND} wirings create --messaging-group-id ${messagingGroupId} --agent-group <agent folder>\`.`;
 
   const undeliverable = (reason: ChannelApprovalUndeliverable['reason'], attempts: number) =>
     reportUndeliverable({ messagingGroupId, channelType, channelName, title, reason, attempts });

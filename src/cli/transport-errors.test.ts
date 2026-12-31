@@ -40,6 +40,17 @@ describe('formatTransportError', () => {
     expect(out).toContain(`bash start-nanoclaw.sh (from ${process.cwd()})`);
   });
 
+  it('leaves service names to the embedding project', () => {
+    vi.stubEnv('NANOCLAW_EMBEDDED_ROOT', '/srv/host');
+    try {
+      const out = formatTransportError(new Error('connect ENOENT /srv/host/data/ncl.sock'));
+      expect(out).toContain('embedded in /srv/host;');
+      expect(out).not.toContain('launchctl');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('renders the same on ECONNREFUSED', () => {
     const out = formatTransportError(new Error('connect ECONNREFUSED'));
     expect(out).toContain(getLaunchdLabel());

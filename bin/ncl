@@ -4,7 +4,8 @@
 #
 # Resolves the project root from this script's location, cd's there so the
 # host-resolved DATA_DIR matches the running host, and execs the TS entry
-# via tsx. Symlink this file into a directory on your PATH (or alias `ncl`
+# via tsx. When a host embeds this checkout as its packages/nanoclaw submodule,
+# the host's data/ lives at the host root, so that is where it cd's. Symlink this file into a directory on your PATH (or alias `ncl`
 # to its full path) to invoke from anywhere:
 #
 #   ln -s "$(pwd)/bin/ncl" /usr/local/bin/ncl
@@ -23,5 +24,13 @@ done
 SCRIPT_DIR="$(cd -P "$(dirname "$SCRIPT")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 
-cd "$PROJECT_ROOT"
-exec pnpm exec tsx src/cli/client.ts "$@"
+RUN_DIR="$PROJECT_ROOT"
+HOST_ROOT="$(dirname "$(dirname "$PROJECT_ROOT")")"
+if [ "$PROJECT_ROOT" = "$HOST_ROOT/packages/nanoclaw" ] &&
+  grep -qsE '^[[:space:]]*path = packages/nanoclaw$' "$HOST_ROOT/.gitmodules"; then
+  RUN_DIR="$HOST_ROOT"
+  export NANOCLAW_EMBEDDED_ROOT="$HOST_ROOT"
+fi
+
+cd "$RUN_DIR"
+exec pnpm exec tsx "$PROJECT_ROOT/src/cli/client.ts" "$@"

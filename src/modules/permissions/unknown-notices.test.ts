@@ -6,6 +6,9 @@ import fs from 'fs';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 
 import { initTestDb, closeDb, getDb, runMigrations } from '../../db/index.js';
+import '../../cli/resources/members.js';
+import { dispatch } from '../../cli/dispatch.js';
+import { parseArgv } from '../../cli/parse-argv.js';
 import { createAgentGroup } from '../../db/agent-groups.js';
 import { createMessagingGroup } from '../../db/messaging-groups.js';
 import type { InboundEvent } from '../../channels/adapter.js';
@@ -169,13 +172,20 @@ describe('unknown sender', () => {
     await route(mention(mg, 'one'), mention(mg, 'two'));
 
     expect(sent()).toHaveLength(1);
-    expect(sent()[0].text).toContain('ncl members add --user telegram:stranger --group ag-1');
+    // The command in the notice is runnable: the real launcher, and arguments the CLI accepts.
+    const command = /`([^`]*bin\/ncl) (members add [^`]*)`/.exec(sent()[0].text)!;
+    expect(fs.statSync(command[1]).mode & 0o111).not.toBe(0);
+    expect(command[2]).toBe('members add --user telegram:stranger --group ag-1');
     const drop = await getDb().get<{ reason: string; message_count: number }>(
       'SELECT reason, message_count FROM unregistered_senders WHERE platform_id = ?',
       mg.platform_id,
     );
     expect(drop).toMatchObject({ reason: 'unknown_sender_request_approval', message_count: 2 });
-    const members = await getDb().get<{ c: number }>('SELECT COUNT(*) AS c FROM agent_group_members');
-    expect(members!.c).toBe(0);
+    const members = () => getDb().get<{ c: number }>('SELECT COUNT(*) AS c FROM agent_group_members');
+    expect((await members())!.c).toBe(0);
+    const parsed = parseArgv(command[2].split(' '));
+    const res = await dispatch({ id: 'r1', command: parsed.command, args: parsed.args }, { caller: 'host' });
+    expect(res.ok).toBe(true);
+    expect((await members())!.c).toBe(1);
   });
 });

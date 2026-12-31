@@ -219,7 +219,7 @@ describe('unknown-sender decline_notify flow', () => {
     expect(fyi.options).toBeUndefined();
     expect(fyi.text).toContain('FYI');
     expect(fyi.text).toContain('"Stranger" ("tg:stranger")');
-    expect(fyi.text).toContain('ncl members add');
+    expect(fyi.text).toContain('bin/ncl members add --user ');
 
     // Drop recorded once, with the gate's reason.
     const drop = await getDb().get<{ user_id: string; reason: string }>(
@@ -361,7 +361,7 @@ describe('unknown-sender decline_notify flow', () => {
     const [, platform, , , content] = deliverMock.mock.calls[0];
     expect(platform).toBe('dm-owner');
     const payload = JSON.parse(content as string);
-    expect(payload.text).toContain('ncl members add');
+    expect(payload.text).toContain('bin/ncl members add --user ');
 
     const rows = await getDb().all<{ id: string }>('SELECT id FROM pending_sender_approvals');
     expect(rows).toHaveLength(1);
